@@ -3,14 +3,15 @@ namespace mvu.filter
 
 const MAX_NODES: u64 = 64
 
-/// What every instance starts with: which filter it is, the nodes it holds and the prefix of its frame properties.
+/// What every instance starts with: which filter it is, and what it holds until it is freed.
 @repr(C) @derive(Copy)
 pub struct Head {
     pub id: u64
     pub nodes: [u64; 64]
     pub count: u64
-    /// NUL-terminated, allocated with `malloc`.
+    /// The prefix of its frame properties, NUL-terminated, and tables of the filter's own. Both come from `malloc`.
     prefix: u64
+    tables: u64
 }
 
 /// An instance as VapourSynth keeps it: `Head` first, so the callbacks serve every filter.
@@ -36,7 +37,7 @@ pub struct Making {
 /// Starts on filter `id`. What follows ends in `finish`, or in `refuse`.
 pub fn Making.new(args: mvu.vs.Map, out: mvu.vs.Map, id: u64) -> Making needs { mvu.vs.Sys } {
     let prefix = args.text("prefix") ?? mvu.DEFAULT_PREFIX
-    Making { vs: args.vs, args, id, prefix: prefix.clone(), out, head: Head { id, nodes: [0; 64], count: 0, prefix: c_text(prefix) }, deps: [] }
+    Making { vs: args.vs, args, id, prefix: prefix.clone(), out, head: Head { id, nodes: [0; 64], count: 0, prefix: c_text(prefix), tables: 0 }, deps: [] }
 }
 
 /// Reports why the filter cannot be created and lets go of everything taken.
@@ -64,6 +65,7 @@ fn c_text(s: str) -> u64 needs { mvu.vs.Sys } {
 fn Head.release(h: Head, v: mvu.vs.Vs) needs { mvu.vs.Sys } {
     for i in 0..h.count { v.free_node(h.nodes[i]) }
     mvu.vs.Libc.free(h.prefix)
+    mvu.vs.Libc.free(h.tables)
 }
 pub fn release_instance(v: mvu.vs.Vs, inst: u64) needs { mvu.vs.Sys } {
     mvu.px.rd<Head>(inst).release(v)
@@ -84,16 +86,28 @@ pub fn Making.node_at(mut m: Making, key: str, i: i32) -> u64 needs { mvu.vs.Sys
 }
 pub fn Making.node(mut m: Making, key: str) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } { m.node_at(key, 0)? }
 
+/// `bytes` bytes that live as long as the filter; to be asked for once.
+pub fn Making.tables(mut m: Making, bytes: u64) -> u64 needs { mvu.vs.Sys } {
+    m.head.tables = mvu.vs.Libc.malloc(bytes)
+    m.head.tables
+}
+
 /// Names a clip the filter will request frames from.
 pub fn Making.uses(mut m: Making, node: u64, pattern: i32) { m.deps.push(mvu.vs.Dep { node, pattern }) }
 
 /// An `h` or `h, v` argument: absent takes the defaults, one value counts for both.
 pub fn Making.pair(m: Making, key: str, h: i32, v: i32) -> (i32, i32) needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
-    let n = m.args.count(key)
-    if n > 2 { fail mvu.vs.Bad { why: "Too many values passed to $key" } }
-    let a = m.args.int_at(key, 0) ?? h
-    let b = m.args.int_at(key, 1) ?? (if n == 1 { a } else { v })
-    (a, b)
+    m.at_most_two(key)?
+    let a = m.args.int_at(key, 0)
+    (a ?? h, m.args.int_at(key, 1) ?? (a ?? v))
+}
+pub fn Making.pair_real(m: Making, key: str, h: f32, v: f32) -> (f32, f32) needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    m.at_most_two(key)?
+    let a = m.args.float_at(key, 0)
+    (a ?? h, m.args.float_at(key, 1) ?? (a ?? v))
+}
+fn Making.at_most_two(m: Making, key: str) needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    if m.args.count(key) > 2 { fail mvu.vs.Bad { why: "Too many values passed to $key" } }
 }
 /// An integer argument that must lie between two bounds.
 pub fn Making.within(m: Making, key: str, default: i32, low: i32, high: i32) -> i32 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {

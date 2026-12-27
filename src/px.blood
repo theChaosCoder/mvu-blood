@@ -167,6 +167,88 @@ pub fn copy_rows(d: u64, dp: u64, s: u64, sp: u64, bytes: u64, h: u64) needs { m
     for y in 0..h { let _ = mvu.vs.Libc.memcpy(d + y * dp, s + y * sp, bytes) }
 }
 
+/// The same for rows of 2, 4, 8, 16 or a multiple of 32 bytes.
+@overflow(wrap)
+pub fn copy_block(to: u64, to_pitch: u64, from: u64, pitch: u64, bytes: u64, h: u64) needs { std.Unsafe } {
+    match bytes {
+        16 => move_rows<[u8; 16]>(to, to_pitch, from, pitch, 16, h)
+        8 => move_rows<[u8; 8]>(to, to_pitch, from, pitch, 8, h)
+        4 => move_rows<[u8; 4]>(to, to_pitch, from, pitch, 4, h)
+        2 => move_rows<[u8; 2]>(to, to_pitch, from, pitch, 2, h)
+        _ => move_rows<[u8; 32]>(to, to_pitch, from, pitch, bytes, h)
+    }
+}
+@inline(always) @overflow(wrap)
+fn move_rows<C: std.Copy>(to0: u64, to_pitch0: u64, from0: u64, pitch0: u64, row: u64, h: u64) needs { std.Unsafe } {
+    let to = solid(to0)
+    let from = solid(from0)
+    let to_pitch = span(to_pitch0)
+    let pitch = span(pitch0)
+    let z = std.mem.size_of<C>()
+    for y in 0..h {
+        for i in 0..row / z { wr<C>(to + y * to_pitch + i * z, rd<C>(from + y * pitch + i * z)) }
+    }
+}
+
+/// 16 lanes that hold `even` and `odd` in turn.
+@inline(always)
+pub fn pairs(even: i16, odd: i16) -> simd<i16, 16> {
+    let o = [0u8; 32]
+    std.simd.i32x8.store(std.simd.i32x8.splat((even.to_i32() & 65535) | (odd.to_i32() << 16)), mut o, 0)
+    std.simd.i16x16.load(o, 0)
+}
+
+/// Up to 16 bytes out of `rows` rows of 2, 4 or 8 bytes, with zeros behind them, or 16 bytes of a longer row.
+@inline(always) @overflow(wrap)
+pub fn gather16(a: u64, pitch: u64, row: u64, rows: u64) -> [u8; 16] needs { std.Unsafe } {
+    if row >= 16 { return rd<[u8; 16]>(a) }
+    let o = [0u8; 16]
+    match row {
+        8 => {
+            let v = [0.0f64; 2]
+            for i in 0..rows { v[i] = rd<f64>(a + i * pitch) }
+            std.simd.f64x2.store(std.simd.f64x2.from_array(v), mut o, 0)
+        }
+        4 => {
+            let v = [0i32; 4]
+            for i in 0..rows { v[i] = rd<i32>(a + i * pitch) }
+            std.simd.i32x4.store(std.simd.i32x4.from_array(v), mut o, 0)
+        }
+        _ => {
+            let v = [0i16; 8]
+            for i in 0..rows { v[i] = rd<i16>(a + i * pitch) }
+            std.simd.i16x8.store(std.simd.i16x8.from_array(v), mut o, 0)
+        }
+    }
+    o
+}
+/// The same for 32 bytes, out of rows of 2 to 16.
+@inline(always) @overflow(wrap)
+pub fn gather32(a: u64, pitch: u64, row: u64, rows: u64) -> [u8; 32] needs { std.Unsafe } {
+    if row >= 32 { return rd<[u8; 32]>(a) }
+    let half = std.num.min(16 / row, rows)
+    let o = [0u8; 32]
+    std.simd.u8x16.store(std.simd.u8x16.from_array(gather16(a, pitch, row, half)), mut o, 0)
+    if rows > half { std.simd.u8x16.store(std.simd.u8x16.from_array(gather16(a + half * pitch, pitch, row, rows - half)), mut o, 16) }
+    o
+}
+/// Puts 32 bytes where `gather32` took them; rows have 4 bytes or more.
+@inline(always) @overflow(wrap)
+pub fn scatter32(a: u64, pitch: u64, row: u64, rows: u64, v: [u8; 32]) needs { std.Unsafe } {
+    match row {
+        16 => for i in 0..rows { wr<[u8; 16]>(a + i * pitch, std.simd.u8x16.to_array(std.simd.u8x16.load(v, 16 * i))) }
+        8 => {
+            let x = std.simd.f64x4.load(v, 0)
+            for i in 0..rows { wr<f64>(a + i * pitch, std.simd.f64x4.lane(x, i)) }
+        }
+        4 => {
+            let x = std.simd.i32x8.load(v, 0)
+            for i in 0..rows { wr<i32>(a + i * pitch, std.simd.i32x8.lane(x, i)) }
+        }
+        _ => wr<[u8; 32]>(a, v)
+    }
+}
+
 /// The same address, visibly not null: reads through it, or through sums with `span`s, then need no check.
 @inline(always) @overflow(wrap)
 pub fn solid(a: u64) -> u64 { ((a - 1) & 0x7FFFFFFFFFFF) + 1 }

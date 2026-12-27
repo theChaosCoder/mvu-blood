@@ -18,7 +18,9 @@ pub const SUPER: u64 = 0
 pub const ANALYSE: u64 = 1
 pub const ANALYSE_MANY: u64 = 2
 pub const RECALCULATE: u64 = 3
-const FILTERS: u64 = 4
+/// `Degrain`, followed by `Degrain1` to `Degrain25`.
+pub const DEGRAIN: u64 = 4
+const FILTERS: u64 = 30
 
 /// A filter's name and its signature in VapourSynth's notation.
 pub struct Entry {
@@ -35,15 +37,18 @@ pub fn entry(id: u64) -> Entry {
         SUPER => Entry { name: "Super", args: mvu.supers.ARGS, ret: one }
         ANALYSE => Entry { name: "Analyse", args: "${mvu.analyse.ARGS}prefix:data:opt;", ret: one }
         ANALYSE_MANY => Entry { name: "AnalyseMany", args: "${mvu.analyse.ARGS}radius:int:opt;prefix:data:opt;", ret: many }
-        _ => Entry { name: "Recalculate", args: mvu.recalculate.ARGS, ret: many }
+        RECALCULATE => Entry { name: "Recalculate", args: mvu.recalculate.ARGS, ret: many }
+        DEGRAIN => Entry { name: "Degrain", args: mvu.degrain.ARGS, ret: one }
+        _ => Entry { name: "Degrain${id - DEGRAIN}", args: mvu.degrain.ARGS, ret: one }
     }
 }
 
-/// Creates one filter. `AnalyseMany` and `Recalculate` create several, and see to that themselves.
+/// Creates one filter. The others, which create several or choose between them, see to that themselves.
 fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, Callbacks } fails { mvu.vs.Bad } {
     match m.id {
         SUPER => mvu.supers.make(mut m)?
-        _ => mvu.analyse.make(mut m, .None)?
+        ANALYSE => mvu.analyse.make(mut m, .None)?
+        _ => mvu.degrain.make(mut m)?
     }
 }
 
@@ -51,7 +56,8 @@ fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     match c.id() {
         SUPER => mvu.supers.frame(c)
         ANALYSE => mvu.analyse.frame(c)?
-        _ => mvu.recalculate.frame(c)?
+        RECALCULATE => mvu.recalculate.frame(c)?
+        _ => mvu.degrain.frame(c)?
     }
 }
 
@@ -64,6 +70,7 @@ pub fn on_create(args: u64, out: u64, id: u64, core: u64, api: u64) {
         match id {
             ANALYSE_MANY => mvu.analyse.make_many(a, o)
             RECALCULATE => mvu.recalculate.make_all(a, o)
+            DEGRAIN => mvu.degrain.make_any(a, o)
             _ => {
                 let m = mvu.filter.Making.new(a, o, id)
                 make(mut m) catch { mvu.vs.Bad { why } => m.refuse(why) }

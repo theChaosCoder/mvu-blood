@@ -63,6 +63,8 @@ pub struct Grid {
     pub ox: i32 = 0
     pub oy: i32 = 0
 }
+/// The same blocks in a subsampled plane.
+pub fn Grid.over(g: Grid, ratio: (i32, i32)) -> Grid { Grid { bx: g.bx / ratio.0, by: g.by / ratio.1, ox: g.ox / ratio.0, oy: g.oy / ratio.1 } }
 pub fn Grid.each(mut g: Grid, f: (str, mut i32) -> ()) {
     f("BlkSizeX", mut g.bx)
     f("BlkSizeY", mut g.by)
@@ -123,6 +125,15 @@ pub fn Plane.full_w(p: Plane) -> i32 { p.w + 2 * p.hpad }
 pub fn Plane.full_h(p: Plane) -> i32 { p.h + 2 * p.vpad }
 /// The first pixel inside the padding.
 pub fn Plane.inner(p: Plane) -> u64 { p.at + p.vpad.to_u64() * p.pitch + (p.hpad * p.bytes).to_u64() }
+/// The pixel at a signed distance from `from`, a whole pixel, in units of 1 / 2^`log` pixels.
+@inline(always) @overflow(wrap)
+pub fn Plane.reach(p: Plane, from: u64, log: i32, x: i32, y: i32) -> u64 {
+    let mask = (1i32 << log) - 1
+    let sub = ((x & mask) | ((y & mask) << log)).to_u64()
+    from + sub * p.sub + (y >> log).to_i64().to_u64() * p.pitch + ((x >> log) * p.bytes).to_i64().to_u64()
+}
+/// The binary logarithm of a `pel` or a subsampling ratio.
+pub fn log2(n: i32) -> i32 { if n >= 4 { 2 } else { if n >= 2 { 1 } else { 0 } } }
 /// The frame height that holds a plane and its sub-pel planes. Level 0 carries one spare line, which the original's
 /// gathers may read into.
 pub fn Plane.stored_h(p: Plane, level: i32) -> i32 { p.full_h() * p.pel * p.pel + (if level == 0 { 1 } else { 0 }) }

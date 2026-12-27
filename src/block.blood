@@ -1,56 +1,7 @@
 /// Block differences: SAD and SATD for every sample type, on the 16-bit scale for floats.
 ///
-/// `s` is a block packed by `pack`, its rows one behind the other; `r` lies in a plane of pitch `rp`.
+/// `s` is a packed block, its rows one behind the other; `r` lies in a plane of pitch `rp`.
 namespace mvu.block
-
-/// Copies a block out of a plane.
-@overflow(wrap)
-pub fn pack<T: std.Copy>(to0: u64, from0: u64, pitch0: u64, w: u64, h: u64) needs { std.Unsafe } {
-    let to = mvu.px.solid(to0)
-    let from = mvu.px.solid(from0)
-    let pitch = mvu.px.span(pitch0)
-    match w * std.mem.size_of<T>() {
-        16 => move_rows<[u8; 16]>(to, from, pitch, 16, h)
-        8 => move_rows<[u8; 8]>(to, from, pitch, 8, h)
-        4 => move_rows<[u8; 4]>(to, from, pitch, 4, h)
-        2 => move_rows<[u8; 2]>(to, from, pitch, 2, h)
-        row => move_rows<[u8; 32]>(to, from, pitch, row, h)
-    }
-}
-@inline(always) @overflow(wrap)
-fn move_rows<C: std.Copy>(to: u64, from: u64, pitch: u64, row: u64, h: u64) needs { std.Unsafe } {
-    let z = std.mem.size_of<C>()
-    for y in 0..h {
-        for i in 0..row / z { mvu.px.wr<C>(to + y * row + i * z, mvu.px.rd<C>(from + y * pitch + i * z)) }
-    }
-}
-
-/// The first 16 or 32 bytes of a block whose rows have `row` bytes.
-@inline(always) @overflow(wrap)
-fn first16(a: u64, pitch: u64, row: u64) -> [u8; 16] needs { std.Unsafe } {
-    match row {
-        16 => mvu.px.rd<[u8; 16]>(a)
-        8 => join8(mvu.px.rd<[u8; 8]>(a), mvu.px.rd<[u8; 8]>(a + pitch))
-        _ => join8(join4(mvu.px.rd<[u8; 4]>(a), mvu.px.rd<[u8; 4]>(a + pitch)), join4(mvu.px.rd<[u8; 4]>(a + 2 * pitch), mvu.px.rd<[u8; 4]>(a + 3 * pitch)))
-    }
-}
-@inline(always) @overflow(wrap)
-fn first32(a: u64, pitch: u64, row: u64) -> [u8; 32] needs { std.Unsafe } {
-    if row >= 32 { return mvu.px.rd<[u8; 32]>(a) }
-    let o = [0u8; 32]
-    std.simd.u8x16.store(std.simd.u8x16.from_array(first16(a, pitch, row)), mut o, 0)
-    std.simd.u8x16.store(std.simd.u8x16.from_array(first16(a + 16 / row * pitch, pitch, row)), mut o, 16)
-    o
-}
-@inline(always)
-fn join4(x: [u8; 4], y: [u8; 4]) -> [u8; 8] { [x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]] }
-@inline(always)
-fn join8(x: [u8; 8], y: [u8; 8]) -> [u8; 16] {
-    let o = [0u8; 16]
-    for i in 0u64..8u64 { o[i] = x[i] }
-    for i in 0u64..8u64 { o[i + 8] = y[i] }
-    o
-}
 
 /// A vector of differences: just enough arithmetic for one Hadamard transform.
 trait Lanes {
@@ -142,7 +93,7 @@ fn narrow_u8(s: u64, r0: u64, rp0: u64, w: u64, h: u64) -> i64 needs { std.Unsaf
     let rp = mvu.px.span(rp0)
     let from = mvu.px.solid(s)
     let acc = std.simd.i16x16.splat(0)
-    for i in 0..w * h / 32 { acc = std.simd.i16x16.wrapping_add(acc, apart_u8(mvu.px.rd<[u8; 32]>(from + 32 * i), first32(r + 32 / w * i * rp, rp, w))) }
+    for i in 0..w * h / 32 { acc = std.simd.i16x16.wrapping_add(acc, apart_u8(mvu.px.rd<[u8; 32]>(from + 32 * i), mvu.px.gather32(r + 32 / w * i * rp, rp, w, 32 / w))) }
     // 256 bytes at most, so the sum fits 16 bits.
     std.simd.i16x16.reduce_add(acc).to_i64() & 65535
 }
@@ -150,7 +101,7 @@ fn narrow_u8(s: u64, r0: u64, rp0: u64, w: u64, h: u64) -> i64 needs { std.Unsaf
 @inline(never) fn sad_8x8(s: u64, r: u64, rp: u64) -> i64 needs { std.Unsafe } { narrow_u8(s, r, rp, 8, 8) }
 @inline(never) fn sad_4x4(s: u64, r0: u64, rp0: u64) -> i64 needs { std.Unsafe } {
     let a = std.simd.u8x16.from_array(mvu.px.rd<[u8; 16]>(s))
-    let b = std.simd.u8x16.from_array(first16(mvu.px.solid(r0), mvu.px.span(rp0), 4))
+    let b = std.simd.u8x16.from_array(mvu.px.gather16(mvu.px.solid(r0), mvu.px.span(rp0), 4, 4))
     std.simd.i16x16.reduce_add(std.simd.i16x16.widen_u8(std.simd.u8x16.wrapping_sub(std.simd.u8x16.max(a, b), std.simd.u8x16.min(a, b)))).to_i64()
 }
 
@@ -210,7 +161,7 @@ fn blocks_u16(s0: u64, r0: u64, rp0: u64, w: u64, h: u64) -> i64 needs { std.Uns
     for i in 0..h / rows {
         for k in 0..across {
             let a = lowered(mvu.px.rd<[u8; 32]>(s + 32 * (i * across + k)))
-            let b = lowered(first32(r + i * rows * rp + 32 * k, rp, 2 * w))
+            let b = lowered(mvu.px.gather32(r + i * rows * rp + 32 * k, rp, 2 * w, 16 / w))
             let d = std.simd.i16x16.wrapping_sub(std.simd.i16x16.max(a, b), std.simd.i16x16.min(a, b)) ^ std.simd.i16x16.splat(-32768)
             acc = std.simd.i32x8.wrapping_add(acc, std.simd.i16x16.madd(d, std.simd.i16x16.splat(1)))
         }
@@ -310,10 +261,8 @@ pub fn sad<T: std.Copy>(s: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { 
 /// Row `y` of 4x4 blocks as 16 lanes: 16 bytes across, or rows `y` and `y + 4` of 8, or fewer filled up with zeros.
 @inline(always) @overflow(wrap)
 fn lanes_u8(a: u64, pitch: u64, w: u64, h: u64) -> simd<i16, 16> needs { std.Unsafe } {
-    let x = if w >= 16 { mvu.px.rd<[u8; 16]>(a) } else {
-        let none = [0u8; 8]
-        if w == 4 { join8(join4(mvu.px.rd<[u8; 4]>(a), [0, 0, 0, 0]), none) } else { join8(mvu.px.rd<[u8; 8]>(a), if h == 8 { mvu.px.rd<[u8; 8]>(a + 4 * pitch) } else { none }) }
-    }
+    // Rows `y` and `y + 4` are four apart.
+    let x = mvu.px.gather16(a, 4 * pitch, w, if w == 8 && h == 8 { 2 } else { 1 })
     std.simd.i16x16.widen_u8(std.simd.u8x16.from_array(x))
 }
 @inline(always) @overflow(wrap)
@@ -351,19 +300,12 @@ fn satd_u8(s: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } 
 /// The same for 16-bit samples, `lowered`.
 @inline(always) @overflow(wrap)
 fn lanes_u16(a: u64, pitch: u64, w: u64, h: u64) -> simd<i16, 16> needs { std.Unsafe } {
-    if w >= 16 { return lowered(mvu.px.rd<[u8; 32]>(a)) }
-    let none = std.simd.u8x16.splat(0)
-    let o = [0u8; 32]
-    std.simd.u8x16.store(if w == 4 { std.simd.u8x16.from_array(join8(mvu.px.rd<[u8; 8]>(a), [0u8; 8])) } else { std.simd.u8x16.from_array(mvu.px.rd<[u8; 16]>(a)) }, mut o, 0)
-    std.simd.u8x16.store(if w == 8 && h == 8 { std.simd.u8x16.from_array(mvu.px.rd<[u8; 16]>(a + 4 * pitch)) } else { none }, mut o, 16)
-    lowered(o)
+    lowered(mvu.px.gather32(a, 4 * pitch, 2 * w, if w == 8 && h == 8 { 2 } else { 1 }))
 }
 /// The differences of a row, each two neighbours added up, or with a `sign` of -1 subtracted.
 @inline(always)
 fn paired_u16(x: simd<i16, 16>, y: simd<i16, 16>, sign: i16) -> Int8 {
-    let m = [1i16; 16]
-    for i in 0u64..8u64 { m[2 * i + 1] = sign }
-    let by = std.simd.i16x16.from_array(m)
+    let by = mvu.px.pairs(1, sign)
     Int8 { v: std.simd.i32x8.wrapping_sub(std.simd.i16x16.madd(x, by), std.simd.i16x16.madd(y, by)) }
 }
 @inline(always) @overflow(wrap)

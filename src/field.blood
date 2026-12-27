@@ -93,6 +93,38 @@ pub struct Field {
 pub fn Field.has_vectors(f: Field) -> bool { f.state == State.Vectors }
 pub fn Field.at(f: Field, bx: i32, by: i32) -> Mv { f.mv[(by * f.layout.nx + bx).to_u64()] }
 
+/// What a SAD for 8x8 blocks of 8-bit luma has to be multiplied by for the blocks of this layout.
+pub fn Layout.sad_scale(l: Layout) -> f64 {
+    let g = l.geo
+    let luma = (l.grid.bx * l.grid.by).to_f64() / 64.0
+    let both = if g.chroma != 0 { 1.0 + 2.0 / (g.xr * g.yr).to_f64() } else { 1.0 }
+    luma * both * (((1i32 << std.num.min(16i32, g.bits)) - 1).to_f64() / 255.0)
+}
+/// `x` times a `sad_scale`, rounded.
+pub fn scaled(x: i64, by: f64) -> i64 { std.f64.fma(x.to_f64(), by, 0.5).to_i64() }
+
+/// A scene change: more than `blocks` blocks have a SAD above `sad`.
+@derive(Copy)
+pub struct Cut {
+    sad: i64
+    blocks: f32
+}
+/// The `thscd1` and `thscd2` arguments, for vectors of layout `l`.
+pub fn mvu.filter.Making.cut(m: mvu.filter.Making, l: Layout) -> Cut needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let sad = m.args.long("thscd1") ?? 400
+    let share = m.args.float_at("thscd2", 0) ?? 51.0
+    mvu.filter.check(sad >= 0 && sad <= 16320, "thscd1 must be between 0 and 16320")?
+    mvu.filter.check(share >= 0.0 && share <= 100.0, "thscd2 must be a percentage between 0 and 100")?
+    Cut { sad: scaled(sad, l.sad_scale()), blocks: (share.to_f64() * l.nx.to_f64() * l.ny.to_f64() / 100.0).to_f32() }
+}
+/// Whether the frame has vectors, and they do not cross a scene change.
+pub fn Field.usable(f: Field, c: Cut) -> bool {
+    if !f.has_vectors() { return false }
+    let n = 0i32
+    for m in f.mv { if m.sad > c.sad { n += 1 } }
+    n.to_f32() <= c.blocks
+}
+
 /// Where a block of layout `l` lies among the blocks of this field: the first of the two columns or rows around its
 /// centre, how far the centre is past that one's, and both, kept inside the field.
 fn around(center: i32, blk: i32, step: i32, n: i32) -> (i32, i32, i32) {

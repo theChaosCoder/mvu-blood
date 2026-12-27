@@ -227,6 +227,54 @@ def test_recalculate(t, A, B, fmt):
         t.case(f"{fmt} Recalculate {what}", *(lambda X=X, z=z: X.Recalculate(s, vec) for X, z in ((A, 0), (B, 0))))
 
 
+GRIDS = ((4, 0), (4, 2), ([8, 4], [2, 2]), (8, 0), (8, 4), ([16, 2], [4, 0]), ([16, 8], [0, 4]), (16, 0), (16, 8), ([32, 16], 8), (32, 16), ([64, 32], [16, 0]), (64, 32),
+         ([128, 64], 0), (128, 64))
+
+
+def test_degrain(t, A, B, fmt):
+    src = source(fmt, *even(fmt), 5)
+    gray = fmt.startswith("GRAY")
+    def both(name, radius=1, sup={}, first={}, pick=None, clip=src, over=lambda s, v: {}, **kw):
+        s = keep(A.Super(src, **{"blksize": 8, "overlap": 4, "pad": 16, **sup}))
+        v = [keep(x) for x in A.AnalyseMany(s, radius=radius, **first)]
+        args = {"clip": clip, "super": s, "vectors": pick(v) if pick else v, **kw, **over(s, v)}
+        for f in ("Degrain", f"Degrain{radius}"):
+            t.case(f"{fmt} {f} {name} {sup} {first} {kw}", *(lambda X=X: getattr(X, f)(**args) for X in (A, B)))
+    for (blk, ov), th in itertools.product(GRIDS, (400, 3000)):
+        both("grid", sup=dict(blksize=blk, overlap=ov), thsad=th, thscd1=2000)
+    for pel, radius in itertools.product((1, 2, 4), (1, 2, 3, 4)):
+        both("pel", radius, dict(pel=pel), thsad=1000, thsad2=300, thscd1=1000)
+    both("radius", 25, thsad=[2000, 900], thsad2=[500, 1500], thscd1=16320)
+    for kw in (dict(), dict(thsad=0), dict(thsad=-5), dict(thsad=[800, 300]), dict(thsad=900, limit=3), dict(thsad=5000, limit=[2, 0.4]), dict(thsad=5000, limit=0.01),
+               dict(thsad=900, limit=300), dict(thsad=900, limit=float("nan")), dict(planes=0), dict(thscd1=0), dict(thscd1=50, thscd2=100), dict(thscd1=300, thscd2=20.5),
+               dict(thscd2=0), dict(weights=[1, 2, 3, 4, 5]), dict(weights=[0, 0, 0, 0, 0]), dict(weights=[1, 0, 0, 3, 1]), dict(weights=[0, 7, 1, 0, 0])) \
+            + (() if gray else (dict(planes=[1, 2]), dict(planes=[2, 0], thsad=[500, 501]), dict(thsad=[500, 2000], limit=[5, 1]))):
+        both("option", 2, **{"thscd1": 1500, **kw})
+    both("luma", first=dict(chroma=False), thsad=900)
+    both("delta", first=dict(delta=2), thsad=900, thscd1=2000)
+    both("satd", first=dict(satd=True), thsad=900)
+    both("other clip", clip=src.std.FlipVertical(), thsad=900, planes=0)
+    for one in (False, True):
+        both("centersuper", thsad=2000, over=lambda s, v: dict(centersuper=keep(A.Super(src.std.FlipHorizontal(), blksize=8, overlap=4, pad=16, onelevel=one))))
+    for kw in (dict(planes=3), dict(planes=[0, 0]), dict(planes=-1), dict(limit=0), dict(limit=-1), dict(limit=[1, 2, 3]), dict(thsad=[1, 2, 3]), dict(thsad=2**31 - 1),
+               dict(thsad=[400, 2**31 - 1]), dict(thsad2=2**31 - 1), dict(thscd1=-1), dict(thscd1=16321), dict(thscd2=-1), dict(thscd2=101), dict(weights=[1, 1]),
+               dict(weights=[1, -1, 1]), dict(weights=[1, 2**31 - 1, 1]), dict(prefix="Other")):
+        both("errors", **kw)
+    both("errors swapped", 2, pick=lambda v: v[2:] + v[:2])
+    both("errors odd", 2, pick=lambda v: v[:3])
+    both("errors same side", 2, pick=lambda v: [v[0], v[0], v[2], v[3]])
+    both("errors too few", 2, pick=lambda v: v[:2])
+    both("errors none", pick=lambda v: [src, src])
+    both("errors short", pick=lambda v: [x[:3] for x in v])
+    both("errors clip", clip=src.resize.Point(64, 64))
+    both("errors mixed", pick=lambda v: [v[0][:2] + v[1][2:], v[1]], thscd1=9000)
+    both("errors centersuper", over=lambda s, v: dict(centersuper=A.Super(src, blksize=8, overlap=4, pad=16, pel=1)))
+    small = source(fmt, 16, 16, 3)
+    s = keep(A.Super(small, blksize=16, overlap=8, pad=16, pel=1, onelevel=True))
+    v = [keep(x) for x in A.AnalyseMany(s, radius=1)]
+    t.case(f"{fmt} Degrain one block", *(lambda X=X: X.Degrain(small, s, v, thsad=2000) for X in (A, B)))
+
+
 TESTS = {k[5:]: v for k, v in list(globals().items()) if k.startswith("test_")}
 
 

@@ -1,0 +1,451 @@
+/// `Degrain`: the mean of a frame and its motion compensated neighbours, weighted by how well each block matches.
+namespace mvu.degrain
+
+pub const ARGS: str = "clip:vnode;super:vnode;vectors:vnode[];thsad:int[]:opt;thsad2:int[]:opt;planes:int[]:opt;limit:float[]:opt;thscd1:int:opt;thscd2:float:opt;weights:int[]:opt;centersuper:vnode:opt;prefix:data:opt;"
+pub const MAX_RADIUS: i32 = 25
+
+@derive(Copy)
+struct Spec {
+    clip: u64
+    super: u64
+    /// The super clip that the current frame comes from.
+    center: u64
+    vi: mvu.vs.Info
+    geo: mvu.pyramid.Geometry
+    center_geo: mvu.pyramid.Geometry
+    /// What the vector clips' first frames say, but for the reference's offset, which `delta` has.
+    layout: mvu.field.Layout
+    cut: mvu.field.Cut
+    /// The number of references, a backward and a forward one for each step of the radius.
+    refs: u64
+    vectors: [u64; 50]
+    delta: [i32; 50]
+    /// The SADs from which a reference no longer counts, for luma and for chroma.
+    limits: [[i64; 50]; 2]
+    /// What the weights of the current frame and the references are multiplied by.
+    share: [i32; 51]
+    process: [bool; 3]
+    /// How far a sample may change; infinite for any.
+    limit: [f32; 3]
+    /// The windows for luma and for chroma.
+    windows: [u64; 2]
+}
+
+/// `Degrain` itself: picks the radius by the number of vector clips.
+pub fn make_any(args: mvu.vs.Map, out: mvu.vs.Map) needs { mvu.vs.Sys, mvu.Callbacks } {
+    let n = args.count("vectors")
+    if n % 2 != 0 {
+        out.set_error("Degrain: number of vectors must be even")
+        return
+    }
+    if n < 2 || n > 2 * MAX_RADIUS {
+        out.set_error("Degrain: number of vector pairs must be between 1 and $MAX_RADIUS")
+        return
+    }
+    let m = mvu.filter.Making.new(args, out, mvu.DEGRAIN + (n / 2).to_u64())
+    make(mut m) catch { mvu.vs.Bad { why } => m.refuse(why) }
+    let _ = out.wrap_error("Degrain: ")
+}
+
+pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
+    let radius = (m.id - mvu.DEGRAIN).to_i32()
+    let process = planes(m)?
+    let share = shares(m, radius)?
+    let clip = m.node("clip")?
+    let vi = m.vs.info(clip)
+    let super = m.node("super")?
+    let geo = mvu.pyramid.describe(m.vs, super, m.prefix)?.geo
+    let given = m.args.count("vectors")
+    if given != 2 * radius { fail mvu.vs.Bad { why: "the number of vector clips must be exactly ${2 * radius}" } }
+    let vectors = [0u64; 50]
+    let delta = [0i32; 50]
+    let layout: Option<mvu.field.Layout> = .None
+    for r in 0..given {
+        let i = r.to_u64()
+        vectors[i] = m.node_at("vectors", r)?
+        let l = mvu.field.describe(m.vs, vectors[i], m.prefix)?.layout
+        let first = layout ?? l
+        layout = .Some(first)
+        delta[i] = l.delta
+        mvu.filter.check(l.matches(first), "The motion vectors passed are not compatible with each other")?
+        mvu.filter.check(l.suits(geo), "The motion vectors passed are not compatible with the super clip")?
+        if r % 2 == 1 {
+            mvu.filter.check(l.delta == -delta[i - 1], "forward and backward vector clips must be symmetric in their delta frame")?
+            mvu.filter.check(r < 2 || distance(delta[i - 2]) < distance(l.delta), "vector clips must have increasing number of delta frames")?
+        }
+    }
+    let l = layout ?? mvu.field.lay_out(geo, mvu.pyramid.Grid { bx: 8, by: 8 }, false, 1)?
+    mvu.filter.check(geo.fits(vi), "super clip is not compatible with the source clip")?
+    let center = m.node("centersuper")?
+    let center_geo = geo
+    if center != 0 {
+        center_geo = mvu.pyramid.describe(m.vs, center, m.prefix)?.geo
+        mvu.filter.check(center_geo.matches(geo), "centersuper must be created with the same Super arguments as super")?
+    }
+    m.lasts(super, "super", vi.frames, "clip")?
+    if center != 0 { m.lasts(center, "centersuper", vi.frames, "clip")? }
+    for r in 0..given { m.lasts(vectors[r.to_u64()], "vectors", vi.frames, "clip")? }
+
+    let near = m.pair("thsad", 400, 400)?
+    let far = m.pair("thsad2", near.0, near.1)?
+    let cut = m.cut(l)?
+    let limits = [thresholds(l, near.0, far.0, radius, "luma")?, thresholds(l, near.1, far.1, radius, "chroma")?]
+    let limit = changes(m, vi.format)?
+
+    let grid = [l.grid, l.grid.over(geo.ratio(1))]
+    let z = vi.format.bytes.to_u64()
+    let luma = mvu.mosaic.window_bytes(z, grid[0])
+    let windows = m.tables(luma + mvu.mosaic.window_bytes(z, grid[1]))
+    mvu.mosaic.draw_windows(z, windows, grid[0])
+    mvu.mosaic.draw_windows(z, windows + luma, grid[1])
+
+    m.uses(clip, mvu.vs.STRICT_SPATIAL)
+    m.uses(super, mvu.vs.GENERAL)
+    if center != 0 { m.uses(center, mvu.vs.STRICT_SPATIAL) }
+    for r in 0..given { m.uses(vectors[r.to_u64()], mvu.vs.STRICT_SPATIAL) }
+    let s = Spec {
+        clip
+        super
+        center: if center != 0 { center } else { super }
+        vi
+        geo
+        center_geo
+        layout: l
+        cut
+        refs: given.to_u64()
+        vectors
+        delta
+        limits
+        share
+        process
+        limit
+        windows: [windows, windows + luma]
+    }
+    m.finish<Spec>(s, vi)
+}
+
+fn distance(delta: i32) -> i64 { std.num.max(delta.to_i64(), -delta.to_i64()) }
+
+/// The `planes` argument: which planes are processed.
+fn planes(m: mvu.filter.Making) -> [bool; 3] needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let n = m.args.count("planes")
+    let on = [n <= 0; 3]
+    for i in 0..n {
+        let p = m.args.int_at("planes", i) ?? 0
+        mvu.filter.check(p >= 0 && p < 3, "plane index out of range")?
+        mvu.filter.check(!on[p.to_u64()], "plane specified twice")?
+        on[p.to_u64()] = true
+    }
+    on
+}
+
+/// The `weights` argument, given from the last backward to the last forward reference with the current frame in the
+/// middle, in the order current, backward, forward, backward and so on.
+fn shares(m: mvu.filter.Making, radius: i32) -> [i32; 51] needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let share = [1i32; 51]
+    let n = m.args.count("weights")
+    if n < 0 { return share }
+    if n != 2 * radius + 1 { fail mvu.vs.Bad { why: "weights, if given, must have exactly ${2 * radius + 1} elements" } }
+    // The largest weight that keeps the sum of all of them, times 256, in 32 bits.
+    let most = 2147483646 / (256 * n)
+    for i in 0..n {
+        let from = if i == 0 { radius } else { if i % 2 == 1 { radius - (i + 1) / 2 } else { radius + i / 2 } }
+        let x = m.args.int_at("weights", from) ?? 0
+        if x < 0 || x > most { fail mvu.vs.Bad { why: "weights must be between 0 and $most" } }
+        share[i.to_u64()] = x
+    }
+    share
+}
+
+/// The SAD thresholds of all references: `near` for the closest ones, turning into `far` for the farthest.
+fn thresholds(l: mvu.field.Layout, near: i32, far: i32, radius: i32, which: str) -> [i64; 50] fails { mvu.vs.Bad } {
+    let by = l.sad_scale()
+    let a = mvu.field.scaled(near.to_i64(), by)
+    let b = mvu.field.scaled(far.to_i64(), by)
+    if a >= 2147483647 || b >= 2147483647 {
+        fail mvu.vs.Bad { why: "with this block size and video format, the thsad/thsad2 $which values must not exceed ${(2147483646.0 / by).to_i64()} or some calculations would overflow" }
+    }
+    let out = [a; 50]
+    for r in 2..=2 * radius - 1 {
+        let x = (r / 2).to_f64() * std.f64.PI / (radius - 1).to_f64()
+        let part = (1.0 - std.f64.cos(x)) * 0.5
+        out[r.to_u64()] = std.f64.floor(std.f64.fma(part, (b - a).to_f64(), a.to_f64()) + 0.5).to_i64()
+    }
+    out
+}
+
+/// The `limit` argument, in samples, for each plane.
+fn changes(m: mvu.filter.Making, f: mvu.vs.Format) -> [f32; 3] needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let any = std.f32.INFINITY
+    let given = m.pair_real("limit", any, any)?
+    let out = [given.0, given.1, given.1]
+    for p in 0u64..3u64 {
+        let x = out[p]
+        if !std.f32.is_finite(x) {
+            out[p] = any
+            continue
+        }
+        mvu.filter.check(x > 0.0, "limit must be non-negative")?
+        if f.sample == 0 { out[p] = if x >= ((1i32 << f.bits) - 1).to_f32() { any } else { std.f32.floor(x + 0.5) } }
+    }
+    out
+}
+
+pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let v = c.vs
+    let s = c.spec<Spec>()
+    if !c.ready {
+        for r in 0..s.refs {
+            c.request(c.n, s.vectors[r])
+            if s.inside(c.n, r) { c.request(c.n + s.delta[r], s.super) }
+        }
+        c.request(c.n, s.center)
+        c.request(c.n, s.clip)
+        return 0
+    }
+    let held: Vec<u64> = []
+    defer { for i in 0..held.len() { v.free_frame(held[i]) } }
+    let fields: Vec<mvu.field.Field> = []
+    let others: Vec<mvu.pyramid.Pyramid> = []
+    // The references that can be used.
+    let live: Vec<u64> = []
+    for r in 0..s.refs {
+        let vf = c.fetch(c.n, s.vectors[r])
+        held.push(vf)
+        let f = mvu.field.load_like(v, vf, c.prefix(), true, mvu.field.Layout { delta: s.delta[r], ..s.layout })?
+        if !(f.usable(s.cut) && s.inside(c.n, r)) { continue }
+        let ref = c.fetch(c.n + s.delta[r], s.super)
+        held.push(ref)
+        others.push(mvu.pyramid.load_like(v, ref, c.prefix(), 1, s.geo)?)
+        fields.push(f)
+        live.push(r)
+    }
+    let cf = c.fetch(c.n, s.center)
+    held.push(cf)
+    let cur = mvu.pyramid.load_like(v, cf, c.prefix(), 1, s.center_geo)?
+    let src = c.fetch(c.n, s.clip)
+    held.push(src)
+    let shared = [0u64; 3]
+    for p in 0u64..3u64 { if !s.process[p] { shared[p] = src } }
+    let dst = v.new_frame_sharing(s.vi, shared, src)
+    // Weights are made for luma or for chroma, or once for both if their thresholds agree.
+    let weights: Vec<u16> = []
+    let made = 2u64
+    for p in 0..s.vi.format.planes {
+        if !s.process[p.to_u64()] { continue }
+        let set = if p == 0 || s.limits[0] == s.limits[1] { 0u64 } else { 1 }
+        if set != made { weights = weigh(s, fields, live, s.limits[set]) }
+        made = set
+        let to = mvu.mosaic.area(v, dst, p)
+        plane(s, to, p, cur, others, fields, weights)
+    }
+    dst
+}
+fn Spec.inside(s: Spec, n: i32, r: u64) -> bool { n + s.delta[r] >= 0 && n + s.delta[r] < s.vi.frames }
+
+/// For every block the weights of the current frame and of the usable references, which add up to 256.
+@overflow(wrap)
+fn weigh(s: Spec, fields: [mvu.field.Field], live: [u64], limits: [i64; 50]) -> Vec<u16> {
+    let n = fields.len() + 1
+    let blocks = s.layout.blocks()
+    let out: Vec<u16> = Vec.filled(blocks * n, 0)
+    // All references count into the sum with their share, also those that weigh nothing.
+    let sum: Vec<i32> = Vec.filled(blocks, 256 * s.share[0] + 1)
+    let raw: Vec<i32> = Vec.filled(blocks * n, 0)
+    for k in 1..n {
+        let most = limits[live[k - 1]]
+        let share = s.share[live[k - 1] + 1]
+        let mv = fields[k - 1].mv[..]
+        for i in 0..blocks {
+            let w = weight(most, mv[i].sad) * share
+            raw[i * n + k] = w
+            sum[i] += w
+        }
+    }
+    for i in 0..blocks {
+        let by = 256.0 / sum[i].to_f64()
+        let rest = 256i32
+        for k in 1..n {
+            let w = (raw[i * n + k].to_f64() * by).to_i32()
+            out[i * n + k] = w.to_u16()
+            rest -= w
+        }
+        out[i * n] = std.num.max(rest, 0i32).to_u16()
+    }
+    out
+}
+/// 256 for a perfect match, 0 from the threshold on.
+@inline(always)
+fn weight(most: i64, sad: i64) -> i32 {
+    if sad >= most { return 0 }
+    let r = sad.to_f64() / most.to_f64()
+    (256.0 * std.f64.fma(-r, r, 1.0) / std.f64.fma(r, r, 1.0)).to_i32()
+}
+
+/// Writes the weighted means of the 32 bytes that `gather32` takes from each of `n` blocks. The weights add up to 256.
+@inline(always) @overflow(wrap)
+fn mix32(z: u64, to: u64, from: [u64; 51], at: u64, pitch: u64, weights: [u16; 51], n: u64, row: u64, rows: u64) needs { std.Unsafe } {
+    let o = [0u8; 32]
+    match z {
+        1 => {
+            // The bytes 0, 2, 4 .. and 1, 3, 5 .. apart, so that the products fit 16 bits.
+            let low = std.simd.i16x16.splat(255)
+            let even = std.simd.i16x16.splat(128)
+            let odd = std.simd.i16x16.splat(128)
+            for k in 0..n {
+                let b = mvu.px.gather32(from[k] + at, pitch, row, rows)
+                let p = std.simd.i16x16.load(b, 0)
+                let w = std.simd.i16x16.splat(weights[k].to_i16())
+                even = even + (p & low) * w
+                odd = odd + ((p >> std.simd.i16x16.splat(8)) & low) * w
+            }
+            std.simd.i16x16.store(((even >> std.simd.i16x16.splat(8)) & low) | (odd & std.simd.i16x16.splat(-256)), mut o, 0)
+        }
+        2 => {
+            // The same for 16-bit samples, which are taken as signed ones, 32768 lower.
+            let even = std.simd.i32x8.splat(256 * 32768 + 128)
+            let odd = std.simd.i32x8.splat(256 * 32768 + 128)
+            for k in 0..n {
+                let b = mvu.px.gather32(from[k] + at, pitch, row, rows)
+                let p = std.simd.i16x16.load(b, 0) ^ std.simd.i16x16.splat(-32768)
+                even = even + std.simd.i16x16.madd(p, mvu.px.pairs(weights[k].to_i16(), 0))
+                odd = odd + std.simd.i16x16.madd(p, mvu.px.pairs(0, weights[k].to_i16()))
+            }
+            std.simd.i32x8.store(((even >> std.simd.i32x8.splat(8)) & std.simd.i32x8.splat(65535)) | ((odd << std.simd.i32x8.splat(8)) & std.simd.i32x8.splat(-65536)), mut o, 0)
+        }
+        _ => {
+            let b = mvu.px.gather32(from[0] + at, pitch, row, rows)
+            let sum = std.simd.f32x8.mul(std.simd.f32x8.load(b, 0), std.simd.f32x8.splat(weights[0].to_f32()))
+            for k in 1..n {
+                let c = mvu.px.gather32(from[k] + at, pitch, row, rows)
+                sum = std.simd.f32x8.fma(std.simd.f32x8.load(c, 0), std.simd.f32x8.splat(weights[k].to_f32()), sum)
+            }
+            std.simd.f32x8.store(std.simd.f32x8.mul(sum, std.simd.f32x8.splat(0.00390625)), mut o, 0)
+        }
+    }
+    mvu.px.wr<[u8; 32]>(to, o)
+}
+@inline(always) @overflow(wrap)
+fn mix_rows(z: u64, to0: u64, from: [u64; 51], pitch0: u64, weights: [u16; 51], n: u64, row: u64, h: u64) needs { std.Unsafe } {
+    let to = mvu.px.solid(to0)
+    let pitch = mvu.px.span(pitch0)
+    if row * h < 32 {
+        mix32(z, to, from, 0, pitch, weights, n, row, h)
+        return
+    }
+    let rows = if row < 32 { 32 / row } else { 1 }
+    for y in 0..h / rows {
+        for x in 0..(row + 31) / 32 { mix32(z, to + y * rows * row + 32 * x, from, y * rows * pitch + 32 * x, pitch, weights, n, row, rows) }
+    }
+}
+@inline(always)
+fn mix_block(z: u64, to: u64, from: [u64; 51], pitch: u64, weights: [u16; 51], n: u64, row: u64, h: u64) needs { std.Unsafe } {
+    match row {
+        2 => mix_rows(z, to, from, pitch, weights, n, 2, h)
+        4 => mix_rows(z, to, from, pitch, weights, n, 4, h)
+        8 => mix_rows(z, to, from, pitch, weights, n, 8, h)
+        16 => mix_rows(z, to, from, pitch, weights, n, 16, h)
+        _ => mix_rows(z, to, from, pitch, weights, n, row & 0x3E0, h)
+    }
+}
+@inline(always)
+fn mix_some(z: u64, to: u64, from: [u64; 51], pitch: u64, weights: [u16; 51], n: u64, row: u64, h: u64) needs { std.Unsafe } {
+    match n {
+        2 => mix_block(z, to, from, pitch, weights, 2, row, h)
+        3 => mix_block(z, to, from, pitch, weights, 3, row, h)
+        4 => mix_block(z, to, from, pitch, weights, 4, row, h)
+        5 => mix_block(z, to, from, pitch, weights, 5, row, h)
+        _ => mix_block(z, to, from, pitch, weights, std.num.min(n, 51u64), row, h)
+    }
+}
+/// The weighted mean of `n` blocks of one pitch: `h` rows of `row` bytes, made of samples of `z` bytes.
+fn mix(z: u64, to: u64, from: [u64; 51], pitch: u64, weights: [u16; 51], n: u64, row: u64, h: u64) needs { std.Unsafe } {
+    match z {
+        1 => mix_some(1, to, from, pitch, weights, n, row, h)
+        2 => mix_some(2, to, from, pitch, weights, n, row, h)
+        _ => mix_some(4, to, from, pitch, weights, n, row, h)
+    }
+}
+
+/// Renders one plane.
+@overflow(wrap)
+fn plane(s: Spec, to: mvu.mosaic.Area, p: i32, cur: mvu.pyramid.Pyramid, others: [mvu.pyramid.Pyramid], fields: [mvu.field.Field], weights: [u16]) needs { mvu.vs.Sys } {
+    let z = s.vi.format.bytes.to_u64()
+    let l = s.layout
+    let ratio = s.geo.ratio(p)
+    let g = l.grid.over(ratio)
+    let log = mvu.pyramid.log2(s.geo.pel)
+    let across = mvu.pyramid.log2(ratio.0)
+    let down = mvu.pyramid.log2(ratio.1)
+    let here = cur.plane(0, p)
+    let first = here.inner()
+    let refs = others.len()
+    let there: Vec<mvu.pyramid.Plane> = []
+    for o in others { there.push(o.plane(0, p)) }
+    // The blocks to mix, the current frame's first, and their weights.
+    let from = [0u64; 51]
+    let w = [0u16; 51]
+    mvu.mosaic.lay(z, to, g, l.nx, l.ny, s.windows[std.num.min(p.to_u64(), 1u64)], s.vi.format.bits) { x, y, place =>
+        let at = (y * l.nx + x).to_u64()
+        let row = at * (refs + 1)
+        from[0] = first + (y * (g.by - g.oy)).to_u64() * here.pitch + (x * (g.bx - g.ox) * here.bytes).to_u64()
+        w[0] = weights[row]
+        let n = 1u64
+        for r in 0..refs {
+            let part = weights[row + r + 1]
+            if part == 0 { continue }
+            let m = fields[r].mv[at]
+            let vx = ((x * l.step_x()) << log) + m.x
+            let vy = ((y * l.step_y()) << log) + m.y
+            from[n] = there[r].reach(there[r].inner(), log, vx >> across, vy >> down)
+            w[n] = part
+            n += 1
+        }
+        // The current frame then has the whole weight.
+        if n == 1 { (from[0], here.pitch) } else {
+            let bytes = g.bx.to_u64() * z
+            mix(z, place, from, here.pitch, w, n, bytes, g.by.to_u64())
+            (place, bytes)
+        }
+    }
+    let limit = s.limit[p.to_u64()]
+    if std.f32.is_finite(limit) {
+        for y in 0..to.h.to_u64() {
+            let row = to.at + y * to.pitch
+            let from = first + y * here.pitch
+            match z {
+                1 => hold<u8>(row, from, to.w.to_u64(), limit)
+                2 => hold<u16>(row, from, to.w.to_u64(), limit)
+                _ => hold<f32>(row, from, to.w.to_u64(), limit)
+            }
+        }
+    }
+}
+
+/// Keeps `n` samples within `limit` of others.
+@overflow(wrap)
+fn hold<T: mvu.px.Px + std.Copy>(to: u64, from: u64, n: u64, limit: f32) needs { std.Unsafe } {
+    let z = std.mem.size_of<T>()
+    let x = 0u64
+    while x + 16 <= n {
+        let a = mvu.px.rd<[T; 16]>(to + x * z)
+        let b = mvu.px.rd<[T; 16]>(from + x * z)
+        for i in 0u64..16u64 { a[i] = held<T>(a[i], b[i], limit) }
+        mvu.px.wr<[T; 16]>(to + x * z, a)
+        x += 16
+    }
+    while x < n {
+        mvu.px.wr<T>(to + x * z, held<T>(mvu.px.rd<T>(to + x * z), mvu.px.rd<T>(from + x * z), limit))
+        x += 1
+    }
+}
+@inline(always) @overflow(wrap)
+fn held<T: mvu.px.Px>(x: T, around: T, limit: f32) -> T {
+    if mvu.px.Px.is_float<T>() {
+        let a = mvu.px.Px.real(around)
+        return mvu.px.Px.of_real<T>(std.num.clamp(mvu.px.Px.real(x), a - limit, a + limit))
+    }
+    let a = mvu.px.Px.int(around)
+    let by = limit.to_i32()
+    mvu.px.Px.of_int<T>(std.num.clamp(mvu.px.Px.int(x), a - by, a + by))
+}

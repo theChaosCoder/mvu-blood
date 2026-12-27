@@ -3,7 +3,8 @@
 Every input of the filter under test is rendered into a forced cache first, so
 only the filter itself is timed. Each case is repeated and the best run counts.
 """
-import argparse, json, time
+import argparse, json, os, time
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # its idle threads would compete with the filter
 import numpy as np
 import vapoursynth as vs
 
