@@ -20,7 +20,12 @@ pub const ANALYSE_MANY: u64 = 2
 pub const RECALCULATE: u64 = 3
 /// `Degrain`, followed by `Degrain1` to `Degrain25`.
 pub const DEGRAIN: u64 = 4
-const FILTERS: u64 = 30
+pub const COMPENSATE: u64 = 30
+pub const LENGTH_MASK: u64 = 31
+pub const SAD_MASK: u64 = 32
+pub const OCCLUSION_MASK: u64 = 33
+pub const SCDETECTION: u64 = 34
+const FILTERS: u64 = 35
 
 /// A filter's name and its signature in VapourSynth's notation.
 pub struct Entry {
@@ -39,6 +44,11 @@ pub fn entry(id: u64) -> Entry {
         ANALYSE_MANY => Entry { name: "AnalyseMany", args: "${mvu.analyse.ARGS}radius:int:opt;prefix:data:opt;", ret: many }
         RECALCULATE => Entry { name: "Recalculate", args: mvu.recalculate.ARGS, ret: many }
         DEGRAIN => Entry { name: "Degrain", args: mvu.degrain.ARGS, ret: one }
+        COMPENSATE => Entry { name: "Compensate", args: mvu.compensate.ARGS, ret: one }
+        LENGTH_MASK => Entry { name: "VectorLengthMask", args: mvu.mask.ARGS, ret: one }
+        SAD_MASK => Entry { name: "SADMask", args: mvu.mask.ARGS, ret: one }
+        OCCLUSION_MASK => Entry { name: "OcclusionMask", args: mvu.mask.ARGS, ret: one }
+        SCDETECTION => Entry { name: "SCDetection", args: mvu.scdetection.ARGS, ret: one }
         _ => Entry { name: "Degrain${id - DEGRAIN}", args: mvu.degrain.ARGS, ret: one }
     }
 }
@@ -48,6 +58,9 @@ fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, Callbacks } fails { mvu.vs
     match m.id {
         SUPER => mvu.supers.make(mut m)?
         ANALYSE => mvu.analyse.make(mut m, .None)?
+        COMPENSATE => mvu.compensate.make(mut m)?
+        LENGTH_MASK | SAD_MASK | OCCLUSION_MASK => mvu.mask.make(mut m)?
+        SCDETECTION => mvu.scdetection.make(mut m)?
         _ => mvu.degrain.make(mut m)?
     }
 }
@@ -57,6 +70,9 @@ fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
         SUPER => mvu.supers.frame(c)
         ANALYSE => mvu.analyse.frame(c)?
         RECALCULATE => mvu.recalculate.frame(c)?
+        COMPENSATE => mvu.compensate.frame(c)?
+        LENGTH_MASK | SAD_MASK | OCCLUSION_MASK => mvu.mask.frame(c)?
+        SCDETECTION => mvu.scdetection.frame(c)?
         _ => mvu.degrain.frame(c)?
     }
 }

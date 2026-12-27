@@ -115,6 +115,12 @@ pub fn Making.within(m: Making, key: str, default: i32, low: i32, high: i32) -> 
     if x < low || x > high { fail mvu.vs.Bad { why: "$key must be between $low and $high" } }
     x
 }
+/// A share given in percent, 100 by default, as a number from 0 to 256.
+pub fn Making.part(m: Making, key: str) -> i32 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let x = m.args.double(key) ?? 100.0
+    if !(x >= 0.0 && x <= 100.0) { fail mvu.vs.Bad { why: "$key must be between 0.0 and 100.0" } }
+    (x * 256.0 / 100.0).to_i32()
+}
 /// Frame requests past the end of a clip would silently repeat its last frame.
 pub fn Making.lasts(m: Making, node: u64, name: str, frames: i32, than: str) needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     if m.vs.info(node).frames < frames { fail mvu.vs.Bad { why: "$name must have at least as many frames as $than" } }

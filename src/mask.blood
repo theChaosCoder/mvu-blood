@@ -1,0 +1,235 @@
+/// `VectorLengthMask`, `SADMask` and `OcclusionMask`: a property of every block as brightness, scaled up to the frame.
+namespace mvu.mask
+
+pub const ARGS: str = "vectors:vnode;ml:float:opt;gamma:float:opt;time:float:opt;scval:float:opt;thscd1:int:opt;thscd2:float:opt;prefix:data:opt;"
+
+/// Farthest that the centres of neighbouring blocks may be apart: the largest block without overlap.
+const MAX_STEP: i32 = 128
+
+@derive(Copy)
+struct Spec {
+    vectors: u64
+    vi: mvu.vs.Info
+    layout: mvu.field.Layout
+    cut: mvu.field.Cut
+    /// 1 / `ml`
+    norm: f32
+    gamma: f32
+    part: i32
+    /// The brightness of frames without usable vectors.
+    blank: f32
+}
+
+pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
+    let gamma = m.args.float_at("gamma", 0) ?? 1.0
+    mvu.filter.check(std.f32.is_finite(gamma) && gamma >= 0.0, "gamma must be a finite non-negative value")?
+    let ml = m.args.float_at("ml", 0) ?? 100.0
+    mvu.filter.check(std.f32.is_finite(ml) && ml > 0.0, "ml must be a finite value greater than 0")?
+    let part = m.part("time")?
+    let vectors = m.node("vectors")?
+    let layout = mvu.field.describe(m.vs, vectors, m.prefix)?.layout
+    let vi = m.vs.info(vectors)
+    vi.width = layout.geo.real_w
+    vi.height = layout.geo.real_h
+    vi.format = m.vs.gray(layout.geo.sample(), layout.geo.bits)
+    let blank = m.args.float_at("scval", 0) ?? 0.0
+    if layout.geo.bits != 32 {
+        mvu.filter.check(std.f32.is_finite(blank), "scval must be a finite value for integer formats")?
+        blank = std.f32.trunc(blank + 0.5)
+        let max = (1i32 << std.num.min(16i32, layout.geo.bits)) - 1
+        if blank < 0.0 || blank > max.to_f32() { fail mvu.vs.Bad { why: "scval must be between 0 and $max" } }
+    }
+    let cut = m.cut(layout)?
+    let step = (layout.step_x(), layout.step_y())
+    mvu.filter.check(layout.nx >= 1 && layout.ny >= 1 && step.0 >= 1 && step.0 <= MAX_STEP && step.1 >= 1 && step.1 <= MAX_STEP, "unsupported block grid for mask resizing")?
+    m.uses(vectors, mvu.vs.STRICT_SPATIAL)
+    m.finish<Spec>(Spec { vectors, vi, layout, cut, norm: 1.0 / ml, gamma, part, blank }, vi)
+}
+
+pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let v = c.vs
+    let s = c.spec<Spec>()
+    if !c.ready {
+        c.request(c.n, s.vectors)
+        return 0
+    }
+    let vf = c.fetch(c.n, s.vectors)
+    defer v.free_frame(vf)
+    let field = mvu.field.load_like(v, vf, c.prefix(), true, s.layout)?
+    let dst = v.new_frame(s.vi.format, s.vi.width, s.vi.height, 0)
+    let to = mvu.mosaic.area(v, dst, 0)
+    let l = s.layout
+    if field.usable(s.cut) {
+        let shades = match c.id() {
+            mvu.LENGTH_MASK => lengths(s, field)
+            mvu.SAD_MASK => sads(s, field)
+            _ => occlusions(s, field)
+        }
+        enlarge(to, s.vi.format.bytes.to_u64(), shades, Axis { n: l.nx, size: l.grid.bx, step: l.step_x() }, Axis { n: l.ny, size: l.grid.by, step: l.step_y() })
+    } else { mvu.mosaic.paint(to, s.vi.format.bytes.to_u64(), s.blank) }
+    v.props_mut(dst).set_int("_Range", mvu.vs.RANGE_FULL)
+    dst
+}
+
+/// The brightest value of the format.
+fn Spec.max(s: Spec) -> f64 { if s.vi.format.sample == 1 { 1.0 } else { ((1i32 << s.vi.format.bits) - 1).to_f64() } }
+/// A brightness as the format can hold it. With a tiny `ml` a vector of length 0 has none; integers take 0 for it.
+fn Spec.held(s: Spec, x: f64) -> f32 {
+    let y = if x > s.max() { s.max() } else { x }
+    if s.vi.format.sample == 1 { y.to_f32() } else { y.to_i32().to_f32() }
+}
+
+/// The length of each vector.
+fn lengths(s: Spec, f: mvu.field.Field) -> Vec<f32> {
+    let pel = s.layout.geo.pel.to_f64()
+    let norm = (s.norm * s.norm).to_f64()
+    let power = (s.gamma / 2.0).to_f64()
+    let out: Vec<f32> = Vec.with_capacity(f.mv.len())
+    for m in f.mv {
+        let x = m.x.to_f64() / pel
+        let y = m.y.to_f64() / pel
+        out.push(s.held(s.max() * std.f64.pow(std.f64.fma(x, x, y * y) * norm, power)))
+    }
+    out
+}
+
+/// The SAD of each block, or for a `time` below 100 of the block that lies there by then.
+@overflow(wrap)
+fn sads(s: Spec, f: mvu.field.Field) -> Vec<f32> {
+    let l = s.layout
+    let norm = 4.0 * s.norm / (l.grid.bx * l.grid.by).to_f32()
+    let back = (256 - s.part) * 16
+    let slow = (back / (l.step_x() * l.geo.pel), back / (l.step_y() * l.geo.pel))
+    let depth = (std.num.min(16i32, l.geo.bits) - 8).to_i64()
+    let out: Vec<f32> = Vec.with_capacity(f.mv.len())
+    for by in 0..l.ny {
+        for bx in 0..l.nx {
+            let m = f.at(bx, by)
+            let x = bx - m.x * slow.0 / 4096
+            let y = by - m.y * slow.1 / 4096
+            let sad = if x < 0 || x >= l.nx || y < 0 || y >= l.ny { m.sad } else { f.at(x, y).sad }
+            out.push(s.held((s.max() * std.f64.pow(((sad >> depth).to_f32() * norm).to_f64(), s.gamma.to_f64())).to_f32().to_f64()))
+        }
+    }
+    out
+}
+
+/// How far neighbouring vectors run into each other, for all blocks that lie under it.
+fn occlusions(s: Spec, f: mvu.field.Field) -> Vec<f32> {
+    let l = s.layout
+    let out: Vec<f32> = Vec.filled(f.mv.len(), 0.0)
+    for by in 0..l.ny {
+        for bx in 0..l.nx {
+            let m = f.at(bx, by)
+            if bx < l.nx - 1 { s.cover(m.x - f.at(bx + 1, by).x, bx, l.nx, l.step_x(), mut out, by * l.nx, 1) }
+            if by < l.ny - 1 { s.cover(m.y - f.at(bx, by + 1).y, by, l.ny, l.step_y(), mut out, bx, l.nx) }
+        }
+    }
+    out
+}
+/// Darkens the blocks around block `i` of a row or column of `n`, whose first element is `at` and where the next one is
+/// `next` further, by the distance that its vector and the next one's run into each other.
+@overflow(wrap)
+fn Spec.cover(s: Spec, way: i32, i: i32, n: i32, step: i32, mut out: [f32], at: i32, next: i32) {
+    if way <= 0 { return }
+    let units = step * s.layout.geo.pel
+    let norm = 80.0 * s.norm / units.to_f32()
+    let far = i + 1 - way * (s.part * 16 / units) / 4096
+    // As in the original, a forward vector covers nothing once it is long.
+    let backward = s.layout.delta > 0
+    let from = if backward { std.num.max(0i32, far) } else { i }
+    let to = if backward { i + 1 } else { std.num.min(far, n - 1) }
+    let x = if s.gamma == 1.0 { (s.max().to_f32() * way.to_f32() * norm).to_f64() } else { (s.max() * std.f64.pow((way.to_f32() * norm).to_f64(), s.gamma.to_f64())).to_f32().to_f64() }
+    let shade = s.held(x)
+    for k in from..to + 1 {
+        let j = (at + k * next).to_u64()
+        out[j] = std.num.max(out[j], shade)
+    }
+}
+
+/// The blocks along one side of the frame. Block `b` has its value at pixel `b * step + size / 2`.
+@derive(Copy)
+struct Axis {
+    n: i32
+    size: i32
+    step: i32
+}
+/// How much the block behind weighs `j` pixels after a block's centre.
+fn Axis.weight(a: Axis, j: i32) -> f32 { (2 * j + 1 - a.size % 2).to_f32() * (0.5 / a.step.to_f32()) }
+
+/// Scales the values of the blocks up to the frame, linearly between their centres and constant beyond the outer ones.
+@overflow(wrap)
+fn enlarge(to: mvu.mosaic.Area, z: u64, shades: [f32], across: Axis, down: Axis) needs { mvu.vs.Sys } {
+    // Room for whole steps of the kernels behind the last block.
+    let bytes = (across.n * across.step + across.size + 32).to_u64() * 4
+    let rows = mvu.vs.Libc.malloc(3 * bytes + 32 * 4 + (MAX_STEP + 8).to_u64() * 4)
+    defer mvu.vs.Libc.free(rows)
+    let top = rows
+    let bottom = rows + bytes
+    let change = rows + 2 * bytes
+    let spare = rows + 3 * bytes
+    let weights = spare + 32 * 4
+    for j in 0..across.step { mvu.px.wr<f32>(weights + 4 * j.to_u64(), across.weight(j)) }
+    let w = to.w.to_u64()
+    let nx = across.n.to_u64()
+    let half = if z == 4 { 0.0f32 } else { 0.5 }
+    let have = -1i32
+    for y in 0..to.h {
+        let past = y - down.size / 2
+        let b = if past < 0 { 0 } else { std.num.min(past / down.step, down.n - 1) }
+        if b != have {
+            // The lower row becomes the upper one as we go down.
+            let t = top
+            top = bottom
+            bottom = t
+            if have < 0 { widen(top, shades[0..nx], across, weights, half) }
+            let below = std.num.min(b + 1, down.n - 1).to_u64()
+            widen(bottom, shades[below * nx..(below + 1) * nx], across, weights, half)
+            for x in 0..(w + 7) / 8 { put8(change + 32 * x, std.simd.f32x8.sub(get8(bottom + 32 * x), get8(top + 32 * x))) }
+            have = b
+        }
+        let part = if past < 0 || b == down.n - 1 { 0.0f32 } else { down.weight(past - b * down.step) }
+        shade_row(z, to.at + y.to_u64() * to.pitch, top, change, part, w, spare)
+    }
+}
+
+@inline(always)
+fn get8(a: u64) -> simd<f32, 8> needs { std.Unsafe } { std.simd.f32x8.from_array(mvu.px.rd<[f32; 8]>(a)) }
+@inline(always)
+fn put8(a: u64, v: simd<f32, 8>) needs { std.Unsafe } { mvu.px.wr<[f32; 8]>(a, std.simd.f32x8.to_array(v)) }
+
+/// One row of blocks scaled up across, plus `half`.
+@overflow(wrap)
+fn widen(to: u64, shades: [f32], a: Axis, weights: u64, half: f32) needs { std.Unsafe } {
+    let n = shades.len()
+    let step = a.step.to_u64()
+    let first = (a.size / 2).to_u64()
+    mvu.px.fill<f32>(to, first, shades[0] + half)
+    for b in 0..n - 1 {
+        let at = to + 4 * (first + b * step)
+        let base = std.simd.f32x8.splat(shades[b] + half)
+        let rise = std.simd.f32x8.splat(shades[b + 1] - shades[b])
+        for k in 0..(step + 7) / 8 { put8(at + 32 * k, std.simd.f32x8.fma(rise, get8(weights + 32 * k), base)) }
+    }
+    mvu.px.fill<f32>(to + 4 * (first + (n - 1) * step), step + first, shades[n - 1] + half)
+}
+
+/// Writes `top + change * part` as `n` samples of `z` bytes.
+fn shade_row(z: u64, to: u64, top: u64, change: u64, part: f32, n: u64, spare: u64) needs { std.Unsafe, mvu.vs.Libc } {
+    let p = std.simd.f32x8.splat(part)
+    match z {
+        1 => mvu.px.row32(1, to, n, spare) { d, at => mvu.px.wr<[u8; 32]>(d, whole32<u8>(top + 4 * at, change + 4 * at, p)) }
+        2 => mvu.px.row32(2, to, n, spare) { d, at => mvu.px.wr<[u16; 32]>(d, whole32<u16>(top + 4 * at, change + 4 * at, p)) }
+        _ => mvu.px.row32(4, to, n, spare) { d, at => for k in 0u64..4u64 { put8(d + 32 * k, blend8(top + 4 * at, change + 4 * at, p, k)) } }
+    }
+}
+@inline(always) @overflow(wrap)
+fn blend8(top: u64, change: u64, p: simd<f32, 8>, k: u64) -> simd<f32, 8> needs { std.Unsafe } { std.simd.f32x8.fma(get8(change + 32 * k), p, get8(top + 32 * k)) }
+@inline(always)
+fn whole32<T: mvu.px.Px + std.Copy>(top: u64, change: u64, p: simd<f32, 8>) -> [T; 32] needs { std.Unsafe } {
+    let x = [0i32; 32]
+    for k in 0u64..4u64 { std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(blend8(top, change, p, k)), mut x, 8 * k) }
+    let o = [mvu.px.Px.of_int<T>(0); 32]
+    for i in 0u64..32u64 { o[i] = mvu.px.Px.of_int<T>(x[i]) }
+    o
+}

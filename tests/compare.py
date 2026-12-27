@@ -275,6 +275,82 @@ def test_degrain(t, A, B, fmt):
     t.case(f"{fmt} Degrain one block", *(lambda X=X: X.Degrain(small, s, v, thsad=2000) for X in (A, B)))
 
 
+def test_compensate(t, A, B, fmt):
+    src = source(fmt, *even(fmt), 5)
+    def both(name, sup={}, first={}, clip=src, over=lambda s, v: {}, **kw):
+        s = keep(A.Super(src, **{"blksize": 8, "overlap": 4, "pad": 16, **sup}))
+        v = keep(A.Analyse(s, **first))
+        args = {"clip": clip, "super": s, "vectors": v, "thscd1": 3000, **kw, **over(s, v)}
+        t.case(f"{fmt} Compensate {name} {sup} {first} {kw}", *(lambda X=X: X.Compensate(**args) for X in (A, B)))
+    for (blk, ov), pel in itertools.product(GRIDS, (1, 2)):
+        both("grid", dict(blksize=blk, overlap=ov, pel=pel))
+    for pel, time, delta in itertools.product((1, 2, 4), (0, 33.3, 50, 100), (-1, 2)):
+        both("time", dict(pel=pel), dict(delta=delta), time=time)
+    for kw in (dict(thsad=0), dict(thsad=-1), dict(thsad=200), dict(thsad=800), dict(thscd1=0), dict(thscd1=300), dict(thscd1=300, thscd2=20.5), dict(thscd2=0),
+               dict(time=-1), dict(time=100.1), dict(time=float("nan")), dict(thscd1=16321), dict(thscd2=101), dict(prefix="Other")):
+        both("option", **kw)
+    both("luma", first=dict(chroma=False))
+    both("satd", first=dict(satd=True), thsad=900)
+    both("far", first=dict(delta=9))
+    both("other clip", clip=src.std.FlipVertical(), thsad=500)
+    both("errors clip", clip=src.resize.Point(64, 64))
+    both("errors super", over=lambda s, v: dict(super=src))
+    both("errors other super", over=lambda s, v: dict(super=A.Super(src, blksize=8, overlap=4, pad=16, pel=1)))
+    both("errors vectors", over=lambda s, v: dict(vectors=s))
+    both("errors short super", over=lambda s, v: dict(super=s[:3]))
+    both("errors short", over=lambda s, v: dict(vectors=v[:3]))
+    small = source(fmt, 16, 16, 3)
+    s = keep(A.Super(small, blksize=16, overlap=8, pad=16, pel=1, onelevel=True))
+    v = keep(A.Analyse(s))
+    t.case(f"{fmt} Compensate one block", *(lambda X=X: X.Compensate(small, s, v) for X in (A, B)))
+
+
+def test_masks(t, A, B, fmt):
+    src = source(fmt, *even(fmt), 4)
+    def both(name, sup={}, first={}, only=("VectorLengthMask", "SADMask", "OcclusionMask"), change=lambda s, v: v, **kw):
+        s = keep(A.Super(src, **{"blksize": 8, "overlap": 4, "pad": 16, **sup}))
+        v = change(s, keep(A.Analyse(s, **first)))
+        for f in only:
+            t.case(f"{fmt} {f} {name} {sup} {first} {kw}", *(lambda X=X: getattr(X, f)(v, **{"thscd1": 9000, **kw}) for X in (A, B)))
+    for blk, ov in GRIDS:
+        both("grid", dict(blksize=blk, overlap=ov), ml=20)
+    for pel, delta, time in itertools.product((1, 2, 4), (-1, 1, 2), (0, 40, 100)):
+        both("time", dict(pel=pel), dict(delta=delta), time=time, ml=30)
+    for ml, gamma in itertools.product((0.5, 7, 100, 3000), (0, 0.5, 1, 1.7, 2, 5)):
+        both("gamma", ml=ml, gamma=gamma)
+    for kw in (dict(), dict(scval=3.5), dict(scval=0.4), dict(scval=-0.6), dict(scval=-0.4), dict(scval=255), dict(scval=256), dict(scval=65536), dict(scval=float("nan")), dict(scval=float("inf"))):
+        both("blank", thscd1=0, **kw)
+    for kw in (dict(ml=0), dict(ml=-1), dict(ml=float("nan")), dict(ml=1e-30), dict(gamma=-1), dict(gamma=float("inf")), dict(gamma=200), dict(time=-1), dict(time=101), dict(thscd1=-1),
+               dict(thscd1=300, thscd2=30), dict(thscd2=101), dict(prefix="Other")):
+        both("option", **kw)
+    both("satd", first=dict(satd=True))
+    both("luma", first=dict(chroma=False))
+    both("far", first=dict(delta=9))
+    both("errors", change=lambda s, v: src)
+    both("errors super", change=lambda s, v: s)
+    small = source(fmt, 16, 16, 3)
+    v = keep(A.Analyse(keep(A.Super(small, blksize=16, overlap=0, pad=16, pel=1, onelevel=True))))
+    for f in ("VectorLengthMask", "SADMask", "OcclusionMask"):
+        t.case(f"{fmt} {f} one block", *(lambda X=X: getattr(X, f)(v, ml=10, thscd1=9000) for X in (A, B)))
+
+
+def test_scdetection(t, A, B, fmt):
+    src = source(fmt, *even(fmt), 5)
+    def both(name, first={}, clip=src, change=lambda s, v: v, **kw):
+        s = keep(A.Super(src, blksize=8, overlap=4, pad=16))
+        v = change(s, keep(A.Analyse(s, **first)))
+        t.case(f"{fmt} SCDetection {name} {first} {kw}", *(lambda X=X: X.SCDetection(clip, v, **kw) for X in (A, B)))
+    for delta, kw in itertools.product((-2, -1, 1, 3), (dict(), dict(thscd1=0), dict(thscd1=300, thscd2=30), dict(thscd1=9000), dict(thscd2=100), dict(thscd2=0))):
+        both("option", dict(delta=delta), **kw)
+    for kw in (dict(thscd1=-1), dict(thscd1=16321), dict(thscd2=-1), dict(thscd2=101), dict(prefix="Other")):
+        both("errors", **kw)
+    both("other clip", clip=src.std.SetFrameProps(_SceneChangePrev=[1, 1], _SceneChangeNext=7).resize.Point(64, 32))
+    both("shorter clip", clip=src[:3])
+    both("errors short", change=lambda s, v: v[:3])
+    both("errors source", change=lambda s, v: src)
+    both("errors super", change=lambda s, v: s)
+
+
 TESTS = {k[5:]: v for k, v in list(globals().items()) if k.startswith("test_")}
 
 

@@ -1,0 +1,80 @@
+/// `Compensate`: rebuilds a frame from the blocks of another one that its vectors point to.
+namespace mvu.compensate
+
+pub const ARGS: str = "clip:vnode;super:vnode;vectors:vnode;thsad:int:opt;time:float:opt;thscd1:int:opt;thscd2:float:opt;prefix:data:opt;"
+
+@derive(Copy)
+struct Spec {
+    clip: u64
+    super: u64
+    vectors: u64
+    vi: mvu.vs.Info
+    geo: mvu.pyramid.Geometry
+    layout: mvu.field.Layout
+    cut: mvu.field.Cut
+    /// Blocks with a SAD from here on stay as they are.
+    limit: i64
+    /// The share of the way a block goes, in 256ths.
+    part: i32
+    windows: [u64; 2]
+}
+
+pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
+    let part = m.part("time")?
+    let super = m.node("super")?
+    let geo = mvu.pyramid.describe(m.vs, super, m.prefix)?.geo
+    let vectors = m.node("vectors")?
+    let clip = m.node("clip")?
+    let vi = m.vs.info(clip)
+    mvu.filter.check(geo.fits(vi), "source clip isn't compatible with super clip")?
+    m.lasts(super, "super", vi.frames, "clip")?
+    m.lasts(vectors, "vectors", vi.frames, "clip")?
+    let layout = mvu.field.describe(m.vs, vectors, m.prefix)?.layout
+    let cut = m.cut(layout)?
+    mvu.filter.check(layout.suits(geo), "wrong source or super clip frame size")?
+    let limit = mvu.field.scaled(m.args.int("thsad", 10000).to_i64(), layout.sad_scale())
+    let windows = m.windows(vi.format, layout.grid, geo)
+    m.uses(clip, mvu.vs.STRICT_SPATIAL)
+    m.uses(super, mvu.vs.GENERAL)
+    m.uses(vectors, mvu.vs.NO_REUSE)
+    m.finish<Spec>(Spec { clip, super, vectors, vi, geo, layout, cut, limit, part, windows }, vi)
+}
+
+/// Frames without usable vectors are passed on unchanged.
+pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let v = c.vs
+    let s = c.spec<Spec>()
+    let to = c.n + s.layout.delta
+    let inside = to >= 0 && to < s.vi.frames
+    if !c.ready {
+        c.request(c.n, s.clip)
+        c.request(c.n, s.vectors)
+        c.request(if inside { std.num.min(c.n, to) } else { c.n }, s.super)
+        if inside { c.request(std.num.max(c.n, to), s.super) }
+        return 0
+    }
+    let vf = c.fetch(c.n, s.vectors)
+    defer v.free_frame(vf)
+    let field = mvu.field.load_like(v, vf, c.prefix(), true, s.layout)?
+    let cf = c.fetch(c.n, s.super)
+    defer v.free_frame(cf)
+    let cur = mvu.pyramid.load_like(v, cf, c.prefix(), 1, s.geo)?
+    let src = c.fetch(c.n, s.clip)
+    if !(inside && field.usable(s.cut)) { return src }
+    defer v.free_frame(src)
+    let ref = c.fetch(to, s.super)
+    defer v.free_frame(ref)
+    let other = mvu.pyramid.load_like(v, ref, c.prefix(), 1, s.geo)?
+    let dst = v.new_frame(s.vi.format, s.vi.width, s.vi.height, src)
+    let l = s.layout
+    for p in 0..s.vi.format.planes {
+        let ratio = s.geo.ratio(p)
+        let a = cur.plane(0, p).view_from(ratio)
+        let b = other.plane(0, p).view_from(ratio)
+        mvu.mosaic.lay(s.vi.format.bytes.to_u64(), mvu.mosaic.area(v, dst, p), l.grid.over(ratio), l.nx, l.ny, s.windows[std.num.min(p.to_u64(), 1u64)], s.vi.format.bits) { x, y, place =>
+            let m = field.at(x, y)
+            if m.sad < s.limit { (b.target(x * l.step_x(), y * l.step_y(), m.x * s.part / 256, m.y * s.part / 256), b.plane.pitch) } else { (a.target(x * l.step_x(), y * l.step_y(), 0, 0), a.plane.pitch) }
+        }
+    }
+    dst
+}

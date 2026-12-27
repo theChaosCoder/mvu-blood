@@ -259,6 +259,19 @@ pub fn scatter32(a: u64, pitch: u64, row: u64, rows: u64, v: [u8; 32]) needs { s
     }
 }
 
+/// Fills a row of `n` samples of `z` bytes in steps of 32. `step` gets a place to write 32 to and the number of the
+/// first; steps may overlap. `spare` has room for 32.
+@inline @overflow(wrap)
+pub fn row32(z: u64, to: u64, n: u64, spare: u64, step: (u64, u64) -> ()) needs { mvu.vs.Libc } {
+    let i = 0u64
+    while i < n {
+        let at = if n >= 32 { std.num.min(i, n - 32) } else { 0 }
+        step(if n >= 32 { to + at * z } else { spare }, at)
+        i += 32
+    }
+    if n < 32 { let _ = mvu.vs.Libc.memcpy(to, spare, n * z) }
+}
+
 /// The same address, visibly not null: reads through it, or through sums with `span`s, then need no check.
 @inline(always) @overflow(wrap)
 pub fn solid(a: u64) -> u64 { ((a - 1) & 0x7FFFFFFFFFFF) + 1 }

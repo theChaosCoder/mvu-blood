@@ -92,12 +92,7 @@ pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails 
     let limits = [thresholds(l, near.0, far.0, radius, "luma")?, thresholds(l, near.1, far.1, radius, "chroma")?]
     let limit = changes(m, vi.format)?
 
-    let grid = [l.grid, l.grid.over(geo.ratio(1))]
-    let z = vi.format.bytes.to_u64()
-    let luma = mvu.mosaic.window_bytes(z, grid[0])
-    let windows = m.tables(luma + mvu.mosaic.window_bytes(z, grid[1]))
-    mvu.mosaic.draw_windows(z, windows, grid[0])
-    mvu.mosaic.draw_windows(z, windows + luma, grid[1])
+    let windows = m.windows(vi.format, l.grid, geo)
 
     m.uses(clip, mvu.vs.STRICT_SPATIAL)
     m.uses(super, mvu.vs.GENERAL)
@@ -119,7 +114,7 @@ pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails 
         share
         process
         limit
-        windows: [windows, windows + luma]
+        windows
     }
     m.finish<Spec>(s, vi)
 }
@@ -381,13 +376,6 @@ fn mix(z: u64, to: u64, from: [u64; 51], pitch: u64, weights: [u16; 51], n: u64,
     }
 }
 
-/// Where vector `m` of the luma block at `x`, `y` leads in a plane whose first pixel is `first`. Chroma positions are rounded
-/// down.
-@inline(always) @overflow(wrap)
-fn target(p: mvu.pyramid.Plane, first: u64, log: i32, shift: (i32, i32), x: i32, y: i32, m: mvu.field.Mv) -> u64 {
-    p.reach(first, log, ((x << log) + m.x) >> shift.0, ((y << log) + m.y) >> shift.1)
-}
-
 /// Renders one plane.
 @overflow(wrap)
 fn plane(s: Spec, to: mvu.mosaic.Area, p: i32, cur: mvu.pyramid.Pyramid, others: [mvu.pyramid.Pyramid], fields: [mvu.field.Field], weights: [u16]) needs { mvu.vs.Sys } {
@@ -395,13 +383,11 @@ fn plane(s: Spec, to: mvu.mosaic.Area, p: i32, cur: mvu.pyramid.Pyramid, others:
     let l = s.layout
     let ratio = s.geo.ratio(p)
     let g = l.grid.over(ratio)
-    let log = mvu.pyramid.log2(s.geo.pel)
-    let shift = (mvu.pyramid.log2(ratio.0), mvu.pyramid.log2(ratio.1))
-    let here = cur.plane(0, p)
-    let first = here.inner()
+    let here = cur.plane(0, p).view_from(ratio)
+    let pitch = here.plane.pitch
     let refs = others.len()
-    let there: Vec<(mvu.pyramid.Plane, u64)> = []
-    for o in others { there.push((o.plane(0, p), o.plane(0, p).inner())) }
+    let there: Vec<mvu.pyramid.View> = []
+    for o in others { there.push(o.plane(0, p).view_from(ratio)) }
     let step = (l.step_x(), l.step_y())
     // The blocks to mix, the current frame's first, and their weights.
     let from = [0u64; 51]
@@ -409,17 +395,17 @@ fn plane(s: Spec, to: mvu.mosaic.Area, p: i32, cur: mvu.pyramid.Pyramid, others:
     mvu.mosaic.lay(z, to, g, l.nx, l.ny, s.windows[std.num.min(p.to_u64(), 1u64)], s.vi.format.bits) { x, y, place =>
         let at = (y * l.nx + x).to_u64()
         let row = at * (refs + 1)
-        from[0] = first + (y * (g.by - g.oy)).to_u64() * here.pitch + (x * (g.bx - g.ox) * here.bytes).to_u64()
+        from[0] = here.target(x * step.0, y * step.1, 0, 0)
         w[0] = weights[row]
         for r in 0..refs {
-            let o = there[r]
-            from[r + 1] = target(o.0, o.1, log, shift, x * step.0, y * step.1, fields[r].mv[at])
+            let m = fields[r].mv[at]
+            from[r + 1] = there[r].target(x * step.0, y * step.1, m.x, m.y)
             w[r + 1] = weights[row + r + 1]
         }
         // Without any other the current frame has the whole weight.
-        if w[0] == 256 { (from[0], here.pitch) } else {
+        if w[0] == 256 { (from[0], pitch) } else {
             let bytes = g.bx.to_u64() * z
-            mix(z, place, from, here.pitch, w, refs + 1, bytes, g.by.to_u64())
+            mix(z, place, from, pitch, w, refs + 1, bytes, g.by.to_u64())
             (place, bytes)
         }
     }
@@ -427,7 +413,7 @@ fn plane(s: Spec, to: mvu.mosaic.Area, p: i32, cur: mvu.pyramid.Pyramid, others:
     if std.f32.is_finite(limit) {
         for y in 0..to.h.to_u64() {
             let row = to.at + y * to.pitch
-            let from = first + y * here.pitch
+            let from = here.plane.inner() + y * pitch
             match z {
                 1 => hold<u8>(row, from, to.w.to_u64(), limit)
                 2 => hold<u16>(row, from, to.w.to_u64(), limit)

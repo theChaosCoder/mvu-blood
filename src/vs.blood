@@ -55,6 +55,8 @@ pub const READY: i32 = 1
 pub const GENERAL: i32 = 0
 pub const NO_REUSE: i32 = 1
 pub const STRICT_SPATIAL: i32 = 2
+/// The value of a frame's `_Range` for full range.
+pub const RANGE_FULL: i64 = 1
 
 @repr(C) @derive(Copy, Eq)
 pub struct Format {

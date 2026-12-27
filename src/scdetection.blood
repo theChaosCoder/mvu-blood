@@ -1,0 +1,42 @@
+/// `SCDetection`: marks the frames whose vectors cross a scene change.
+namespace mvu.scdetection
+
+pub const ARGS: str = "clip:vnode;vectors:vnode;thscd1:int:opt;thscd2:float:opt;prefix:data:opt;"
+
+@derive(Copy)
+struct Spec {
+    clip: u64
+    vectors: u64
+    layout: mvu.field.Layout
+    cut: mvu.field.Cut
+}
+
+pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
+    let clip = m.node("clip")?
+    let vectors = m.node("vectors")?
+    let vi = m.vs.info(clip)
+    m.lasts(vectors, "vectors", vi.frames, "clip")?
+    let layout = mvu.field.describe(m.vs, vectors, m.prefix)?.layout
+    let cut = m.cut(layout)?
+    m.uses(clip, mvu.vs.STRICT_SPATIAL)
+    m.uses(vectors, mvu.vs.STRICT_SPATIAL)
+    m.finish<Spec>(Spec { clip, vectors, layout, cut }, vi)
+}
+
+pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let v = c.vs
+    let s = c.spec<Spec>()
+    if !c.ready {
+        c.request(c.n, s.clip)
+        c.request(c.n, s.vectors)
+        return 0
+    }
+    let vf = c.fetch(c.n, s.vectors)
+    defer v.free_frame(vf)
+    let field = mvu.field.load_like(v, vf, c.prefix(), true, s.layout)?
+    let src = c.fetch(c.n, s.clip)
+    defer v.free_frame(src)
+    let dst = v.copy_frame(src)
+    v.props_mut(dst).set_int(if field.layout.delta > 0 { "_SceneChangeNext" } else { "_SceneChangePrev" }, if field.usable(s.cut) { 0 } else { 1 })
+    dst
+}

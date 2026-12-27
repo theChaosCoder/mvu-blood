@@ -134,6 +134,22 @@ pub fn Plane.reach(p: Plane, from: u64, log: i32, x: i32, y: i32) -> u64 {
 }
 /// The binary logarithm of a `pel` or a subsampling ratio.
 pub fn log2(n: i32) -> i32 { if n >= 4 { 2 } else { if n >= 2 { 1 } else { 0 } } }
+
+/// A plane addressed by positions and vectors of luma.
+@derive(Copy)
+pub struct View {
+    pub plane: Plane
+    /// Its first pixel, the logarithm of its `pel`, and those of the subsampling.
+    first: u64
+    log: i32
+    across: i32
+    down: i32
+}
+pub fn Plane.view_from(p: Plane, ratio: (i32, i32)) -> View { View { plane: p, first: p.inner(), log: log2(p.pel), across: log2(ratio.0), down: log2(ratio.1) } }
+/// The pixel that vector `vx`, `vy` leads to from luma pixel `x`, `y`. Chroma positions are rounded down.
+@inline(always) @overflow(wrap)
+pub fn View.target(v: View, x: i32, y: i32, vx: i32, vy: i32) -> u64 { v.plane.reach(v.first, v.log, ((x << v.log) + vx) >> v.across, ((y << v.log) + vy) >> v.down) }
+
 /// The frame height that holds a plane and its sub-pel planes. Level 0 carries one spare line, which the original's
 /// gathers may read into.
 pub fn Plane.stored_h(p: Plane, level: i32) -> i32 { p.full_h() * p.pel * p.pel + (if level == 0 { 1 } else { 0 }) }

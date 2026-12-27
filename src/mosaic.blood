@@ -20,10 +20,10 @@ fn sum_size(z: u64) -> u64 { if z == 1 { 2 } else { 4 } }
 
 /// The bytes that the windows for blocks of `g` take: nine tables, by the place of a block in its column and in its row,
 /// with weights as wide as the sums, and what the kernels may read behind them.
-pub fn window_bytes(z: u64, g: mvu.pyramid.Grid) -> u64 { (g.bx * g.by).to_u64() * sum_size(z) * 9 + 32 }
+fn window_bytes(z: u64, g: mvu.pyramid.Grid) -> u64 { (g.bx * g.by).to_u64() * sum_size(z) * 9 + 32 }
 
 /// Writes the windows, scaled as the kernels need them. Where blocks overlap the weights add up to 2048 before that.
-pub fn draw_windows(z: u64, to: u64, g: mvu.pyramid.Grid) needs { std.Unsafe } {
+fn draw_windows(z: u64, to: u64, g: mvu.pyramid.Grid) needs { std.Unsafe } {
     let at = to
     for down in 0i32..3i32 {
         for across in 0i32..3i32 {
@@ -41,6 +41,16 @@ pub fn draw_windows(z: u64, to: u64, g: mvu.pyramid.Grid) needs { std.Unsafe } {
             }
         }
     }
+}
+/// The windows for luma and for chroma blocks, which the filter keeps.
+pub fn mvu.filter.Making.windows(mut m: mvu.filter.Making, f: mvu.vs.Format, luma: mvu.pyramid.Grid, geo: mvu.pyramid.Geometry) -> [u64; 2] needs { mvu.vs.Sys } {
+    let z = f.bytes.to_u64()
+    let chroma = luma.over(geo.ratio(1))
+    let at = m.tables(window_bytes(z, luma) + window_bytes(z, chroma))
+    let out = [at, at + window_bytes(z, luma)]
+    draw_windows(z, out[0], luma)
+    draw_windows(z, out[1], chroma)
+    out
 }
 fn place(i: i32, n: i32) -> i32 { if i == n - 1 { LAST } else { if i == 0 { FIRST } else { 1 } } }
 
@@ -144,21 +154,23 @@ fn done32(z: u64, to: u64, sum: u64, max: u32) needs { std.Unsafe } {
     }
 }
 /// Turns a row of sums into `n` samples of `z` bytes; `spare` has room for 32.
-@inline(always) @overflow(wrap)
-fn finish_row(z: u64, to: u64, sum: u64, n: u64, max: u32, spare: u64) needs { std.Unsafe, mvu.vs.Libc } {
-    if n < 32 {
-        done32(z, spare, sum, max)
-        let _ = mvu.vs.Libc.memcpy(to, spare, n * z)
-        return
-    }
-    for i in 0..n / 32 { done32(z, to + 32 * i * z, sum + 32 * i * sum_size(z), max) }
-    done32(z, to + (n - 32) * z, sum + (n - 32) * sum_size(z), max)
-}
 fn finish(z: u64, to: u64, sum: u64, n: u64, max: u32, spare: u64) needs { std.Unsafe, mvu.vs.Libc } {
     match z {
-        1 => finish_row(1, to, sum, n, max, spare)
-        2 => finish_row(2, to, sum, n, max, spare)
-        _ => finish_row(4, to, sum, n, max, spare)
+        1 => mvu.px.row32(1, to, n, spare) { d, at => done32(1, d, sum + 2 * at, max) }
+        2 => mvu.px.row32(2, to, n, spare) { d, at => done32(2, d, sum + 4 * at, max) }
+        _ => mvu.px.row32(4, to, n, spare) { d, at => done32(4, d, sum + 4 * at, max) }
+    }
+}
+
+/// Fills an area with one value.
+pub fn paint(to: Area, z: u64, x: f32) needs { std.Unsafe } {
+    for y in 0..to.h {
+        let row = to.at + y.to_u64() * to.pitch
+        match z {
+            1 => mvu.px.fill<u8>(row, to.w.to_u64(), x.to_u8())
+            2 => mvu.px.fill<u16>(row, to.w.to_u64(), x.to_u16())
+            _ => mvu.px.fill<f32>(row, to.w.to_u64(), x)
+        }
     }
 }
 
