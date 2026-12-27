@@ -174,9 +174,9 @@ pub fn paint(to: Area, z: u64, x: f32) needs { std.Unsafe } {
     }
 }
 
-/// Fills a plane of samples of `z` bytes with `nx` x `ny` blocks of grid `g`, cut off where they pass its edges. `block` gets the column and row
-/// of a block and a place it may render to, row behind row and with 32 bytes to spare. It answers where the block's
-/// pixels are: address and pitch.
+/// Fills a plane of samples of `z` bytes with `nx` x `ny` blocks of grid `g`, cut off where they pass its edges.
+/// `block` gets the column and row of a block and a place it may render to, row behind row and with 32 samples to
+/// spare. It answers where the block's pixels are: address and pitch.
 @overflow(wrap)
 pub fn lay(z: u64, to: Area, g: mvu.pyramid.Grid, nx: i32, ny: i32, windows: u64, bits: i32, block: (i32, i32, u64) -> (u64, u64)) needs { mvu.vs.Sys } {
     let bx = g.bx.to_u64()
