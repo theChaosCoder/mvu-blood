@@ -1,0 +1,24 @@
+/// The plugin's identity and entry point.
+namespace mvu
+
+/// Its own identifier and namespace, so the port loads beside the original.
+pub const PLUGIN_ID: [u8; 33] = b"com.vapoursynth.mvutensils.blood\0"
+pub const DEFAULT_PREFIX: str = "MVUtensils"
+
+/// Addresses of the callbacks VapourSynth keeps.
+pub extern service Callbacks {
+    @c_symbol("mvub_free") fn free() -> std.ffi.CFn<fn(u64, u64, u64)>;
+    @c_symbol("mvub_super_create") fn super_create() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64)>;
+    @c_symbol("mvub_super_frame") fn super_frame() -> std.ffi.CFn<fn(i32, i32, u64, u64, u64, u64, u64) -> u64>;
+}
+
+pub bundle Env = { mvu.vs.Host, mvu.vs.Libc, Callbacks }
+
+@export("VapourSynthPluginInit2")
+pub fn plugin_init(plugin: u64, vspapi: u64) {
+    provide { std.Unsafe } { provide { Env } {
+        let _ = mvu.vs.Host.config(mvu.vs.slot(vspapi, 1), PLUGIN_ID, b"mvub\0", b"MVUtensils in Blood\0", 11 << 16, 262146, 0, plugin)
+        let add = mvu.vs.slot(vspapi, 2)
+        let _ = mvu.vs.Host.register(add, b"Super\0", "${mvu.pyramid.ARGS}\0", b"clip:vnode;\0", Callbacks.super_create().raw(), 0, plugin)
+    } }
+}

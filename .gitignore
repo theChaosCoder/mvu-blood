@@ -1,0 +1,5 @@
+build/
+*.so
+*.o
+.blood/
+__pycache__/

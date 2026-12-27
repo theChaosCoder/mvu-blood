@@ -1,0 +1,168 @@
+/// Pixels, raw rows and the elementwise kernels every filter is built from.
+namespace mvu.px
+
+/// A sample type. Formulas are written once over it: integers compute in `i32`, floats in `f32`.
+pub trait Px {
+    fn is_float() -> bool
+    fn int(v: Self) -> i32
+    fn real(v: Self) -> f32
+    fn of_int(v: i32) -> Self
+    fn of_real(v: f32) -> Self
+}
+impl Px for u8 {
+    @inline(always) fn is_float() -> bool { false }
+    @inline(always) fn int(v: u8) -> i32 { v.to_i32() }
+    @inline(always) fn real(v: u8) -> f32 { v.to_f32() }
+    @inline(always) fn of_int(v: i32) -> u8 { v.to_u8() }
+    @inline(always) fn of_real(v: f32) -> u8 { v.to_u8() }
+}
+impl Px for u16 {
+    @inline(always) fn is_float() -> bool { false }
+    @inline(always) fn int(v: u16) -> i32 { v.to_i32() }
+    @inline(always) fn real(v: u16) -> f32 { v.to_f32() }
+    @inline(always) fn of_int(v: i32) -> u16 { v.to_u16() }
+    @inline(always) fn of_real(v: f32) -> u16 { v.to_u16() }
+}
+impl Px for f32 {
+    @inline(always) fn is_float() -> bool { true }
+    @inline(always) fn int(v: f32) -> i32 { v.to_i32() }
+    @inline(always) fn real(v: f32) -> f32 { v }
+    @inline(always) fn of_int(v: i32) -> f32 { v.to_f32() }
+    @inline(always) fn of_real(v: f32) -> f32 { v }
+}
+
+@inline(always) pub fn rd<T: std.Copy>(a: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(a).read() }
+@inline(always) pub fn wr<T: std.Copy>(a: u64, move v: T) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(a).write(move v) }
+
+/// `base` moved by a signed byte distance.
+@inline(always) @overflow(wrap) pub fn off(base: u64, by: i64) -> u64 { base + by.to_u64() }
+
+/// `(sum + half) >> shift` on integers, `sum / 2^shift` on floats, given both sums.
+@inline(always) @overflow(wrap)
+priv fn scaled<T: Px>(whole: i32, real: f32, shift: i32) -> T {
+    if Px.is_float<T>() { Px.of_real<T>(real / (1i32 << shift).to_f32()) } else { Px.of_int<T>((whole + ((1i32 << shift) >> 1)) >> shift) }
+}
+
+/// The same, clamped to `0..=max` on integers.
+@inline(always) @overflow(wrap)
+priv fn scaled_to<T: Px>(whole: i32, real: f32, shift: i32, max: i32) -> T {
+    if Px.is_float<T>() { return Px.of_real<T>(real / (1i32 << shift).to_f32()) }
+    Px.of_int<T>(std.num.clamp((whole + ((1i32 << shift) >> 1)) >> shift, 0, max))
+}
+
+/// How a pixel follows from the six samples a .. f at -2 .. +3 around its position (or from any six rows).
+@derive(Copy)
+pub enum Tap {
+    /// the mean of c and d
+    Mean2
+    /// the mean of b, c, d and e
+    Mean4
+    /// (1, 3, 3, 1) / 8 on b .. e
+    HalveLinear
+    /// (1, 5, 10, 10, 5, 1) / 32
+    HalveCubic
+    /// (-1, 9, 9, -1) / 16 on b .. e
+    HalfCubic
+    /// (1, -5, 20, 20, -5, 1) / 32
+    HalfWiener
+}
+
+@inline(always) @overflow(wrap)
+priv fn tap<T: Px>(k: Tap, max: i32, a: T, b: T, c: T, d: T, e: T, f: T) -> T {
+    let ia = Px.int(a)
+    let ib = Px.int(b)
+    let ic = Px.int(c)
+    let id = Px.int(d)
+    let ie = Px.int(e)
+    let ig = Px.int(f)
+    let ra = Px.real(a)
+    let rb = Px.real(b)
+    let rc = Px.real(c)
+    let rd = Px.real(d)
+    let re = Px.real(e)
+    let rg = Px.real(f)
+    match k {
+        .Mean2 => scaled<T>(ic + id, rc + rd, 1)
+        .Mean4 => scaled<T>(ib + ic + id + ie, rb + rc + rd + re, 2)
+        .HalveLinear => scaled<T>(ib + (ic + id) * 3 + ie, std.f32.fma(rc + rd, 3.0, rb) + re, 3)
+        .HalveCubic => scaled<T>(ia + ig + (ic + id) * 10 + (ib + ie) * 5, ra + (rg + (rc + rd) * 10.0 + (rb + re) * 5.0), 5)
+        .HalfCubic => scaled_to<T>((ic + id) * 9 - ib - ie, std.f32.fma(rc + rd, 9.0, -(rb + re)), 4, max)
+        .HalfWiener => scaled_to<T>(((ic + id) * 4 - ib - ie) * 5 + ia + ig, ra + (rg + ((rc + rd) * 4.0 - (rb + re)) * 5.0), 5, max)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn chunk<T: Px + std.Copy>(k: Tap, max: i32, d: u64, s: [u64; 6], at: u64) needs { std.Unsafe } {
+    let a = rd<[T; 16]>(s[0] + at)
+    let b = rd<[T; 16]>(s[1] + at)
+    let c = rd<[T; 16]>(s[2] + at)
+    let e = rd<[T; 16]>(s[3] + at)
+    let g = rd<[T; 16]>(s[4] + at)
+    let h = rd<[T; 16]>(s[5] + at)
+    let o = [Px.of_int<T>(0); 16]
+    for i in 0u64..16u64 { o[i] = tap<T>(k, max, a[i], b[i], c[i], e[i], g[i], h[i]) }
+    wr<[T; 16]>(d + at, o)
+}
+
+/// Writes `n` pixels at `d`, clamped to `max` where `k` can overshoot. Pixel `x` is `k` of the pixels `x` at the six
+/// addresses in `s`; the sources must not overlap the destination.
+@inline(always) @overflow(wrap)
+pub fn row<T: Px + std.Copy>(k: Tap, max: i32, d: u64, n: u64, s: [u64; 6]) needs { std.Unsafe } {
+    let z = std.mem.size_of<T>()
+    let x = 0u64
+    while x + 16 <= n {
+        chunk<T>(k, max, d, s, x * z)
+        x += 16
+    }
+    // The end is covered by one more, overlapping step.
+    if x < n && n >= 16 {
+        chunk<T>(k, max, d, s, (n - 16) * z)
+        return
+    }
+    while x < n {
+        let at = x * z
+        wr<T>(d + at, tap<T>(k, max, rd<T>(s[0] + at), rd<T>(s[1] + at), rd<T>(s[2] + at), rd<T>(s[3] + at), rd<T>(s[4] + at), rd<T>(s[5] + at)))
+        x += 1
+    }
+}
+
+/// Gathers every second pixel of `s`: `n` pixels.
+@inline(never) @overflow(wrap)
+pub fn every2<T: Px + std.Copy>(d: u64, n: u64, s: u64) needs { std.Unsafe } {
+    let z = std.mem.size_of<T>()
+    let x = 0u64
+    // The wide read ends one pixel behind the last one used, so the last pixels go one by one.
+    while x + 16 < n {
+        let w = rd<[T; 32]>(s + 2 * x * z)
+        let o = [Px.of_int<T>(0); 16]
+        for i in 0u64..16u64 { o[i] = w[i * 2] }
+        wr<[T; 16]>(d + x * z, o)
+        x += 16
+    }
+    while x < n {
+        wr<T>(d + x * z, rd<T>(s + 2 * x * z))
+        x += 1
+    }
+}
+
+/// The addresses at -2 .. +3 times `by` bytes around `a`.
+@inline(always) @overflow(wrap)
+pub fn around(a: u64, by: u64) -> [u64; 6] { [a - 2 * by, a - by, a, a + by, a + 2 * by, a + 3 * by] }
+
+/// `d[x]` = the mean of `a[x]` and `b[x]`
+@inline(always)
+pub fn mean_row<T: Px + std.Copy>(d: u64, a: u64, b: u64, n: u64) needs { std.Unsafe } {
+    row<T>(.Mean2, 0, d, n, [a, a, a, b, a, a])
+}
+
+@inline(always) @overflow(wrap)
+pub fn fill<T: std.Copy>(d: u64, n: u64, v: T) needs { std.Unsafe } {
+    let z = std.mem.size_of<T>()
+    for i in 0..n { wr<T>(d + i * z, v.clone()) }
+}
+
+/// Copies `h` rows of `bytes` bytes.
+@overflow(wrap)
+pub fn copy_rows(d: u64, dp: u64, s: u64, sp: u64, bytes: u64, h: u64) needs { mvu.vs.Libc } {
+    for y in 0..h { let _ = mvu.vs.Libc.memcpy(d + y * dp, s + y * sp, bytes) }
+}

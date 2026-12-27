@@ -1,0 +1,7 @@
+Package {
+    name: "mvutensils_blood"
+    caps: []
+    ffi: Ffi {
+        symbols: ["VapourSynthPluginInit2", "mvub_*", "@indirect", "malloc", "free", "memcpy", "memmove", "memset"]
+    }
+}

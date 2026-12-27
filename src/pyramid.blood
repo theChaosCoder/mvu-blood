@@ -1,0 +1,443 @@
+/// The `Super` filter: padded, sub-pel refined and successively halved copies of every plane.
+namespace mvu.pyramid
+
+pub const ARGS: str = "clip:vnode;blksize:int[];overlap:int[];pad:int[]:opt;onelevel:int:opt;sharp:int:opt;rfilter:int:opt;pel:int:opt;pelclip:vnode:opt;prefix:data:opt;"
+
+/// The parameters a super clip was made with, as stored in its frame properties.
+@derive(Copy, Eq)
+pub struct Geometry {
+    /// Luma size grown to whole blocks, and the size of the picture inside it.
+    pub w: i32 = 0
+    pub h: i32 = 0
+    pub real_w: i32 = 0
+    pub real_h: i32 = 0
+    pub hpad: i32 = 0
+    pub vpad: i32 = 0
+    pub pel: i32 = 0
+    pub levels: i32 = 0
+    pub chroma: i32 = 0
+    pub xr: i32 = 0
+    pub yr: i32 = 0
+    pub bits: i32 = 0
+}
+
+/// Every field with its property name: the one list both loading and storing go through.
+pub fn Geometry.each(mut g: Geometry, f: (str, mut i32) -> ()) {
+    f("SuperWidth", mut g.w)
+    f("SuperHeight", mut g.h)
+    f("SuperRealWidth", mut g.real_w)
+    f("SuperRealHeight", mut g.real_h)
+    f("SuperHPad", mut g.hpad)
+    f("SuperVPad", mut g.vpad)
+    f("SuperPel", mut g.pel)
+    f("SuperLevels", mut g.levels)
+    f("SuperChroma", mut g.chroma)
+    f("SuperXRatioUV", mut g.xr)
+    f("SuperYRatioUV", mut g.yr)
+    f("SuperBitsPerSample", mut g.bits)
+}
+
+pub fn Geometry.planes(g: Geometry) -> i32 { if g.chroma != 0 { 3 } else { 1 } }
+pub fn Geometry.sample(g: Geometry) -> i32 { if g.bits == 32 { 1 } else { 0 } }
+pub fn Geometry.bytes(g: Geometry) -> i32 { if g.bits == 8 { 1 } else { if g.bits == 32 { 4 } else { 2 } } }
+/// The subsampling ratios of a plane.
+pub fn Geometry.ratio(g: Geometry, plane: i32) -> (i32, i32) { if plane == 0 { (1, 1) } else { (g.xr, g.yr) } }
+
+/// One plane of one level. Sizes are in pixels, `pitch` and `sub` in bytes.
+@derive(Copy)
+pub struct Plane {
+    /// The top left of the padding, and the distance from one sub-pel plane to the next.
+    pub at: u64 = 0
+    pub pitch: u64 = 0
+    pub sub: u64 = 0
+    pub w: i32 = 0
+    pub h: i32 = 0
+    pub hpad: i32 = 0
+    pub vpad: i32 = 0
+    pub pel: i32 = 1
+    pub bytes: i32 = 1
+}
+
+pub fn Plane.full_w(p: Plane) -> i32 { p.w + 2 * p.hpad }
+pub fn Plane.full_h(p: Plane) -> i32 { p.h + 2 * p.vpad }
+/// The first pixel inside the padding.
+pub fn Plane.inner(p: Plane) -> u64 { p.at + p.vpad.to_u64() * p.pitch + (p.hpad * p.bytes).to_u64() }
+
+/// The smallest span of a block grid that covers `size` pixels.
+pub fn block_span(size: i32, blk: i32, overlap: i32) -> i32 {
+    let step = blk - overlap
+    let whole = step * ((size - overlap) / step) + overlap
+    if whole < size { whole + step } else { size }
+}
+
+/// A plane dimension one level further up.
+pub fn halved(size: i32, ratio: i32, pad: i32) -> i32 {
+    let units = size / ratio
+    (if pad >= ratio { (units + 1) / 2 } else { units / 2 }) * ratio
+}
+
+pub fn check_blocks(bx: i32, by: i32, ox: i32, oy: i32, ssw: i32, ssh: i32, satd: bool) fails { mvu.vs.Bad } {
+    mvu.filter.check(!(satd && bx == 16 && by == 2), "satd cannot work with 16x2 blocks")?
+    let ok = match bx {
+        4 => by == 4
+        8 => by == 4 || by == 8
+        16 => by == 2 || by == 8 || by == 16
+        32 => by == 16 || by == 32
+        64 => by == 32 || by == 64
+        128 => by == 64 || by == 128
+        _ => false
+    }
+    mvu.filter.check(ok, "the block size must be 4x4, 8x4, 8x8, 16x2, 16x8, 16x16, 32x16, 32x32, 64x32, 64x64, 128x64 or 128x128")?
+    mvu.filter.check(ox >= 0 && ox <= bx / 2 && oy >= 0 && oy <= by / 2, "overlap must be between 0 and half of blksize")?
+    mvu.filter.check(ox % (1i32 << ssw) == 0 && oy % (1i32 << ssh) == 0, "the specified overlap is incompatible with the super clip's subsampling")?
+}
+
+/// Levels that still hold a whole block, never fewer than one.
+fn max_levels(w: i32, h: i32, xr: i32, yr: i32, s: Spec) -> i32 {
+    let pw = block_span(w, s.bx, s.ox)
+    let ph = block_span(h, s.by, s.oy)
+    let n: i32 = 0
+    while pw >= s.bx && ph >= s.by {
+        n += 1
+        pw = halved(pw, xr, s.hpad)
+        ph = halved(ph, yr, s.vpad)
+    }
+    if n < 1 { 1 } else { n }
+}
+
+@derive(Copy)
+pub struct Spec {
+    clip: u64
+    /// 0 unless the sub-pel planes come from a clip.
+    pelclip: u64
+    hpad: i32
+    vpad: i32
+    pel: i32
+    levels: i32
+    sharp: i32
+    rfilter: i32
+    bx: i32
+    by: i32
+    ox: i32
+    oy: i32
+}
+
+fn super_new(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
+    let a = m.args
+    let pad = m.pair("pad", 16, 16)?
+    mvu.filter.check(pad.0 > 0 && pad.1 > 0, "pad must be positive")?
+    let pel = a.int("pel", 2)
+    let sharp = a.int("sharp", 2)
+    let rfilter = a.int("rfilter", 1)
+    mvu.filter.check(pel == 1 || pel == 2 || pel == 4, "pel must be 1, 2, or 4")?
+    mvu.filter.check(sharp >= 0 && sharp <= 2, "sharp must be between 0 and 2")?
+    mvu.filter.check(rfilter >= 0 && rfilter <= 2, "rfilter must be between 0 and 2")?
+
+    let clip = m.node("clip")?
+    let vi = m.vs.info(clip)
+    let f = vi.format
+    let depth_ok = if f.sample == 0 { f.bits <= 16 } else { f.bits == 32 }
+    mvu.filter.check(
+        vi.constant() && depth_ok && f.ssw <= 1 && f.ssh <= 1 && (f.family == mvu.vs.YUV || f.family == mvu.vs.GRAY),
+        "input clip must be GRAY, YUV420, YUV422, YUV440, or YUV444, up to 16 bits integer or 32 bit float, with constant dimensions"
+    )?
+    let xr = 1i32 << f.ssw
+    let yr = 1i32 << f.ssh
+    // Rounded down, a luma vector reaching -pad would point above the chroma padding.
+    mvu.filter.check(
+        pad.0 % xr == 0 && pad.1 % yr == 0,
+        "pad must be divisible by the chroma subsampling: the horizontal pad must be even for 4:2:0 and 4:2:2, the vertical pad for 4:2:0 and 4:4:0"
+    )?
+    let blk = m.pair("blksize", 8, 8)?
+    let ov = m.pair("overlap", 0, 0)?
+    check_blocks(blk.0, blk.1, ov.0, ov.1, f.ssw, f.ssh, false)?
+
+    let s = Spec { clip, pelclip: 0, hpad: pad.0, vpad: pad.1, pel, levels: 1, sharp, rfilter, bx: blk.0, by: blk.1, ox: ov.0, oy: ov.1 }
+    if !a.flag("onelevel", false) { s.levels = max_levels(vi.width, vi.height, xr, yr, s) }
+
+    let pc = m.node("pelclip")?
+    if pc != 0 {
+        let pi = m.vs.info(pc)
+        mvu.filter.check(pi.constant() && pi.format == f, "pelclip must have the same format as the input clip, and it must have constant dimensions")?
+        if pel >= 2 {
+            mvu.filter.check(pi.width == vi.width * pel && pi.height == vi.height * pel, "pelclip's dimensions must be pel times the input clip's dimensions")?
+            mvu.filter.check(pi.frames == vi.frames, "pelclip's length must match the input clip's length")?
+            s.pelclip = pc
+        }
+    }
+    m.uses(clip, mvu.vs.STRICT_SPATIAL)
+    if s.pelclip != 0 { m.uses(pc, mvu.vs.STRICT_SPATIAL) }
+    m.finish<Spec>(s, vi, mvu.Callbacks.super_frame().raw())
+}
+
+@c_fn("mvub_super_create")
+pub fn super_create(args: u64, out: u64, _user: u64, core: u64, api: u64) {
+    provide { std.Unsafe } { provide { mvu.Env } {
+        let m = mvu.filter.Making.new(args, out, core, api, "Super")
+        super_new(mut m) catch { mvu.vs.Bad { why } => m.refuse(why) }
+    } }
+}
+
+@c_fn("mvub_super_frame")
+pub fn super_frame(n: i32, reason: i32, inst: u64, _data: u64, ctx: u64, core: u64, api: u64) -> u64 {
+    provide { std.Unsafe } { provide { mvu.Env } {
+        let v = mvu.vs.Vs { api, core }
+        let it = mvu.px.rd<mvu.filter.Instance<Spec>>(inst)
+        let s = it.spec
+        if reason == mvu.vs.INITIAL {
+            v.request(n, s.clip, ctx)
+            if s.pelclip != 0 { v.request(n, s.pelclip, ctx) }
+        }
+        if reason != mvu.vs.READY { return 0 }
+        let src = v.fetch(n, s.clip, ctx)
+        defer v.free_frame(src)
+        let pel = if s.pelclip != 0 { v.fetch(n, s.pelclip, ctx) } else { 0 }
+        defer v.free_frame(pel)
+        let dst = v.copy_frame(src)
+        let keys = v.props_mut(dst).under(it.head.prefix_text())
+        match v.format(src).bytes {
+            1 => build<u8>(v, s, src, pel, keys)
+            2 => build<u16>(v, s, src, pel, keys)
+            _ => build<f32>(v, s, src, pel, keys)
+        }
+        dst
+    } }
+}
+
+/// Builds all levels of all planes and stores them, with the geometry, in `keys`.
+fn build<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, s: Spec, src: u64, pel: u64, keys: mvu.vs.Keys) needs { mvu.vs.Sys } {
+    let f = v.format(src)
+    let g = Geometry {
+        w: block_span(v.width(src, 0), s.bx, s.ox)
+        h: block_span(v.height(src, 0), s.by, s.oy)
+        real_w: v.width(src, 0)
+        real_h: v.height(src, 0)
+        hpad: s.hpad
+        vpad: s.vpad
+        pel: s.pel
+        levels: s.levels
+        chroma: if f.planes == 3 { 1 } else { 0 }
+        xr: 1i32 << f.ssw
+        yr: 1i32 << f.ssh
+        bits: f.bits
+    }
+    let gray = v.gray(f.sample, f.bits)
+    let tmp = mvu.vs.Libc.malloc((g.w * f.bytes).to_u64() * 4)
+    defer mvu.vs.Libc.free(tmp)
+    // Planes of a clip that already is a super clip would otherwise stay in front of the new ones.
+    for level in 0..s.levels { keys.delete("SuperLevel$level") }
+
+    for plane in 0..g.planes() {
+        let r = g.ratio(plane)
+        let p = Plane { w: g.w / r.0, h: g.h / r.1, hpad: g.hpad / r.0, vpad: g.vpad / r.1, pel: s.pel, bytes: f.bytes }
+        for level in 0..s.levels {
+            let below = p
+            if level > 0 {
+                p.w = halved(p.w, g.xr, p.hpad)
+                p.h = halved(p.h, g.yr, p.vpad)
+                p.pel = 1
+            }
+            // Level 0 carries one spare line, which the original's gathers may read into.
+            let frame = v.new_frame(gray, p.full_w(), p.full_h() * p.pel * p.pel + (if level == 0 { 1 } else { 0 }), 0)
+            p.at = v.write_ptr(frame, 0)
+            p.pitch = v.stride(frame, 0)
+            p.sub = p.pitch * p.full_h().to_u64()
+            if level == 0 {
+                let w = v.width(src, plane)
+                let h = v.height(src, plane)
+                mvu.px.copy_rows(p.inner(), p.pitch, v.read_ptr(src, plane), v.stride(src, plane), (w * f.bytes).to_u64(), h.to_u64())
+                extend<T>(p, 0, w, h)
+                if pel != 0 { split<T>(p, v.read_ptr(pel, plane), v.stride(pel, plane), w, h) } else { refine<T>(p, s.sharp, f.bits) }
+            } else {
+                reduce<T>(p, below, s.rfilter, tmp)
+                extend<T>(p, 0, p.w, p.h)
+            }
+            keys.give_frame("SuperLevel$level", frame, mvu.vs.APPEND)
+        }
+    }
+    g.each { key, mut x => keys.set_int(key, x.to_i64()) }
+    keys.set_int("SuperBlkSizeX", s.bx.to_i64())
+    keys.set_int("SuperBlkSizeY", s.by.to_i64())
+    keys.set_int("SuperOverlapX", s.ox.to_i64())
+    keys.set_int("SuperOverlapY", s.oy.to_i64())
+}
+
+/// Repeats the edges of the `w` x `h` picture inside sub-pel plane `i` out to the padded size.
+fn extend<T: mvu.px.Px + std.Copy>(p: Plane, i: u64, w: i32, h: i32) needs { std.Unsafe, mvu.vs.Libc } {
+    let z = std.mem.size_of<T>()
+    let at = p.at + i * p.sub
+    let left = p.hpad.to_u64()
+    let full = p.full_w().to_u64()
+    let end = left + w.to_u64()
+    let top = p.vpad.to_u64()
+    let bottom = top + h.to_u64()
+    for y in top..bottom {
+        let r = at + y * p.pitch
+        mvu.px.fill<T>(r, left, mvu.px.rd<T>(r + left * z))
+        mvu.px.fill<T>(r + end * z, full - end, mvu.px.rd<T>(r + (end - 1) * z))
+    }
+    let first = at + top * p.pitch
+    let last = at + (bottom - 1) * p.pitch
+    mvu.px.copy_rows(at, p.pitch, first, 0, full * z, top)
+    mvu.px.copy_rows(last + p.pitch, p.pitch, last, 0, full * z, p.full_h().to_u64() - bottom)
+}
+
+/// Halves `s` into `d`, both ways with the same filter: down first, then across the result's even and odd pixels.
+/// `tmp` holds four rows of `s`.
+@overflow(wrap)
+fn reduce<T: mvu.px.Px + std.Copy>(d: Plane, s: Plane, rfilter: i32, tmp: u64) needs { std.Unsafe } {
+    let z = std.mem.size_of<T>()
+    let w = d.w.to_u64()
+    let h = d.h.to_u64()
+    let even = tmp + 2 * w * z
+    let odd = even + w * z
+    let end = (w - 1) * z
+    for y in 0..h {
+        let to = d.inner() + y * d.pitch
+        let from = s.inner() + 2 * y * s.pitch
+        let next = from + s.pitch
+        if rfilter == 0 {
+            mvu.px.every2<T>(even, w, from)
+            mvu.px.every2<T>(odd, w, from + z)
+            mvu.px.every2<T>(tmp, w, next + z)
+            mvu.px.every2<T>(tmp + w * z, w, next)
+            mvu.px.row<T>(.Mean4, 0, to, w, [even, even, odd, tmp, tmp + w * z, even])
+            continue
+        }
+        if y == 0 || y == h - 1 { mvu.px.mean_row<T>(tmp, from, next, 2 * w) } else { halve<T>(tmp, 2 * w, mvu.px.around(from, s.pitch), rfilter) }
+        mvu.px.every2<T>(even, w, tmp)
+        mvu.px.every2<T>(odd, w, tmp + z)
+        mvu.px.mean_row<T>(to, even, odd, 1)
+        if w > 2 { halve<T>(to + z, w - 2, [even, odd, even + z, odd + z, even + 2 * z, odd + 2 * z], rfilter) }
+        mvu.px.mean_row<T>(to + end, even + end, odd + end, 1)
+    }
+}
+
+@inline(always)
+fn halve<T: mvu.px.Px + std.Copy>(d: u64, n: u64, s: [u64; 6], rfilter: i32) needs { std.Unsafe } {
+    if rfilter == 1 { mvu.px.row<T>(.HalveLinear, 0, d, n, s) } else { mvu.px.row<T>(.HalveCubic, 0, d, n, s) }
+}
+
+/// Fills the sub-pel planes from plane 0.
+fn refine<T: mvu.px.Px + std.Copy>(p: Plane, sharp: i32, bits: i32) needs { std.Unsafe, mvu.vs.Libc } {
+    if p.pel == 1 { return }
+    // Half-pel positions: right, down and both, numbered as in a plane of `pel` x `pel` samples.
+    let right = p.pel.to_u64() / 2
+    let down = right * p.pel.to_u64()
+    let full = p.at
+    let max = if bits == 32 { 1 } else { (1i32 << bits) - 1 }
+    half<T>(p, full + right * p.sub, full, false, sharp, max)
+    half<T>(p, full + down * p.sub, full, true, sharp, max)
+    if sharp == 0 { diagonal<T>(p, full + (right + down) * p.sub, full) } else { half<T>(p, full + (right + down) * p.sub, full + down * p.sub, false, sharp, max) }
+    if p.pel == 4 { quarters<T>(p) }
+}
+
+/// Interpolates half a pixel to the right of or below every pixel of `s`.
+/// Near the edges the filter falls back to the mean of two, and the last pixel is repeated.
+@overflow(wrap)
+fn half<T: mvu.px.Px + std.Copy>(p: Plane, d: u64, s: u64, vertical: bool, sharp: i32, max: i32) needs { std.Unsafe, mvu.vs.Libc } {
+    let z = std.mem.size_of<T>()
+    let w = p.full_w().to_u64()
+    let h = p.full_h().to_u64()
+    let n = if vertical { h } else { w }
+    let lead: u64 = if sharp == 0 { n - 1 } else { if n - 1 < sharp.to_u64() { n - 1 } else { sharp.to_u64() } }
+    let tail: u64 = sharp.to_u64() + 2
+    let end = if n > lead + tail { n - tail } else { lead }
+    for y in 0..h {
+        let to = d + y * p.pitch
+        let from = s + y * p.pitch
+        if vertical {
+            if y == h - 1 {
+                let _ = mvu.vs.Libc.memcpy(to, from, w * z)
+            } else {
+                if y < lead || y >= end { mvu.px.mean_row<T>(to, from, from + p.pitch, w) } else { interpolate<T>(to, from, p.pitch, w, sharp, max) }
+            }
+        } else {
+            mvu.px.mean_row<T>(to, from, from + z, lead)
+            if end > lead { interpolate<T>(to + lead * z, from + lead * z, z, end - lead, sharp, max) }
+            mvu.px.mean_row<T>(to + end * z, from + end * z, from + end * z + z, w - 1 - end)
+            mvu.px.wr<T>(to + (w - 1) * z, mvu.px.rd<T>(from + (w - 1) * z))
+        }
+    }
+}
+
+@inline(always)
+fn interpolate<T: mvu.px.Px + std.Copy>(d: u64, s: u64, by: u64, n: u64, sharp: i32, max: i32) needs { std.Unsafe } {
+    let at = mvu.px.around(s, by)
+    if sharp == 1 {
+        mvu.px.row<T>(.HalfCubic, max, d, n, at)
+    } else {
+        mvu.px.row<T>(.HalfWiener, max, d, n, at)
+    }
+}
+
+/// The bilinear sample half a pixel right of and below every pixel.
+@overflow(wrap)
+fn diagonal<T: mvu.px.Px + std.Copy>(p: Plane, d: u64, s: u64) needs { std.Unsafe } {
+    let z = std.mem.size_of<T>()
+    let w = p.full_w().to_u64()
+    let h = p.full_h().to_u64()
+    let e = (w - 1) * z
+    for y in 0..h {
+        let to = d + y * p.pitch
+        let a = s + y * p.pitch
+        let b = a + p.pitch
+        if y < h - 1 {
+            mvu.px.row<T>(.Mean4, 0, to, w - 1, [a, a, a + z, b, b + z, a])
+            mvu.px.mean_row<T>(to + e, a + e, b + e, 1)
+        } else {
+            mvu.px.mean_row<T>(to, a, a + z, w - 1)
+            mvu.px.wr<T>(to + e, mvu.px.rd<T>(a + e))
+        }
+    }
+}
+
+/// The quarter positions, as means of the full and half positions around them.
+@overflow(wrap)
+fn quarters<T: mvu.px.Px + std.Copy>(p: Plane) needs { std.Unsafe } {
+    let z = std.mem.size_of<T>()
+    let w = p.full_w().to_u64()
+    let h = p.full_h().to_u64()
+    for y in 0..h {
+        let r = p.at + y * p.pitch
+        // The row below, which the last row repeats.
+        let below = if y < h - 1 { r + p.pitch } else { r }
+        let q = p.sub
+        mvu.px.mean_row<T>(r + q, r, r + 2 * q, w)
+        mvu.px.mean_row<T>(r + 9 * q, r + 8 * q, r + 10 * q, w)
+        mvu.px.mean_row<T>(r + 4 * q, r, r + 8 * q, w)
+        mvu.px.mean_row<T>(r + 6 * q, r + 2 * q, r + 10 * q, w)
+        mvu.px.mean_row<T>(r + 5 * q, r + 4 * q, r + 6 * q, w)
+        mean_next<T>(r + 3 * q, r, r + 2 * q, w)
+        mean_next<T>(r + 11 * q, r + 8 * q, r + 10 * q, w)
+        mean_next<T>(r + 7 * q, r + 4 * q, r + 6 * q, w)
+        mvu.px.mean_row<T>(r + 12 * q, below, r + 8 * q, w)
+        mvu.px.mean_row<T>(r + 14 * q, below + 2 * q, r + 10 * q, w)
+        mvu.px.mean_row<T>(r + 13 * q, r + 12 * q, r + 14 * q, w)
+        mean_next<T>(r + 15 * q, r + 12 * q, r + 14 * q, w)
+    }
+}
+
+/// `d[x]` = the mean of `a[x + 1]` and `b[x]`; the last column has no neighbour and takes its own.
+@inline(always) @overflow(wrap)
+fn mean_next<T: mvu.px.Px + std.Copy>(d: u64, a: u64, b: u64, n: u64) needs { std.Unsafe } {
+    let z = std.mem.size_of<T>()
+    let e = (n - 1) * z
+    mvu.px.mean_row<T>(d, a + z, b, n - 1)
+    mvu.px.mean_row<T>(d + e, a + e, b + e, 1)
+}
+
+/// Takes the sub-pel planes from a picture `pel` times as large.
+@overflow(wrap)
+fn split<T: mvu.px.Px + std.Copy>(p: Plane, s: u64, sp: u64, w: i32, h: i32) needs { std.Unsafe, mvu.vs.Libc } {
+    let z = std.mem.size_of<T>()
+    let pel = p.pel.to_u64()
+    for i in 1..pel * pel {
+        for y in 0..h.to_u64() {
+            let to = p.inner() + i * p.sub + y * p.pitch
+            let from = s + (y * pel + i / pel) * sp + i % pel * z
+            for x in 0..w.to_u64() { mvu.px.wr<T>(to + x * z, mvu.px.rd<T>(from + x * pel * z)) }
+        }
+        extend<T>(p, i, w, h)
+    }
+}

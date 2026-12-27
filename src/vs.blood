@@ -1,0 +1,255 @@
+/// The VapourSynth API (version 4.2), called through the function table the host hands over.
+namespace mvu.vs
+
+/// Calls through host function pointers, one operation per C signature.
+pub extern service Host {
+    @indirect fn config(fp: u64, @ptr id: [u8], @ptr ns: [u8], @ptr name: [u8], ver: i32, api: i32, flags: i32, plugin: u64) -> i32
+    @indirect fn register(fp: u64, @ptr name: [u8], @ptr args: [u8], @ptr ret: [u8], f: u64, data: u64, plugin: u64) -> i32
+    @indirect fn v_p(fp: u64, a: u64)
+    @indirect fn v_pp(fp: u64, a: u64, b: u64)
+    @indirect fn v_ipp(fp: u64, n: i32, node: u64, ctx: u64)
+    @indirect fn v_sp(fp: u64, @ptr s: [u8], a: u64)
+    @indirect fn v_ps(fp: u64, a: u64, @ptr s: [u8])
+    @indirect fn p_0(fp: u64) -> u64
+    @indirect fn p_p(fp: u64, a: u64) -> u64
+    @indirect fn p_pp(fp: u64, a: u64, b: u64) -> u64
+    @indirect fn p_sp(fp: u64, @ptr s: [u8], a: u64) -> u64
+    @indirect fn p_psp(fp: u64, a: u64, @ptr s: [u8], b: u64) -> u64
+    @indirect fn p_ipp(fp: u64, n: i32, node: u64, ctx: u64) -> u64
+    @indirect fn p_pi(fp: u64, a: u64, plane: i32) -> u64
+    @indirect fn i_pi(fp: u64, a: u64, plane: i32) -> i32
+    @indirect fn i_ps(fp: u64, a: u64, @ptr key: [u8]) -> i32
+    @indirect fn get_frame(fp: u64, n: i32, node: u64, @ptr mut msg: [u8], size: i32) -> u64
+    @indirect fn query_format(fp: u64, mut f: Format, family: i32, sample: i32, bits: i32, ssw: i32, ssh: i32, core: u64) -> i32
+    @indirect fn new_frame(fp: u64, f: Format, w: i32, h: i32, props: u64, core: u64) -> u64
+    @indirect fn new_frame2(fp: u64, f: Format, w: i32, h: i32, @ptr src: [u64], @ptr planes: [i32], props: u64, core: u64) -> u64
+    @indirect fn get_i32(fp: u64, map: u64, @ptr key: [u8], index: i32, mut err: i32) -> i32
+    @indirect fn get_i64(fp: u64, map: u64, @ptr key: [u8], index: i32, mut err: i32) -> i64
+    @indirect fn get_f32(fp: u64, map: u64, @ptr key: [u8], index: i32, mut err: i32) -> f32
+    @indirect fn get_f64(fp: u64, map: u64, @ptr key: [u8], index: i32, mut err: i32) -> f64
+    @indirect fn get_ptr(fp: u64, map: u64, @ptr key: [u8], index: i32, mut err: i32) -> u64
+    @indirect fn get_array(fp: u64, map: u64, @ptr key: [u8], mut err: i32) -> u64
+    @indirect fn set_i64(fp: u64, map: u64, @ptr key: [u8], v: i64, append: i32) -> i32
+    @indirect fn set_ptr(fp: u64, map: u64, @ptr key: [u8], v: u64, append: i32) -> i32
+    @indirect fn set_array(fp: u64, map: u64, @ptr key: [u8], v: [i64]) -> i32
+    @indirect fn create_filter(fp: u64, out: u64, @ptr name: [u8], vi: Info, get: u64, release: u64, mode: i32, @ptr deps: [Dep], count: i32, data: u64, core: u64)
+}
+
+pub extern service Libc {
+    fn malloc(n: u64) -> u64 = "malloc";
+    fn free(p: u64) = "free";
+    fn memcpy(d: u64, s: u64, n: u64) -> u64 = "memcpy";
+    fn memmove(d: u64, s: u64, n: u64) -> u64 = "memmove";
+    fn memset(d: u64, c: i32, n: u64) -> u64 = "memset";
+}
+
+/// Everything a filter body needs: the host table, libc's memory functions and raw addresses.
+pub bundle Sys = { Host, Libc, std.Unsafe }
+
+/// A refused argument or frame; the text becomes the VapourSynth error message.
+pub struct Bad { pub why: str }
+
+pub const GRAY: i32 = 1
+pub const YUV: i32 = 3
+pub const REPLACE: i32 = 0
+pub const APPEND: i32 = 1
+pub const INITIAL: i32 = 0
+pub const READY: i32 = 1
+/// Request patterns of a filter dependency.
+pub const GENERAL: i32 = 0
+pub const NO_REUSE: i32 = 1
+pub const STRICT_SPATIAL: i32 = 2
+
+@repr(C) @derive(Copy, Eq)
+pub struct Format {
+    pub family: i32
+    pub sample: i32
+    pub bits: i32
+    pub bytes: i32
+    pub ssw: i32
+    pub ssh: i32
+    pub planes: i32
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct Info {
+    pub format: Format
+    pub fps_num: i64
+    pub fps_den: i64
+    pub width: i32
+    pub height: i32
+    pub frames: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct Dep {
+    pub node: u64
+    pub pattern: i32
+}
+
+/// Constant format and dimensions.
+pub fn Info.constant(v: Info) -> bool { v.width > 0 && v.height > 0 && v.format.family != 0 }
+
+/// The API table and the core it belongs to.
+@derive(Copy)
+pub struct Vs {
+    pub api: u64
+    pub core: u64
+}
+
+/// The address in `slot` of a table of function pointers.
+@inline pub fn slot(table: u64, i: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(table + i * 8).read() }
+
+pub fn Vs.free_node(v: Vs, node: u64) needs { Sys } { if node != 0 { Host.v_p(slot(v.api, 7), node) } }
+pub fn Vs.free_frame(v: Vs, f: u64) needs { Sys } { if f != 0 { Host.v_p(slot(v.api, 16), f) } }
+pub fn Vs.free_map(v: Vs, m: u64) needs { Sys } { Host.v_p(slot(v.api, 48), m) }
+pub fn Vs.info(v: Vs, node: u64) -> Info needs { Sys } { std.ffi.Ptr.from_raw<Info>(Host.p_p(slot(v.api, 10), node)).read() }
+pub fn Vs.format(v: Vs, f: u64) -> Format needs { Sys } { std.ffi.Ptr.from_raw<Format>(Host.p_p(slot(v.api, 24), f)).read() }
+pub fn Vs.copy_frame(v: Vs, f: u64) -> u64 needs { Sys } { Host.p_pp(slot(v.api, 18), f, v.core) }
+pub fn Vs.props(v: Vs, f: u64) -> Map needs { Sys } { Map { vs: v, at: Host.p_p(slot(v.api, 19), f) } }
+pub fn Vs.props_mut(v: Vs, f: u64) -> Map needs { Sys } { Map { vs: v, at: Host.p_p(slot(v.api, 20), f) } }
+pub fn Vs.stride(v: Vs, f: u64, plane: i32) -> u64 needs { Sys } { Host.p_pi(slot(v.api, 21), f, plane) }
+pub fn Vs.read_ptr(v: Vs, f: u64, plane: i32) -> u64 needs { Sys } { Host.p_pi(slot(v.api, 22), f, plane) }
+pub fn Vs.write_ptr(v: Vs, f: u64, plane: i32) -> u64 needs { Sys } { Host.p_pi(slot(v.api, 23), f, plane) }
+pub fn Vs.width(v: Vs, f: u64, plane: i32) -> i32 needs { Sys } { Host.i_pi(slot(v.api, 27), f, plane) }
+pub fn Vs.height(v: Vs, f: u64, plane: i32) -> i32 needs { Sys } { Host.i_pi(slot(v.api, 28), f, plane) }
+pub fn Vs.request(v: Vs, n: i32, node: u64, ctx: u64) needs { Sys } { Host.v_ipp(slot(v.api, 39), n, node, ctx) }
+pub fn Vs.fetch(v: Vs, n: i32, node: u64, ctx: u64) -> u64 needs { Sys } { Host.p_ipp(slot(v.api, 38), n, node, ctx) }
+pub fn Vs.filter_error(v: Vs, msg: str, ctx: u64) needs { Sys } { Host.v_sp(slot(v.api, 42), "$msg\0", ctx) }
+pub fn Vs.new_map(v: Vs) -> Map needs { Sys } { Map { vs: v, at: Host.p_0(slot(v.api, 47)) } }
+
+pub fn Vs.new_frame(v: Vs, f: Format, w: i32, h: i32, props: u64) -> u64 needs { Sys } {
+    Host.new_frame(slot(v.api, 12), f, w, h, props, v.core)
+}
+
+/// A frame whose planes with a non-zero `src` are shared with that frame.
+pub fn Vs.new_frame_sharing(v: Vs, vi: Info, src: [u64], props: u64) -> u64 needs { Sys } {
+    let planes: [i32; 3] = [0, 1, 2]
+    Host.new_frame2(slot(v.api, 13), vi.format, vi.width, vi.height, src, planes, props, v.core)
+}
+
+pub fn Vs.gray(v: Vs, sample: i32, bits: i32) -> Format needs { Sys } {
+    let f = Format { family: 0, sample: 0, bits: 0, bytes: 0, ssw: 0, ssh: 0, planes: 0 }
+    let _ = Host.query_format(slot(v.api, 32), mut f, GRAY, sample, bits, 0, 0, v.core)
+    f
+}
+
+/// Frame 0 of a node, for the metadata a filter is created from.
+pub fn Vs.first_frame(v: Vs, node: u64, what: str) -> u64 needs { Sys } fails { Bad } {
+    let msg = [0u8; 1024]
+    let f = Host.get_frame(slot(v.api, 36), 0, node, mut msg, 1024)
+    if f == 0 {
+        let end = 0u64
+        while end < 1024 && msg[end] != 0 { end += 1 }
+        let text = std.text.from_utf8_lossy(msg[0..end])
+        fail Bad { why: "Failed to retrieve first frame from $what clip. Error message: $text" }
+    }
+    f
+}
+
+/// Invokes a function of this plugin, addressed by its identifier.
+pub fn Vs.invoke_own(v: Vs, name: str, args: Map) -> Map needs { Sys } {
+    let plugin = Host.p_sp(slot(v.api, 83), mvu.PLUGIN_ID, v.core)
+    Map { vs: v, at: Host.p_psp(slot(v.api, 96), plugin, "$name\0", args.at) }
+}
+
+pub fn Vs.create_filter(v: Vs, out: Map, name: str, vi: Info, get: u64, release: u64, deps: [Dep], data: u64) needs { Sys } {
+    Host.create_filter(slot(v.api, 0), out.at, "$name\0", vi, get, release, 0, deps, deps.len().to_i32(), data, v.core)
+}
+
+/// A VSMap: filter arguments, results or frame properties.
+@derive(Copy)
+pub struct Map {
+    pub vs: Vs
+    pub at: u64
+}
+
+pub fn Map.count(m: Map, key: str) -> i32 needs { Sys } { Host.i_ps(slot(m.vs.api, 56), m.at, "$key\0") }
+pub fn Map.delete(m: Map, key: str) needs { Sys } { let _ = Host.i_ps(slot(m.vs.api, 55), m.at, "$key\0") }
+pub fn Map.clear(m: Map) needs { Sys } { Host.v_p(slot(m.vs.api, 49), m.at) }
+pub fn Map.copy_to(m: Map, to: Map) needs { Sys } { Host.v_pp(slot(m.vs.api, 50), m.at, to.at) }
+pub fn Map.set_error(m: Map, msg: str) needs { Sys } { Host.v_ps(slot(m.vs.api, 51), m.at, "$msg\0") }
+
+pub fn Map.error(m: Map) -> Option<str> needs { Sys } {
+    let p = Host.p_p(slot(m.vs.api, 52), m.at)
+    if p == 0 { .None } else { .Some(text_at(p)) }
+}
+
+/// Element `i` clamped to `i32`, or `.None` when absent.
+pub fn Map.int_at(m: Map, key: str, i: i32) -> Option<i32> needs { Sys } {
+    let err: i32 = 0
+    let x = Host.get_i32(slot(m.vs.api, 60), m.at, "$key\0", i, mut err)
+    if err == 0 { .Some(x) } else { .None }
+}
+pub fn Map.long(m: Map, key: str) -> Option<i64> needs { Sys } {
+    let err: i32 = 0
+    let x = Host.get_i64(slot(m.vs.api, 59), m.at, "$key\0", 0, mut err)
+    if err == 0 { .Some(x) } else { .None }
+}
+pub fn Map.float_at(m: Map, key: str, i: i32) -> Option<f32> needs { Sys } {
+    let err: i32 = 0
+    let x = Host.get_f32(slot(m.vs.api, 65), m.at, "$key\0", i, mut err)
+    if err == 0 { .Some(x) } else { .None }
+}
+pub fn Map.double(m: Map, key: str) -> Option<f64> needs { Sys } {
+    let err: i32 = 0
+    let x = Host.get_f64(slot(m.vs.api, 64), m.at, "$key\0", 0, mut err)
+    if err == 0 { .Some(x) } else { .None }
+}
+
+/// A node, frame or text element: a new reference for the first two, 0 when absent.
+priv fn Map.pointer(m: Map, table_slot: u64, key: str, i: i32) -> u64 needs { Sys } {
+    let err: i32 = 0
+    let p = Host.get_ptr(slot(m.vs.api, table_slot), m.at, "$key\0", i, mut err)
+    if err == 0 { p } else { 0 }
+}
+pub fn Map.node_at(m: Map, key: str, i: i32) -> u64 needs { Sys } { m.pointer(73, key, i) }
+pub fn Map.node(m: Map, key: str) -> u64 needs { Sys } { m.pointer(73, key, 0) }
+pub fn Map.frame_at(m: Map, key: str, i: i32) -> u64 needs { Sys } { m.pointer(76, key, i) }
+pub fn Map.text(m: Map, key: str) -> Option<str> needs { Sys } {
+    let p = m.pointer(69, key, 0)
+    if p == 0 { .None } else { .Some(text_at(p)) }
+}
+/// The address of an integer array property, 0 when absent.
+pub fn Map.longs(m: Map, key: str) -> u64 needs { Sys } {
+    let err: i32 = 0
+    let p = Host.get_array(slot(m.vs.api, 61), m.at, "$key\0", mut err)
+    if err == 0 { p } else { 0 }
+}
+
+pub fn Map.int(m: Map, key: str, default: i32) -> i32 needs { Sys } { m.int_at(key, 0) ?? default }
+pub fn Map.flag(m: Map, key: str, default: bool) -> bool needs { Sys } { if m.long(key) is .Some(x) { x != 0 } else { default } }
+
+pub fn Map.set_int(m: Map, key: str, x: i64) needs { Sys } { let _ = Host.set_i64(slot(m.vs.api, 62), m.at, "$key\0", x, REPLACE) }
+pub fn Map.set_longs(m: Map, key: str, xs: [i64]) needs { Sys } { let _ = Host.set_array(slot(m.vs.api, 63), m.at, "$key\0", xs) }
+/// Hands over a node reference.
+pub fn Map.give_node(m: Map, key: str, node: u64, mode: i32) needs { Sys } { let _ = Host.set_ptr(slot(m.vs.api, 75), m.at, "$key\0", node, mode) }
+/// Hands over a frame reference.
+pub fn Map.give_frame(m: Map, key: str, f: u64, mode: i32) needs { Sys } { let _ = Host.set_ptr(slot(m.vs.api, 78), m.at, "$key\0", f, mode) }
+
+/// The entries of a map whose names start with a prefix.
+pub struct Keys {
+    pub map: Map
+    pub prefix: str
+}
+pub fn Map.under(m: Map, prefix: str) -> Keys { Keys { map: m, prefix: prefix.clone() } }
+pub fn Keys.set_int(k: Keys, key: str, x: i64) needs { Sys } { k.map.set_int("${k.prefix}$key", x) }
+pub fn Keys.int(k: Keys, key: str) -> i32 needs { Sys } { k.map.int("${k.prefix}$key", 0) }
+pub fn Keys.delete(k: Keys, key: str) needs { Sys } { k.map.delete("${k.prefix}$key") }
+pub fn Keys.frame_at(k: Keys, key: str, i: i32) -> u64 needs { Sys } { k.map.frame_at("${k.prefix}$key", i) }
+pub fn Keys.give_frame(k: Keys, key: str, f: u64, mode: i32) needs { Sys } { k.map.give_frame("${k.prefix}$key", f, mode) }
+pub fn Keys.longs(k: Keys, key: str) -> u64 needs { Sys } { k.map.longs("${k.prefix}$key") }
+pub fn Keys.set_longs(k: Keys, key: str, xs: [i64]) needs { Sys } { k.map.set_longs("${k.prefix}$key", xs) }
+
+/// The NUL-terminated text at `p`.
+pub fn text_at(p: u64) -> str needs { std.Unsafe } {
+    let b = std.bytes.Bytes.new()
+    let i = 0u64
+    while true {
+        let c = std.ffi.Ptr.from_raw<u8>(p + i).read()
+        if c == 0 { break }
+        b.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
