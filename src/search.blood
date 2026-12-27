@@ -32,7 +32,7 @@ pub struct Search {
     /// Penalty for a new candidate, in 1 / 256 of its SAD.
     pnew: i64
 
-    /// The current block in both frames, for each plane.
+    /// The current block, packed, and its place in the other frame, for each plane.
     here: [u64; 3]
     there: [u64; 3]
     /// The vectors allowed for it; the upper bounds are exclusive.
@@ -48,10 +48,14 @@ pub struct Search {
     cost: i64
 }
 
+fn room_for(g: mvu.pyramid.Grid) -> u64 { (g.bx * g.by).to_u64() * 4 * 3 }
+
 fn log2(n: i32) -> i32 { if n >= 4 { 2 } else { if n >= 2 { 1 } else { 0 } } }
 
-pub fn Search.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i32, grid: mvu.pyramid.Grid, chroma: bool, satd: bool, kind: Kind, param: i32, pnew: i32) -> Search {
+/// `room` takes the current block: `room_for(grid)` bytes.
+pub fn Search.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i32, grid: mvu.pyramid.Grid, chroma: bool, satd: bool, kind: Kind, param: i32, pnew: i32, room: u64) -> Search {
     let none = mvu.field.Mv {}
+    let each = room_for(grid) / 3
     Search {
         cur: [cur.plane(level, 0), cur.plane(level, 1), cur.plane(level, 2)]
         other: [other.plane(level, 0), other.plane(level, 1), other.plane(level, 2)]
@@ -64,7 +68,7 @@ pub fn Search.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i
         kind
         param
         pnew: pnew.to_i64()
-        here: [0; 3]
+        here: [room, room + each, room + 2 * each]
         there: [0; 3]
         min_x: 0
         max_x: 0
@@ -79,7 +83,7 @@ pub fn Search.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i
 
 /// Moves on to block `bx`, `by`, whose vectors may leave the picture by `hpad` and `vpad` pixels.
 @overflow(wrap)
-fn Search.enter(mut s: Search, bx: i32, by: i32, hpad: i32, vpad: i32) {
+fn Search.enter<T: std.Copy>(mut s: Search, bx: i32, by: i32, hpad: i32, vpad: i32) needs { std.Unsafe } {
     let x = bx * (s.grid.bx - s.grid.ox)
     let y = by * (s.grid.by - s.grid.oy)
     let luma = s.cur[0]
@@ -92,7 +96,9 @@ fn Search.enter(mut s: Search, bx: i32, by: i32, hpad: i32, vpad: i32) {
         let py = if p == 0 { y } else { y >> s.lyr }
         let a = s.cur[p]
         let b = s.other[p]
-        s.here[p] = a.inner() + py.to_u64() * a.pitch + (px * a.bytes).to_u64()
+        let w = if p == 0 { s.grid.bx } else { s.grid.bx >> s.lxr }
+        let h = if p == 0 { s.grid.by } else { s.grid.by >> s.lyr }
+        mvu.block.pack<T>(s.here[p], a.inner() + py.to_u64() * a.pitch + (px * a.bytes).to_u64(), a.pitch, w.to_u64(), h.to_u64())
         s.there[p] = b.inner() + py.to_u64() * b.pitch + (px * b.bytes).to_u64()
     }
 }
@@ -114,7 +120,7 @@ fn Search.luma<T: std.Copy>(s: Search, x: i32, y: i32) -> i64 needs { std.Unsafe
     let at = s.target(0, x, y)
     let w = s.grid.bx.to_u64()
     let h = s.grid.by.to_u64()
-    if s.satd { mvu.block.satd<T>(s.here[0], s.cur[0].pitch, at, s.other[0].pitch, w, h) } else { mvu.block.sad<T>(s.here[0], s.cur[0].pitch, at, s.other[0].pitch, w, h) }
+    if s.satd { mvu.block.satd<T>(s.here[0], at, s.other[0].pitch, w, h) } else { mvu.block.sad<T>(s.here[0], at, s.other[0].pitch, w, h) }
 }
 
 /// Both chroma planes; vectors are rounded toward zero.
@@ -124,8 +130,8 @@ fn Search.colour<T: std.Copy>(s: Search, x: i32, y: i32) -> i64 needs { std.Unsa
     let cy = (y + (if y < 0 { (1i32 << s.lyr) - 1 } else { 0 })) >> s.lyr
     let w = (s.grid.bx >> s.lxr).to_u64()
     let h = (s.grid.by >> s.lyr).to_u64()
-    mvu.block.sad<T>(s.here[1], s.cur[1].pitch, s.target(1, cx, cy), s.other[1].pitch, w, h)
-        + mvu.block.sad<T>(s.here[2], s.cur[2].pitch, s.target(2, cx, cy), s.other[2].pitch, w, h)
+    mvu.block.sad<T>(s.here[1], s.target(1, cx, cy), s.other[1].pitch, w, h)
+        + mvu.block.sad<T>(s.here[2], s.target(2, cx, cy), s.other[2].pitch, w, h)
 }
 
 fn Search.distance<T: std.Copy>(s: Search, x: i32, y: i32) -> i64 needs { std.Unsafe } {
@@ -350,12 +356,14 @@ struct Level {
 }
 
 /// Finds the vectors from `cur` to `other` for every block of `l`.
-pub fn run<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, l: mvu.field.Layout, r: Rules) -> Vec<mvu.field.Mv> needs { std.Unsafe } {
+pub fn run<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, l: mvu.field.Layout, r: Rules) -> Vec<mvu.field.Mv> needs { std.Unsafe, mvu.vs.Libc } {
     let top = l.geo.levels - 1
     let n = l.blocks_at(top)
     let zero = mvu.field.Mv {}
     let found = Level { mv: Vec.filled((n.0 * n.1).to_u64(), zero), nx: n.0, ny: n.1 }
     let global = zero
+    let room = mvu.vs.Libc.malloc(room_for(l.grid))
+    defer mvu.vs.Libc.free(room)
     for k in 0..l.geo.levels {
         let level = top - k
         if k > 0 {
@@ -366,7 +374,7 @@ pub fn run<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, l:
         }
         let straight = r.kind == Kind.Horizontal || r.kind == Kind.Vertical
         let kind = if level == 0 || straight { r.kind } else { Kind.Exhaustive }
-        let s = Search.new(cur, other, level, l.grid, l.geo.chroma != 0, r.satd, kind, if level == 0 { r.pelsearch } else { r.param }, r.pnew)
+        let s = Search.new(cur, other, level, l.grid, l.geo.chroma != 0, r.satd, kind, if level == 0 { r.pelsearch } else { r.param }, r.pnew, room)
         s.search_level<T>(mut found, r, level, k == 0, global)
     }
     found.mv
@@ -515,7 +523,7 @@ fn Search.search_level<T: std.Copy>(mut s: Search, mut l: Level, r: Rules, level
         let back = r.meander && by % 2 == 1
         for i in 0..l.nx {
             let bx = if back { l.nx - 1 - i } else { i }
-            s.enter(bx, by, hpad, vpad)
+            s.enter<T>(bx, by, hpad, vpad)
             s.lambda = if by == 0 { 0 } else { base }
             s.search_block<T>(mut l, r, bx, by, if back { -1 } else { 1 }, coarsest, many, mut global, mut bad)
         }
@@ -627,14 +635,16 @@ fn Search.refine_and_keep<T: std.Copy>(mut s: Search, mut best: mvu.field.Mv, mu
 
 /// Turns the vectors of another grid, or another pel, into those of `l`: each block starts from the old vectors around
 /// it, and searches on only if the match is worse than `limit`.
-pub fn redo<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, old: mvu.field.Field, l: mvu.field.Layout, r: Again) -> Vec<mvu.field.Mv> needs { std.Unsafe } {
-    let s = Search.new(cur, other, 0, l.grid, l.geo.chroma != 0, r.satd, r.kind, r.param, r.pnew)
+pub fn redo<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, old: mvu.field.Field, l: mvu.field.Layout, r: Again) -> Vec<mvu.field.Mv> needs { std.Unsafe, mvu.vs.Libc } {
+    let room = mvu.vs.Libc.malloc(room_for(l.grid))
+    defer mvu.vs.Libc.free(room)
+    let s = Search.new(cur, other, 0, l.grid, l.geo.chroma != 0, r.satd, r.kind, r.param, r.pnew, room)
     let from = log2(old.layout.geo.pel)
     let base = r.lambda / (1i64 << (2 * s.log).to_i64())
     let out: Vec<mvu.field.Mv> = Vec.filled(l.blocks(), mvu.field.Mv {})
     for by in 0..l.ny {
         for bx in 0..l.nx {
-            s.enter(bx, by, l.geo.hpad, l.geo.vpad)
+            s.enter<T>(bx, by, l.geo.hpad, l.geo.vpad)
             s.lambda = if by == 0 { 0 } else { base }
             let p = if r.smooth { old.between(l, bx, by) } else { old.nearest(l, bx, by) }
             s.pred = s.clipped(mvu.field.Mv { x: rescale(p.x, from, s.log), y: rescale(p.y, from, s.log) })

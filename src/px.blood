@@ -166,3 +166,10 @@ pub fn fill<T: std.Copy>(d: u64, n: u64, v: T) needs { std.Unsafe } {
 pub fn copy_rows(d: u64, dp: u64, s: u64, sp: u64, bytes: u64, h: u64) needs { mvu.vs.Libc } {
     for y in 0..h { let _ = mvu.vs.Libc.memcpy(d + y * dp, s + y * sp, bytes) }
 }
+
+/// The same address, visibly not null: reads through it, or through sums with `span`s, then need no check.
+@inline(always) @overflow(wrap)
+pub fn solid(a: u64) -> u64 { ((a - 1) & 0x7FFFFFFFFFFF) + 1 }
+/// The same pitch, visibly not negative.
+@inline(always)
+pub fn span(p: u64) -> u64 { p & 0xFFFFFFF }

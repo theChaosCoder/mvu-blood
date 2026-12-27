@@ -1,5 +1,56 @@
 /// Block differences: SAD and SATD for every sample type, on the 16-bit scale for floats.
+///
+/// `s` is a block packed by `pack`, its rows one behind the other; `r` lies in a plane of pitch `rp`.
 namespace mvu.block
+
+/// Copies a block out of a plane.
+@overflow(wrap)
+pub fn pack<T: std.Copy>(to0: u64, from0: u64, pitch0: u64, w: u64, h: u64) needs { std.Unsafe } {
+    let to = mvu.px.solid(to0)
+    let from = mvu.px.solid(from0)
+    let pitch = mvu.px.span(pitch0)
+    match w * std.mem.size_of<T>() {
+        16 => move_rows<[u8; 16]>(to, from, pitch, 16, h)
+        8 => move_rows<[u8; 8]>(to, from, pitch, 8, h)
+        4 => move_rows<[u8; 4]>(to, from, pitch, 4, h)
+        2 => move_rows<[u8; 2]>(to, from, pitch, 2, h)
+        row => move_rows<[u8; 32]>(to, from, pitch, row, h)
+    }
+}
+@inline(always) @overflow(wrap)
+fn move_rows<C: std.Copy>(to: u64, from: u64, pitch: u64, row: u64, h: u64) needs { std.Unsafe } {
+    let z = std.mem.size_of<C>()
+    for y in 0..h {
+        for i in 0..row / z { mvu.px.wr<C>(to + y * row + i * z, mvu.px.rd<C>(from + y * pitch + i * z)) }
+    }
+}
+
+/// The first 16 or 32 bytes of a block whose rows have `row` bytes.
+@inline(always) @overflow(wrap)
+fn first16(a: u64, pitch: u64, row: u64) -> [u8; 16] needs { std.Unsafe } {
+    match row {
+        16 => mvu.px.rd<[u8; 16]>(a)
+        8 => join8(mvu.px.rd<[u8; 8]>(a), mvu.px.rd<[u8; 8]>(a + pitch))
+        _ => join8(join4(mvu.px.rd<[u8; 4]>(a), mvu.px.rd<[u8; 4]>(a + pitch)), join4(mvu.px.rd<[u8; 4]>(a + 2 * pitch), mvu.px.rd<[u8; 4]>(a + 3 * pitch)))
+    }
+}
+@inline(always) @overflow(wrap)
+fn first32(a: u64, pitch: u64, row: u64) -> [u8; 32] needs { std.Unsafe } {
+    if row >= 32 { return mvu.px.rd<[u8; 32]>(a) }
+    let o = [0u8; 32]
+    std.simd.u8x16.store(std.simd.u8x16.from_array(first16(a, pitch, row)), mut o, 0)
+    std.simd.u8x16.store(std.simd.u8x16.from_array(first16(a + 16 / row * pitch, pitch, row)), mut o, 16)
+    o
+}
+@inline(always)
+fn join4(x: [u8; 4], y: [u8; 4]) -> [u8; 8] { [x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]] }
+@inline(always)
+fn join8(x: [u8; 8], y: [u8; 8]) -> [u8; 16] {
+    let o = [0u8; 16]
+    for i in 0u64..8u64 { o[i] = x[i] }
+    for i in 0u64..8u64 { o[i + 8] = y[i] }
+    o
+}
 
 /// A vector of differences: just enough arithmetic for one Hadamard transform.
 trait Lanes {
@@ -49,141 +100,134 @@ impl Lanes for Real8 {
 
 /// The 4x4 Hadamard transforms of four rows of differences, as lanes that add up to twice the SATD.
 /// |x + y| + |x - y| = 2 max(|x|, |y|) stands in for the last butterfly.
+/// With `paired`, the lanes already hold the sums or differences of neighbours.
 @inline(always)
-fn transformed<V: Lanes + std.Copy>(d0: V, d1: V, d2: V, d3: V) -> V {
+fn transformed<V: Lanes + std.Copy>(d0: V, d1: V, d2: V, d3: V, paired: bool) -> V {
     let a = Lanes.add(d0, d1)
     let b = Lanes.sub(d0, d1)
     let c = Lanes.add(d2, d3)
     let d = Lanes.sub(d2, d3)
     Lanes.add(
-        Lanes.add(across<V>(Lanes.add(a, c)), across<V>(Lanes.sub(a, c))),
-        Lanes.add(across<V>(Lanes.add(b, d)), across<V>(Lanes.sub(b, d)))
+        Lanes.add(across<V>(Lanes.add(a, c), paired), across<V>(Lanes.sub(a, c), paired)),
+        Lanes.add(across<V>(Lanes.add(b, d), paired), across<V>(Lanes.sub(b, d), paired))
     )
 }
 @inline(always)
-fn across<V: Lanes + std.Copy>(v: V) -> V {
+fn across<V: Lanes + std.Copy>(v: V, paired: bool) -> V {
+    if paired {
+        let a = Lanes.abs(v)
+        return Lanes.max(a, Lanes.mix(a, a, 1))
+    }
     let w = Lanes.mix(v, v, 1)
     let a = Lanes.abs(Lanes.mix(Lanes.add(v, w), Lanes.sub(w, v), 0))
     Lanes.max(a, Lanes.mix(a, a, 2))
 }
 
-/// `16 / each` rows of `each` bytes, one behind the other.
-@inline(always) @overflow(wrap)
-fn gather(a: u64, pitch: u64, each: u64) -> [u8; 16] needs { std.Unsafe } {
-    let o = [0u8; 16]
-    match each {
-        8 => for y in 0u64..2u64 {
-            let x = mvu.px.rd<[u8; 8]>(a + y * pitch)
-            for i in 0u64..8u64 { o[y * 8 + i] = x[i] }
-        }
-        4 => for y in 0u64..4u64 {
-            let x = mvu.px.rd<[u8; 4]>(a + y * pitch)
-            for i in 0u64..4u64 { o[y * 4 + i] = x[i] }
-        }
-        _ => for y in 0u64..8u64 {
-            let x = mvu.px.rd<[u8; 2]>(a + y * pitch)
-            for i in 0u64..2u64 { o[y * 2 + i] = x[i] }
-        }
-    }
-    o
-}
-
+/// Absolute differences of 32 bytes, each two added up in one lane.
 @inline(always)
-fn apart8(a: [u8; 16], b: [u8; 16]) -> simd<u8, 16> {
-    let x = std.simd.u8x16.from_array(a)
-    let y = std.simd.u8x16.from_array(b)
-    std.simd.u8x16.wrapping_sub(std.simd.u8x16.max(x, y), std.simd.u8x16.min(x, y))
+fn apart_u8(x: [u8; 32], y: [u8; 32]) -> simd<i16, 16> {
+    let a = std.simd.u8x32.from_array(x)
+    let b = std.simd.u8x32.from_array(y)
+    let o = [0u8; 32]
+    std.simd.u8x32.store(std.simd.u8x32.wrapping_sub(std.simd.u8x32.max(a, b), std.simd.u8x32.min(a, b)), mut o, 0)
+    let d = std.simd.i16x16.load(o, 0)
+    let low = std.simd.i16x16.splat(255)
+    std.simd.i16x16.wrapping_add(d & low, (d >> std.simd.i16x16.splat(8)) & low)
 }
 
-/// Sum of absolute differences of a `w` x `h` block of bytes. Narrow blocks are summed several rows at a time.
-@overflow(wrap)
-fn sad_u8(s: u64, sp: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
-    let sum: i32 = 0
-    if w >= 16 {
-        let x = 0u64
-        while x < w {
-            // 16-bit lanes hold 128 rows, the tallest block.
-            let acc = std.simd.i16x16.splat(0)
-            for y in 0..h {
-                acc = std.simd.i16x16.wrapping_add(acc, std.simd.i16x16.widen_u8(apart8(mvu.px.rd<[u8; 16]>(s + x + y * sp), mvu.px.rd<[u8; 16]>(r + x + y * rp))))
-            }
-            sum += std.simd.i32x8.reduce_add(std.simd.i16x16.madd(acc, std.simd.i16x16.splat(1)))
-            x += 16
+/// Sum of absolute differences of `w` x `h` bytes, for `w` up to 16 and at least 32 bytes.
+@inline(always) @overflow(wrap)
+fn narrow_u8(s: u64, r0: u64, rp0: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+    let r = mvu.px.solid(r0)
+    let rp = mvu.px.span(rp0)
+    let from = mvu.px.solid(s)
+    let acc = std.simd.i16x16.splat(0)
+    for i in 0..w * h / 32 { acc = std.simd.i16x16.wrapping_add(acc, apart_u8(mvu.px.rd<[u8; 32]>(from + 32 * i), first32(r + 32 / w * i * rp, rp, w))) }
+    // 256 bytes at most, so the sum fits 16 bits.
+    std.simd.i16x16.reduce_add(acc).to_i64() & 65535
+}
+@inline(never) fn sad_16x16(s: u64, r: u64, rp: u64) -> i64 needs { std.Unsafe } { narrow_u8(s, r, rp, 16, 16) }
+@inline(never) fn sad_8x8(s: u64, r: u64, rp: u64) -> i64 needs { std.Unsafe } { narrow_u8(s, r, rp, 8, 8) }
+@inline(never) fn sad_4x4(s: u64, r0: u64, rp0: u64) -> i64 needs { std.Unsafe } {
+    let a = std.simd.u8x16.from_array(mvu.px.rd<[u8; 16]>(s))
+    let b = std.simd.u8x16.from_array(first16(mvu.px.solid(r0), mvu.px.span(rp0), 4))
+    std.simd.i16x16.reduce_add(std.simd.i16x16.widen_u8(std.simd.u8x16.wrapping_sub(std.simd.u8x16.max(a, b), std.simd.u8x16.min(a, b)))).to_i64()
+}
+
+/// The same for all other sizes.
+@inline(never) @overflow(wrap)
+fn sad_u8(s0: u64, r0: u64, rp0: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+    let s = mvu.px.solid(s0)
+    let r = mvu.px.solid(r0)
+    let rp = mvu.px.span(rp0)
+    let sum: i64 = 0
+    if w >= 32 {
+        for i in 0..w / 32 {
+            // 128 rows, the tallest block, just fit the lanes.
+            let acc = std.simd.i16x16.splat(-32768)
+            for y in 0..h { acc = std.simd.i16x16.wrapping_add(acc, apart_u8(mvu.px.rd<[u8; 32]>(s + 32 * i + y * w), mvu.px.rd<[u8; 32]>(r + 32 * i + y * rp))) }
+            sum += std.simd.i32x8.reduce_add(std.simd.i16x16.madd(acc, std.simd.i16x16.splat(1))).to_i64() + 16 * 32768
         }
-        return sum.to_i64()
+        return sum
     }
     match w {
-        8 => {
-            if h == 1 {
-                for x in 0..w { sum += gap(mvu.px.rd<u8>(s + x).to_i32(), mvu.px.rd<u8>(r + x).to_i32()) }
-            } else {
-                let y = 0u64
-                while y < h {
-                    sum += total8(apart8(gather(s + y * sp, sp, 8), gather(r + y * rp, rp, 8)))
-                    y += 2
-                }
-            }
-        }
-        _ => {
-            let y = 0u64
-            while y + 4 <= h && w == 4 {
-                sum += total8(apart8(gather(s + y * sp, sp, 4), gather(r + y * rp, rp, 4)))
-                y += 4
-            }
-            while y < h {
-                for x in 0..w { sum += gap(mvu.px.rd<u8>(s + x + y * sp).to_i32(), mvu.px.rd<u8>(r + x + y * rp).to_i32()) }
-                y += 1
-            }
+        16 => if h > 1 { return narrow_u8(s, r, rp, 16, h) }
+        8 => if h > 2 { return narrow_u8(s, r, rp, 8, h) }
+        4 => if h > 4 { return narrow_u8(s, r, rp, 4, h) }
+        _ => {}
+    }
+    sad_few<u8>(s, r, rp, w, h)
+}
+
+/// The same for a handful of samples.
+@inline(always) @overflow(wrap)
+fn sad_few<T: mvu.px.Px + std.Copy>(s: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+    let z = std.mem.size_of<T>()
+    let sum: i32 = 0
+    for y in 0..h {
+        for x in 0..w {
+            let d = mvu.px.Px.int(mvu.px.rd<T>(s + (x + y * w) * z)) - mvu.px.Px.int(mvu.px.rd<T>(r + x * z + y * rp))
+            sum += if d < 0 { 0 - d } else { d }
         }
     }
     sum.to_i64()
 }
 
-@inline(always) @overflow(wrap) fn gap(a: i32, b: i32) -> i32 { if a > b { a - b } else { b - a } }
-
+/// Unsigned 16-bit samples as signed ones, 32768 lower: differences stay the same.
 @inline(always)
-fn total8(d: simd<u8, 16>) -> i32 { std.simd.i16x16.reduce_add(std.simd.i16x16.widen_u8(d)).to_i32() }
-
-/// Unsigned 16-bit samples read as signed ones, 32768 lower: differences stay the same.
-@inline(always)
-fn lowered16(a: u64) -> simd<i16, 16> needs { std.Unsafe } { std.simd.i16x16.from_array(mvu.px.rd<[i16; 16]>(a)) ^ std.simd.i16x16.splat(-32768) }
-@inline(always)
-fn lowered8(a: u64) -> simd<i16, 8> needs { std.Unsafe } { std.simd.i16x8.from_array(mvu.px.rd<[i16; 8]>(a)) ^ std.simd.i16x8.splat(-32768) }
+fn lowered(x: [u8; 32]) -> simd<i16, 16> { std.simd.i16x16.load(x, 0) ^ std.simd.i16x16.splat(-32768) }
 
 /// The same for 16-bit samples.
-@overflow(wrap)
-fn sad_u16(s: u64, sp: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
-    // Each difference is summed 32768 too low.
-    if w >= 16 {
-        let acc = std.simd.i32x8.splat(0)
-        let one = std.simd.i16x16.splat(1)
-        for y in 0..h {
-            let x = 0u64
-            while x < w {
-                let a = lowered16(s + 2 * x + y * sp)
-                let b = lowered16(r + 2 * x + y * rp)
-                let d = std.simd.i16x16.wrapping_sub(std.simd.i16x16.max(a, b), std.simd.i16x16.min(a, b)) ^ std.simd.i16x16.splat(-32768)
-                acc = std.simd.i32x8.wrapping_add(acc, std.simd.i16x16.madd(d, one))
-                x += 16
-            }
+@inline(always) @overflow(wrap)
+fn blocks_u16(s0: u64, r0: u64, rp0: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+    let s = mvu.px.solid(s0)
+    let r = mvu.px.solid(r0)
+    let rp = mvu.px.span(rp0)
+    let acc = std.simd.i32x8.splat(0)
+    // Rows this side of the vector's width lie in one vector together.
+    let across = if w >= 16 { w / 16 } else { 1 }
+    let rows = if w >= 16 { 1 } else { 16 / w }
+    for i in 0..h / rows {
+        for k in 0..across {
+            let a = lowered(mvu.px.rd<[u8; 32]>(s + 32 * (i * across + k)))
+            let b = lowered(first32(r + i * rows * rp + 32 * k, rp, 2 * w))
+            let d = std.simd.i16x16.wrapping_sub(std.simd.i16x16.max(a, b), std.simd.i16x16.min(a, b)) ^ std.simd.i16x16.splat(-32768)
+            acc = std.simd.i32x8.wrapping_add(acc, std.simd.i16x16.madd(d, std.simd.i16x16.splat(1)))
         }
-        return std.simd.i32x8.reduce_add(acc).to_i64() + (w * h * 32768).to_i64()
     }
-    if w == 8 {
-        let acc = std.simd.i32x4.splat(0)
-        for y in 0..h {
-            let a = lowered8(s + y * sp)
-            let b = lowered8(r + y * rp)
-            let d = std.simd.i16x8.wrapping_sub(std.simd.i16x8.max(a, b), std.simd.i16x8.min(a, b)) ^ std.simd.i16x8.splat(-32768)
-            acc = std.simd.i32x4.wrapping_add(acc, std.simd.i16x8.madd(d, std.simd.i16x8.splat(1)))
-        }
-        return std.simd.i32x4.reduce_add(acc).to_i64() + (w * h * 32768).to_i64()
+    // Each difference was summed 32768 too low.
+    std.simd.i32x8.reduce_add(acc).to_i64() + (w * h * 32768).to_i64()
+}
+@inline(never) @overflow(wrap)
+fn sad_u16(s: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+    match w {
+        16 => if h == 16 { return blocks_u16(s, r, rp, 16, 16) } else { return blocks_u16(s, r, rp, 16, h) }
+        8 => if h == 8 { return blocks_u16(s, r, rp, 8, 8) } else { if h > 1 { return blocks_u16(s, r, rp, 8, h) } }
+        4 => if h == 4 { return blocks_u16(s, r, rp, 4, 4) } else { if h > 2 { return blocks_u16(s, r, rp, 4, h) } }
+        2 => {}
+        _ => return blocks_u16(s, r, rp, w, h)
     }
-    let sum: i32 = 0
-    for y in 0..h {
-        for x in 0..w { sum += gap(mvu.px.rd<u16>(s + 2 * x + y * sp).to_i32(), mvu.px.rd<u16>(r + 2 * x + y * rp).to_i32()) }
-    }
-    sum.to_i64()
+    sad_few<u16>(s, r, rp, w, h)
 }
 
 /// A float sum on the 16-bit scale, so that it fits the integer cost model.
@@ -199,26 +243,44 @@ fn to_scale(sum: f32) -> i64 {
 fn row8(a: u64) -> simd<f32, 8> needs { std.Unsafe } { std.simd.f32x8.from_array(mvu.px.rd<[f32; 8]>(a)) }
 
 /// The same for floats. The order of the additions is the original's, which makes the sums identical.
-@overflow(wrap)
-fn sad_f32(s: u64, sp: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
-    if w >= 8 {
-        let zero = std.simd.f32x8.splat(0.0)
-        let acc = [zero, zero, zero, zero]
-        let whole = h & ~3u64
-        for y in 0..h {
-            let k = if y < whole { y & 3 } else { 0 }
-            let x = 0u64
-            while x < w {
-                acc[k] = std.simd.f32x8.add(acc[k], std.simd.f32x8.abs(std.simd.f32x8.sub(row8(s + 4 * x + y * sp), row8(r + 4 * x + y * rp))))
-                x += 8
+@inline(always) @overflow(wrap)
+fn blocks_f32(s0: u64, r0: u64, rp0: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+    let s = mvu.px.solid(s0)
+    let r = mvu.px.solid(r0)
+    let rp = mvu.px.span(rp0)
+    let zero = std.simd.f32x8.splat(0.0)
+    let acc = [zero, zero, zero, zero]
+    let whole = h & ~3u64
+    let y = 0u64
+    while y < h {
+        for k in 0..(if y < whole { 4u64 } else { 1u64 }) {
+            for x in 0..w / 8 {
+                acc[k] = std.simd.f32x8.add(acc[k], std.simd.f32x8.abs(std.simd.f32x8.sub(row8(s + 32 * x + (y + k) * 4 * w), row8(r + 32 * x + (y + k) * rp))))
             }
         }
-        let v = std.simd.f32x8.to_array(std.simd.f32x8.add(std.simd.f32x8.add(acc[0], acc[1]), std.simd.f32x8.add(acc[2], acc[3])))
-        return to_scale((v[0] + v[4] + (v[2] + v[6])) + (v[1] + v[5] + (v[3] + v[7])))
+        y += if y < whole { 4 } else { 1 }
     }
-    // Adds the two halves of the rows until one is left.
+    let v = std.simd.f32x8.to_array(std.simd.f32x8.add(std.simd.f32x8.add(acc[0], acc[1]), std.simd.f32x8.add(acc[2], acc[3])))
+    to_scale((v[0] + v[4] + (v[2] + v[6])) + (v[1] + v[5] + (v[3] + v[7])))
+}
+@inline(never) @overflow(wrap)
+fn sad_f32(s: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+    match w {
+        2 => slim_f32(s, r, rp, 2, h)
+        4 => slim_f32(s, r, rp, 4, h)
+        8 => if h == 8 { blocks_f32(s, r, rp, 8, 8) } else { blocks_f32(s, r, rp, 8, h) }
+        16 => if h == 16 { blocks_f32(s, r, rp, 16, 16) } else { blocks_f32(s, r, rp, 16, h) }
+        _ => blocks_f32(s, r, rp, w, h)
+    }
+}
+/// Blocks 2 or 4 wide: adds the two halves of the rows until one is left.
+@inline(always) @overflow(wrap)
+fn slim_f32(s0: u64, r0: u64, rp0: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+    let s = mvu.px.solid(s0)
+    let r = mvu.px.solid(r0)
+    let rp = mvu.px.span(rp0)
     let rows = [std.simd.f32x4.splat(0.0); 8]
-    for y in 0..h { rows[y] = std.simd.f32x4.abs(std.simd.f32x4.sub(narrow(s + y * sp, w), narrow(r + y * rp, w))) }
+    for y in 0..h { rows[y] = std.simd.f32x4.abs(std.simd.f32x4.sub(narrow(s + y * 4 * w, w), narrow(r + y * rp, w))) }
     let n = h / 2
     while n > 0 {
         for i in 0..n { rows[i] = std.simd.f32x4.add(rows[i], rows[i + n]) }
@@ -237,124 +299,151 @@ fn narrow(a: u64, w: u64) -> simd<f32, 4> needs { std.Unsafe } {
 }
 
 @inline(always)
-pub fn sad<T: std.Copy>(s: u64, sp: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+pub fn sad<T: std.Copy>(s: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
     match std.mem.size_of<T>() {
-        1 => sad_u8(s, sp, r, rp, w, h)
-        2 => sad_u16(s, sp, r, rp, w, h)
-        _ => sad_f32(s, sp, r, rp, w, h)
+        1 => if w == 16 && h == 16 { sad_16x16(s, r, rp) } else { if w == 8 && h == 8 { sad_8x8(s, r, rp) } else { if w == 4 && h == 4 { sad_4x4(s, r, rp) } else { sad_u8(s, r, rp, w, h) } } }
+        2 => sad_u16(s, r, rp, w, h)
+        _ => sad_f32(s, r, rp, w, h)
     }
 }
 
-/// Differences of 16 bytes: a row of 16, two rows four apart of 8, or a row of 8 or 4 filled up with zeros.
+/// Row `y` of 4x4 blocks as 16 lanes: 16 bytes across, or rows `y` and `y + 4` of 8, or fewer filled up with zeros.
 @inline(always) @overflow(wrap)
-fn diff_u8(s: u64, sp: u64, r: u64, rp: u64, w: u64, h: u64) -> Short16 needs { std.Unsafe } {
-    Short16 { v: std.simd.i16x16.wrapping_sub(std.simd.i16x16.widen_u8(std.simd.u8x16.from_array(satd_row(s, sp, w, h))), std.simd.i16x16.widen_u8(std.simd.u8x16.from_array(satd_row(r, rp, w, h)))) }
-}
-@inline(always) @overflow(wrap)
-fn satd_row(a: u64, pitch: u64, w: u64, h: u64) -> [u8; 16] needs { std.Unsafe } {
-    if w >= 16 { return mvu.px.rd<[u8; 16]>(a) }
-    let o = [0u8; 16]
-    let x = mvu.px.rd<[u8; 4]>(a)
-    for i in 0u64..4u64 { o[i] = x[i] }
-    if w == 8 {
-        let y = mvu.px.rd<[u8; 8]>(a)
-        for i in 0u64..8u64 { o[i] = y[i] }
-        if h == 8 {
-            let z = mvu.px.rd<[u8; 8]>(a + 4 * pitch)
-            for i in 0u64..8u64 { o[i + 8] = z[i] }
-        }
+fn lanes_u8(a: u64, pitch: u64, w: u64, h: u64) -> simd<i16, 16> needs { std.Unsafe } {
+    let x = if w >= 16 { mvu.px.rd<[u8; 16]>(a) } else {
+        let none = [0u8; 8]
+        if w == 4 { join8(join4(mvu.px.rd<[u8; 4]>(a), [0, 0, 0, 0]), none) } else { join8(mvu.px.rd<[u8; 8]>(a), if h == 8 { mvu.px.rd<[u8; 8]>(a + 4 * pitch) } else { none }) }
     }
-    o
+    std.simd.i16x16.widen_u8(std.simd.u8x16.from_array(x))
 }
-
 @inline(always) @overflow(wrap)
-fn satd_u8(s: u64, sp: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
-    let sum: i32 = 0
-    let y = 0u64
-    let rows = if w == 8 { 4 } else { h }
-    while y < rows {
-        let x = 0u64
-        while x < w {
-            let a = s + x + y * sp
-            let b = r + x + y * rp
+fn tiles_u8(s0: u64, r0: u64, rp0: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+    let s = mvu.px.solid(s0)
+    let r = mvu.px.solid(r0)
+    let rp = mvu.px.span(rp0)
+    let sum = std.simd.i32x8.splat(0)
+    for i in 0..(if w <= 8 { 1 } else { h / 4 }) {
+        for k in 0..(if w <= 8 { 1 } else { w / 16 }) {
+            let a = s + 4 * i * w + 16 * k
+            let b = r + 4 * i * rp + 16 * k
             let t = transformed<Short16>(
-                diff_u8(a, sp, b, rp, w, h),
-                diff_u8(a + sp, sp, b + rp, rp, w, h),
-                diff_u8(a + 2 * sp, sp, b + 2 * rp, rp, w, h),
-                diff_u8(a + 3 * sp, sp, b + 3 * rp, rp, w, h)
+                Short16 { v: std.simd.i16x16.wrapping_sub(lanes_u8(a, w, w, h), lanes_u8(b, rp, w, h)) },
+                Short16 { v: std.simd.i16x16.wrapping_sub(lanes_u8(a + w, w, w, h), lanes_u8(b + rp, rp, w, h)) },
+                Short16 { v: std.simd.i16x16.wrapping_sub(lanes_u8(a + 2 * w, w, w, h), lanes_u8(b + 2 * rp, rp, w, h)) },
+                Short16 { v: std.simd.i16x16.wrapping_sub(lanes_u8(a + 3 * w, w, w, h), lanes_u8(b + 3 * rp, rp, w, h)) },
+                false
             )
-            sum += std.simd.i32x8.reduce_add(std.simd.i16x16.madd(t.v, std.simd.i16x16.splat(1)))
-            x += 16
+            sum = std.simd.i32x8.wrapping_add(sum, std.simd.i16x16.madd(t.v, std.simd.i16x16.splat(1)))
         }
-        y += 4
     }
-    (sum >> 1).to_i64()
+    (std.simd.i32x8.reduce_add(sum) >> 1).to_i64()
+}
+@inline(never)
+fn satd_u8(s: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+    match w {
+        4 => tiles_u8(s, r, rp, 4, 4)
+        8 => if h == 8 { tiles_u8(s, r, rp, 8, 8) } else { tiles_u8(s, r, rp, 8, 4) }
+        16 => if h == 16 { tiles_u8(s, r, rp, 16, 16) } else { tiles_u8(s, r, rp, 16, h) }
+        _ => tiles_u8(s, r, rp, w, h)
+    }
 }
 
-/// Differences of 8 (or, for a 4x4 block, 4) samples as 32-bit lanes.
+/// The same for 16-bit samples, `lowered`.
+@inline(always) @overflow(wrap)
+fn lanes_u16(a: u64, pitch: u64, w: u64, h: u64) -> simd<i16, 16> needs { std.Unsafe } {
+    if w >= 16 { return lowered(mvu.px.rd<[u8; 32]>(a)) }
+    let none = std.simd.u8x16.splat(0)
+    let o = [0u8; 32]
+    std.simd.u8x16.store(if w == 4 { std.simd.u8x16.from_array(join8(mvu.px.rd<[u8; 8]>(a), [0u8; 8])) } else { std.simd.u8x16.from_array(mvu.px.rd<[u8; 16]>(a)) }, mut o, 0)
+    std.simd.u8x16.store(if w == 8 && h == 8 { std.simd.u8x16.from_array(mvu.px.rd<[u8; 16]>(a + 4 * pitch)) } else { none }, mut o, 16)
+    lowered(o)
+}
+/// The differences of a row, each two neighbours added up, or with a `sign` of -1 subtracted.
 @inline(always)
-fn diff_u16(a: u64, b: u64, w: u64) -> Int8 needs { std.Unsafe } {
-    if w >= 8 { return Int8 { v: std.simd.i32x8.wrapping_sub(std.simd.i32x8.widen_i16(lowered8(a)), std.simd.i32x8.widen_i16(lowered8(b))) } }
-    let p = mvu.px.rd<[u16; 4]>(a)
-    let q = mvu.px.rd<[u16; 4]>(b)
-    let o = [0i32; 8]
-    for i in 0u64..4u64 { o[i] = p[i].to_i32() - q[i].to_i32() }
-    Int8 { v: std.simd.i32x8.from_array(o) }
+fn paired_u16(x: simd<i16, 16>, y: simd<i16, 16>, sign: i16) -> Int8 {
+    let m = [1i16; 16]
+    for i in 0u64..8u64 { m[2 * i + 1] = sign }
+    let by = std.simd.i16x16.from_array(m)
+    Int8 { v: std.simd.i32x8.wrapping_sub(std.simd.i16x16.madd(x, by), std.simd.i16x16.madd(y, by)) }
 }
-
-@overflow(wrap)
-fn satd_u16(s: u64, sp: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+@inline(always) @overflow(wrap)
+fn tiles_u16(s0: u64, r0: u64, rp0: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+    let s = mvu.px.solid(s0)
+    let r = mvu.px.solid(r0)
+    let rp = mvu.px.span(rp0)
     let acc = std.simd.i32x8.splat(0)
-    let y = 0u64
-    while y < h {
-        let x = 0u64
-        while x < w {
-            let a = s + 2 * x + y * sp
-            let b = r + 2 * x + y * rp
-            acc = std.simd.i32x8.wrapping_add(acc, transformed<Int8>(diff_u16(a, b, w), diff_u16(a + sp, b + rp, w), diff_u16(a + 2 * sp, b + 2 * rp, w), diff_u16(a + 3 * sp, b + 3 * rp, w)).v)
-            x += 8
+    for i in 0..(if w <= 8 { 1 } else { h / 4 }) {
+        for k in 0..(if w <= 8 { 1 } else { w / 16 }) {
+            let x = [std.simd.i16x16.splat(0); 4]
+            let y = [std.simd.i16x16.splat(0); 4]
+            for j in 0u64..4u64 {
+                x[j] = lanes_u16(s + (4 * i + j) * 2 * w + 32 * k, 2 * w, w, h)
+                y[j] = lanes_u16(r + (4 * i + j) * rp + 32 * k, rp, w, h)
+            }
+            for sign in [1i16, -1i16] {
+                acc = std.simd.i32x8.wrapping_add(acc, transformed<Int8>(paired_u16(x[0], y[0], sign), paired_u16(x[1], y[1], sign), paired_u16(x[2], y[2], sign), paired_u16(x[3], y[3], sign), true).v)
+            }
         }
-        y += 4
     }
     let sum: i64 = 0
     let lanes = std.simd.i32x8.to_array(acc)
     for i in 0u64..8u64 { sum += lanes[i].to_i64() }
-    sum = sum >> 1
-    if sum > 4294967295 { 4294967295 } else { sum }
+    std.num.min(sum >> 1, 4294967295)
+}
+@inline(never)
+fn satd_u16(s: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+    match w {
+        4 => tiles_u16(s, r, rp, 4, 4)
+        8 => if h == 8 { tiles_u16(s, r, rp, 8, 8) } else { tiles_u16(s, r, rp, 8, 4) }
+        16 => if h == 16 { tiles_u16(s, r, rp, 16, 16) } else { tiles_u16(s, r, rp, 16, h) }
+        _ => tiles_u16(s, r, rp, w, h)
+    }
 }
 
+/// Eight floats of a row, or four filled up with zeros.
 @inline(always)
-fn diff_f32(a: u64, b: u64, w: u64) -> Real8 needs { std.Unsafe } {
-    if w >= 8 { return Real8 { v: std.simd.f32x8.sub(row8(a), row8(b)) } }
-    let d = std.simd.f32x4.to_array(std.simd.f32x4.sub(narrow(a, 4), narrow(b, 4)))
-    let o = [0.0f32; 8]
-    for i in 0u64..4u64 { o[i] = d[i] }
-    Real8 { v: std.simd.f32x8.from_array(o) }
+fn lanes_f32(a: u64, w: u64) -> simd<f32, 8> needs { std.Unsafe } {
+    if w >= 8 { return row8(a) }
+    let x = mvu.px.rd<[f32; 4]>(a)
+    std.simd.f32x8.from_array([x[0], x[1], x[2], x[3], 0.0, 0.0, 0.0, 0.0])
 }
-
-@overflow(wrap)
-fn satd_f32(s: u64, sp: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+@inline(always) @overflow(wrap)
+fn tiles_f32(s0: u64, r0: u64, rp0: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+    let s = mvu.px.solid(s0)
+    let r = mvu.px.solid(r0)
+    let rp = mvu.px.span(rp0)
     let acc = std.simd.f32x8.splat(0.0)
-    let y = 0u64
-    while y < h {
-        let x = 0u64
-        while x < w {
-            let a = s + 4 * x + y * sp
-            let b = r + 4 * x + y * rp
-            acc = std.simd.f32x8.add(acc, transformed<Real8>(diff_f32(a, b, w), diff_f32(a + sp, b + rp, w), diff_f32(a + 2 * sp, b + 2 * rp, w), diff_f32(a + 3 * sp, b + 3 * rp, w)).v)
-            x += 8
+    for i in 0..h / 4 {
+        for k in 0..(if w >= 8 { w / 8 } else { 1 }) {
+            let a = s + 16 * i * w + 32 * k
+            let b = r + 4 * i * rp + 32 * k
+            acc = std.simd.f32x8.add(acc, transformed<Real8>(
+                Real8 { v: std.simd.f32x8.sub(lanes_f32(a, w), lanes_f32(b, w)) },
+                Real8 { v: std.simd.f32x8.sub(lanes_f32(a + 4 * w, w), lanes_f32(b + rp, w)) },
+                Real8 { v: std.simd.f32x8.sub(lanes_f32(a + 8 * w, w), lanes_f32(b + 2 * rp, w)) },
+                Real8 { v: std.simd.f32x8.sub(lanes_f32(a + 12 * w, w), lanes_f32(b + 3 * rp, w)) },
+                false
+            ).v)
         }
-        y += 4
     }
     to_scale(std.simd.f32x8.reduce_add(acc) * 0.5)
+}
+@inline(never)
+fn satd_f32(s: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+    match w {
+        4 => tiles_f32(s, r, rp, 4, 4)
+        8 => if h == 8 { tiles_f32(s, r, rp, 8, 8) } else { tiles_f32(s, r, rp, 8, 4) }
+        16 => if h == 16 { tiles_f32(s, r, rp, 16, 16) } else { tiles_f32(s, r, rp, 16, h) }
+        _ => tiles_f32(s, r, rp, w, h)
+    }
 }
 
 /// Sum of absolute 4x4 Hadamard coefficients, halved.
 @inline(always)
-pub fn satd<T: std.Copy>(s: u64, sp: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+pub fn satd<T: std.Copy>(s: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
     match std.mem.size_of<T>() {
-        1 => satd_u8(s, sp, r, rp, w, h)
-        2 => satd_u16(s, sp, r, rp, w, h)
-        _ => satd_f32(s, sp, r, rp, w, h)
+        1 => satd_u8(s, r, rp, w, h)
+        2 => satd_u16(s, r, rp, w, h)
+        _ => satd_f32(s, r, rp, w, h)
     }
 }
