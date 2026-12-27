@@ -282,9 +282,15 @@ fn weight(most: i64, sad: i64) -> i32 {
     (256.0 * std.f64.fma(-r, r, 1.0) / std.f64.fma(r, r, 1.0)).to_i32()
 }
 
+/// What the kernels multiply samples of `z` bytes by for a weight: 32 lanes, or the lanes of even and of odd samples.
+@inline(always)
+fn factors(z: u64, weight: u16) -> (simd<i16, 16>, simd<i16, 16>) {
+    let w = weight.to_i16()
+    if z == 1 { (std.simd.i16x16.splat(w), std.simd.i16x16.splat(w)) } else { (mvu.px.pairs(w, 0), mvu.px.pairs(0, w)) }
+}
 /// Writes the weighted means of the 32 bytes that `gather32` takes from each of `n` blocks. The weights add up to 256.
 @inline(always) @overflow(wrap)
-fn mix32(z: u64, to: u64, from: [u64; 51], at: u64, pitch: u64, weights: [u16; 51], n: u64, row: u64, rows: u64) needs { std.Unsafe } {
+fn mix32(z: u64, to: u64, from: [u64; 51], at: u64, pitch: u64, by: [(simd<i16, 16>, simd<i16, 16>); 51], real: [simd<f32, 8>; 51], n: u64, row: u64, rows: u64) needs { std.Unsafe } {
     let o = [0u8; 32]
     match z {
         1 => {
@@ -295,9 +301,8 @@ fn mix32(z: u64, to: u64, from: [u64; 51], at: u64, pitch: u64, weights: [u16; 5
             for k in 0..n {
                 let b = mvu.px.gather32(from[k] + at, pitch, row, rows)
                 let p = std.simd.i16x16.load(b, 0)
-                let w = std.simd.i16x16.splat(weights[k].to_i16())
-                even = even + (p & low) * w
-                odd = odd + ((p >> std.simd.i16x16.splat(8)) & low) * w
+                even = even + (p & low) * by[k].0
+                odd = odd + ((p >> std.simd.i16x16.splat(8)) & low) * by[k].1
             }
             std.simd.i16x16.store(((even >> std.simd.i16x16.splat(8)) & low) | (odd & std.simd.i16x16.splat(-256)), mut o, 0)
         }
@@ -308,17 +313,17 @@ fn mix32(z: u64, to: u64, from: [u64; 51], at: u64, pitch: u64, weights: [u16; 5
             for k in 0..n {
                 let b = mvu.px.gather32(from[k] + at, pitch, row, rows)
                 let p = std.simd.i16x16.load(b, 0) ^ std.simd.i16x16.splat(-32768)
-                even = even + std.simd.i16x16.madd(p, mvu.px.pairs(weights[k].to_i16(), 0))
-                odd = odd + std.simd.i16x16.madd(p, mvu.px.pairs(0, weights[k].to_i16()))
+                even = even + std.simd.i16x16.madd(p, by[k].0)
+                odd = odd + std.simd.i16x16.madd(p, by[k].1)
             }
             std.simd.i32x8.store(((even >> std.simd.i32x8.splat(8)) & std.simd.i32x8.splat(65535)) | ((odd << std.simd.i32x8.splat(8)) & std.simd.i32x8.splat(-65536)), mut o, 0)
         }
         _ => {
             let b = mvu.px.gather32(from[0] + at, pitch, row, rows)
-            let sum = std.simd.f32x8.mul(std.simd.f32x8.load(b, 0), std.simd.f32x8.splat(weights[0].to_f32()))
+            let sum = std.simd.f32x8.mul(std.simd.f32x8.load(b, 0), real[0])
             for k in 1..n {
                 let c = mvu.px.gather32(from[k] + at, pitch, row, rows)
-                sum = std.simd.f32x8.fma(std.simd.f32x8.load(c, 0), std.simd.f32x8.splat(weights[k].to_f32()), sum)
+                sum = std.simd.f32x8.fma(std.simd.f32x8.load(c, 0), real[k], sum)
             }
             std.simd.f32x8.store(std.simd.f32x8.mul(sum, std.simd.f32x8.splat(0.00390625)), mut o, 0)
         }
@@ -326,16 +331,25 @@ fn mix32(z: u64, to: u64, from: [u64; 51], at: u64, pitch: u64, weights: [u16; 5
     mvu.px.wr<[u8; 32]>(to, o)
 }
 @inline(always) @overflow(wrap)
-fn mix_rows(z: u64, to0: u64, from: [u64; 51], pitch0: u64, weights: [u16; 51], n: u64, row: u64, h: u64) needs { std.Unsafe } {
+fn mix_rows(z: u64, to0: u64, blocks: [u64; 51], pitch0: u64, weights: [u16; 51], n: u64, row: u64, h0: u64) needs { std.Unsafe } {
     let to = mvu.px.solid(to0)
     let pitch = mvu.px.span(pitch0)
+    let h = mvu.px.few(h0)
+    // Copies of its own, which the compiler can keep in registers.
+    let from = [1u64; 51]
+    let by = [(std.simd.i16x16.splat(0), std.simd.i16x16.splat(0)); 51]
+    let real = [std.simd.f32x8.splat(0.0); 51]
+    for k in 0..n {
+        from[k] = mvu.px.solid(blocks[k])
+        if z == 4 { real[k] = std.simd.f32x8.splat(weights[k].to_f32()) } else { by[k] = factors(z, weights[k]) }
+    }
     if row * h < 32 {
-        mix32(z, to, from, 0, pitch, weights, n, row, h)
+        mix32(z, to, from, 0, pitch, by, real, n, row, h)
         return
     }
     let rows = if row < 32 { 32 / row } else { 1 }
     for y in 0..h / rows {
-        for x in 0..(row + 31) / 32 { mix32(z, to + y * rows * row + 32 * x, from, y * rows * pitch + 32 * x, pitch, weights, n, row, rows) }
+        for x in 0..(row + 31) / 32 { mix32(z, to + y * rows * row + 32 * x, from, y * rows * pitch + 32 * x, pitch, by, real, n, row, rows) }
     }
 }
 @inline(always)
@@ -343,8 +357,8 @@ fn mix_block(z: u64, to: u64, from: [u64; 51], pitch: u64, weights: [u16; 51], n
     match row {
         2 => mix_rows(z, to, from, pitch, weights, n, 2, h)
         4 => mix_rows(z, to, from, pitch, weights, n, 4, h)
-        8 => mix_rows(z, to, from, pitch, weights, n, 8, h)
-        16 => mix_rows(z, to, from, pitch, weights, n, 16, h)
+        8 => if h == 8 { mix_rows(z, to, from, pitch, weights, n, 8, 8) } else { mix_rows(z, to, from, pitch, weights, n, 8, h) }
+        16 => if h == 16 { mix_rows(z, to, from, pitch, weights, n, 16, 16) } else { mix_rows(z, to, from, pitch, weights, n, 16, h) }
         _ => mix_rows(z, to, from, pitch, weights, n, row & 0x3E0, h)
     }
 }
@@ -367,6 +381,13 @@ fn mix(z: u64, to: u64, from: [u64; 51], pitch: u64, weights: [u16; 51], n: u64,
     }
 }
 
+/// Where vector `m` of the luma block at `x`, `y` leads in a plane whose first pixel is `first`. Chroma positions are rounded
+/// down.
+@inline(always) @overflow(wrap)
+fn target(p: mvu.pyramid.Plane, first: u64, log: i32, shift: (i32, i32), x: i32, y: i32, m: mvu.field.Mv) -> u64 {
+    p.reach(first, log, ((x << log) + m.x) >> shift.0, ((y << log) + m.y) >> shift.1)
+}
+
 /// Renders one plane.
 @overflow(wrap)
 fn plane(s: Spec, to: mvu.mosaic.Area, p: i32, cur: mvu.pyramid.Pyramid, others: [mvu.pyramid.Pyramid], fields: [mvu.field.Field], weights: [u16]) needs { mvu.vs.Sys } {
@@ -375,13 +396,13 @@ fn plane(s: Spec, to: mvu.mosaic.Area, p: i32, cur: mvu.pyramid.Pyramid, others:
     let ratio = s.geo.ratio(p)
     let g = l.grid.over(ratio)
     let log = mvu.pyramid.log2(s.geo.pel)
-    let across = mvu.pyramid.log2(ratio.0)
-    let down = mvu.pyramid.log2(ratio.1)
+    let shift = (mvu.pyramid.log2(ratio.0), mvu.pyramid.log2(ratio.1))
     let here = cur.plane(0, p)
     let first = here.inner()
     let refs = others.len()
-    let there: Vec<mvu.pyramid.Plane> = []
-    for o in others { there.push(o.plane(0, p)) }
+    let there: Vec<(mvu.pyramid.Plane, u64)> = []
+    for o in others { there.push((o.plane(0, p), o.plane(0, p).inner())) }
+    let step = (l.step_x(), l.step_y())
     // The blocks to mix, the current frame's first, and their weights.
     let from = [0u64; 51]
     let w = [0u16; 51]
@@ -390,21 +411,15 @@ fn plane(s: Spec, to: mvu.mosaic.Area, p: i32, cur: mvu.pyramid.Pyramid, others:
         let row = at * (refs + 1)
         from[0] = first + (y * (g.by - g.oy)).to_u64() * here.pitch + (x * (g.bx - g.ox) * here.bytes).to_u64()
         w[0] = weights[row]
-        let n = 1u64
         for r in 0..refs {
-            let part = weights[row + r + 1]
-            if part == 0 { continue }
-            let m = fields[r].mv[at]
-            let vx = ((x * l.step_x()) << log) + m.x
-            let vy = ((y * l.step_y()) << log) + m.y
-            from[n] = there[r].reach(there[r].inner(), log, vx >> across, vy >> down)
-            w[n] = part
-            n += 1
+            let o = there[r]
+            from[r + 1] = target(o.0, o.1, log, shift, x * step.0, y * step.1, fields[r].mv[at])
+            w[r + 1] = weights[row + r + 1]
         }
-        // The current frame then has the whole weight.
-        if n == 1 { (from[0], here.pitch) } else {
+        // Without any other the current frame has the whole weight.
+        if w[0] == 256 { (from[0], here.pitch) } else {
             let bytes = g.bx.to_u64() * z
-            mix(z, place, from, here.pitch, w, n, bytes, g.by.to_u64())
+            mix(z, place, from, here.pitch, w, refs + 1, bytes, g.by.to_u64())
             (place, bytes)
         }
     }

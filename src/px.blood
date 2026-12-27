@@ -185,7 +185,7 @@ fn move_rows<C: std.Copy>(to0: u64, to_pitch0: u64, from0: u64, pitch0: u64, row
     let to_pitch = span(to_pitch0)
     let pitch = span(pitch0)
     let z = std.mem.size_of<C>()
-    for y in 0..h {
+    for y in 0..few(h) {
         for i in 0..row / z { wr<C>(to + y * to_pitch + i * z, rd<C>(from + y * pitch + i * z)) }
     }
 }
@@ -196,6 +196,16 @@ pub fn pairs(even: i16, odd: i16) -> simd<i16, 16> {
     let o = [0u8; 32]
     std.simd.i32x8.store(std.simd.i32x8.splat((even.to_i32() & 65535) | (odd.to_i32() << 16)), mut o, 0)
     std.simd.i16x16.load(o, 0)
+}
+
+/// The upper halves of the products of unsigned 16-bit lanes.
+@inline(always) @overflow(wrap)
+pub fn high(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = std.simd.i16x16.to_array(a)
+    let y = std.simd.i16x16.to_array(b)
+    let o = [0i16; 16]
+    for i in 0u64..16u64 { o[i] = ((x[i].to_u16().to_u32() * y[i].to_u16().to_u32()) >> 16).to_u16().to_i16() }
+    std.simd.i16x16.from_array(o)
 }
 
 /// Up to 16 bytes out of `rows` rows of 2, 4 or 8 bytes, with zeros behind them, or 16 bytes of a longer row.
@@ -255,3 +265,6 @@ pub fn solid(a: u64) -> u64 { ((a - 1) & 0x7FFFFFFFFFFF) + 1 }
 /// The same pitch, visibly not negative.
 @inline(always)
 pub fn span(p: u64) -> u64 { p & 0xFFFFFFF }
+/// The same number of rows, visibly not so many that a distance in the plane could overflow.
+@inline(always)
+pub fn few(rows: u64) -> u64 { rows & 0xFF }
