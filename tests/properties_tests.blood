@@ -1,0 +1,138 @@
+/// Properties that hold whatever the original does. Where the loops go through every case there is, they are proofs.
+namespace mvu.tests
+
+/// The weight of pixel `x`, `y` in the window for blocks at the given place, times 2048.
+fn tabled(at: u64, g: mvu.pyramid.Grid, down: i32, across: i32, x: i32, y: i32) -> i32 needs { std.Unsafe } {
+    mvu.px.rd<i32>(at + 4 * (((down * 3 + across) * g.by + y) * g.bx + x).to_u64())
+}
+
+test "the weights of overlapping blocks add up to the whole at every pixel" {
+    provide { std.Unsafe } { provide { mvu.vs.Libc } {
+        for size in SIZES {
+            for r in RATIOS {
+                let n = (size.0 / r.0, size.1 / r.1)
+                if n.0 < 2 { continue }
+                for overlap in 1..=std.num.max(n.0, n.1) / 2 {
+                    let g = mvu.pyramid.Grid { bx: n.0, by: n.1, ox: std.num.min(overlap, n.0 / 2), oy: std.num.min(overlap, n.1 / 2) }
+                    let at = mvu.vs.Libc.malloc(mvu.mosaic.window_bytes(2, g))
+                    defer mvu.vs.Libc.free(at)
+                    mvu.mosaic.draw_windows(2, at, g)
+                    // Four blocks meet where both sides overlap; `x` and `y` count from the start of the overlap.
+                    for (up, low) in [(0i32, 1i32), (1, 1), (1, 2), (0, 2)] {
+                        for (left, right) in [(0i32, 1i32), (1, 1), (1, 2), (0, 2)] {
+                            for y in 0..g.oy {
+                                for x in 0..g.ox {
+                                    let x0 = g.bx - g.ox + x
+                                    let y0 = g.by - g.oy + y
+                                    let sum = tabled(at, g, up, left, x0, y0) + tabled(at, g, up, right, x, y0) + tabled(at, g, low, left, x0, y) + tabled(at, g, low, right, x, y)
+                                    assert sum >= 2046 && sum <= 2050
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } }
+}
+
+test "the weights of a block and its references add up to 256" {
+    verify.property(.{ name: "weigh", trials: 3000 }) { mut t =>
+        let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+        let refs = t.uint_span(1, 50)
+        let share = [0i32; 51]
+        let limits = [0i64; 50]
+        let live: Vec<u64> = []
+        let fields: Vec<mvu.field.Field> = []
+        for k in 0..=refs { share[k] = d.below([2u64, 5, 1000][t.pick(3)]).to_i32() }
+        for k in 0..refs {
+            limits[k] = d.below(100000).to_i64()
+            live.push(k)
+            let mv: Vec<mvu.field.Mv> = []
+            for _ in 0u64..4u64 { mv.push(mvu.field.Mv { x: 0, y: 0, sad: d.below(120000).to_i64() }) }
+            fields.push(field(mvu.field.Layout { geo: mvu.pyramid.Geometry {}, grid: mvu.pyramid.Grid {}, nx: 2, ny: 2, delta: 1 }, move mv))
+        }
+        let w = mvu.degrain.weigh(share, 4, fields, live, limits)
+        let good = true
+        for i in 0u64..4u64 {
+            let sum = 0u64
+            for k in 0..=refs { sum += w[i * (refs + 1) + k].to_u64() }
+            good = good && sum == 256
+        }
+        good
+    }
+}
+fn field(layout: mvu.field.Layout, move mv: Vec<mvu.field.Mv>) -> mvu.field.Field { mvu.field.Field { layout, state: mvu.field.State.Vectors, mv: move mv } }
+
+/// Whether a block of `w` x `h` pixels at address `at` lies within one sub-pel plane of `p`, padding included.
+fn covers(p: mvu.pyramid.Plane, at: u64, w: i32, h: i32) -> bool {
+    if at < p.at { return false }
+    let past = (at - p.at) % p.sub
+    let x = (past % p.pitch).to_i32()
+    let y = (past / p.pitch).to_i32()
+    (at - p.at) / p.sub < (p.pel * p.pel).to_u64() && x + w <= p.full_w() && y + h <= p.full_h()
+}
+
+test "no vector that passes the validation leads out of the padded planes" {
+    let accepted = 0u64
+    let refused = 0u64
+    for size in SIZES {
+        for r in RATIOS {
+            if size.0 / r.0 < 2 { continue }
+            for pel in [1i32, 2, 4] {
+                for (hpad, vpad) in [(0i32, 0i32), (2, 2), (8, 4), (16, 16)] {
+                    for (ox, oy) in [(0i32, 0i32), (size.0 / 2, size.1 / 2)] {
+                        if ox % r.0 != 0 || oy % r.1 != 0 { continue }
+                        let step = (size.0 - ox, size.1 - oy)
+                        let g = mvu.pyramid.Geometry { w: 3 * step.0 + ox, h: 3 * step.1 + oy, hpad, vpad, pel, levels: 1, chroma: 1, xr: r.0, yr: r.1, bits: 8 }
+                        let l = mvu.field.Layout { geo: g, grid: mvu.pyramid.Grid { bx: size.0, by: size.1, ox, oy }, nx: 3, ny: 3, delta: 1 }
+                        for b in 0i32..3i32 {
+                            let x = b * step.0
+                            let y = b * step.1
+                            // Around the bounds, on both sides of them, in every phase of a pixel.
+                            let from = (-(x + hpad) * pel, -(y + vpad) * pel)
+                            let to = ((g.w + hpad - x - size.0) * pel, (g.h + vpad - y - size.1) * pel)
+                            for i in 0..8 * pel {
+                                for j in 0..8 * pel {
+                                    let m = mvu.field.Mv { x: if i < 4 * pel { from.0 + i - 2 * pel } else { to.0 + i - 6 * pel }, y: if j < 4 * pel { from.1 + j - 2 * pel } else { to.1 + j - 6 * pel }, sad: 0 }
+                                    let f = field(l, Vec.filled(9, mvu.field.Mv {}))
+                                    f.mv[(b * 4).to_u64()] = m
+                                    if !passes(f) {
+                                        refused += 1
+                                        continue
+                                    }
+                                    accepted += 1
+                                    for p in 0i32..2i32 {
+                                        let ratio = g.ratio(p)
+                                        let base = g.base(p)
+                                        // A pitch that shows every step over the edge of a row.
+                                        let plane = mvu.pyramid.Plane { at: 1 << 40, pitch: 4096, sub: 4096 * base.full_h().to_u64(), ..base }
+                                        assert covers(plane, plane.view_from(ratio).target(x, y, m.x, m.y), size.0 / ratio.0, size.1 / ratio.1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert accepted > 100000 && refused > 100000
+}
+fn passes(f: mvu.field.Field) -> bool {
+    f.validate() catch { mvu.vs.Bad { why: _ } => return false }
+    true
+}
+
+test "the grid covers the picture and is no larger than needed" {
+    for size in SIZES {
+        for overlap in 0..=size.0 / 2 {
+            // Pictures no larger than the overlap hold no block; `Analyse` refuses them.
+            for w in overlap + 1..300 {
+                let span = mvu.pyramid.block_span(w, size.0, overlap)
+                let step = size.0 - overlap
+                assert span >= w && span - w < step && (span - overlap) % step == 0
+            }
+        }
+    }
+}

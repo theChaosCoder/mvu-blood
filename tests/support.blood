@@ -1,0 +1,60 @@
+/// What the tests share: the block grids, and planes of random samples.
+namespace mvu.tests
+
+/// Every block size of `Super` and `Analyse`.
+const SIZES: [(i32, i32); 12] = [(4, 4), (8, 4), (8, 8), (16, 2), (16, 8), (16, 16), (32, 16), (32, 32), (64, 32), (64, 64), (128, 64), (128, 128)]
+/// Every subsampling.
+const RATIOS: [(i32, i32); 4] = [(1, 1), (2, 1), (1, 2), (2, 2)]
+
+/// A small random number generator, so that a tape needs to hold only its seed.
+struct Dice { state: u64 }
+@overflow(wrap)
+fn Dice.next(mut d: Dice) -> u64 {
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 7)
+    d.state = d.state ^ (d.state << 17)
+    d.state >> 11
+}
+fn Dice.below(mut d: Dice, n: u64) -> u64 { d.next() % n }
+
+/// A random block size, luma or chroma.
+fn Dice.size(mut d: Dice) -> (u64, u64) {
+    let s = SIZES[d.below(12)]
+    let r = RATIOS[d.below(4)]
+    (std.num.max(s.0 / r.0, 2i32).to_u64(), (s.1 / r.1).to_u64())
+}
+
+/// How samples are drawn: from the whole range, from its ends alone, which is where sums overflow, or all the same.
+fn Dice.sample(mut d: Dice, how: u64, max: u64) -> u64 {
+    match how {
+        0 => d.below(max + 1)
+        1 => d.below(2) * max
+        _ => max
+    }
+}
+
+/// Sample `i` of `z` bytes at `at`; floats lie between 0 and 1.
+fn get(z: u64, at: u64, i: u64) -> f64 needs { std.Unsafe } {
+    match z {
+        1 => mvu.px.rd<u8>(at + i).to_f64()
+        2 => mvu.px.rd<u16>(at + 2 * i).to_f64()
+        _ => mvu.px.rd<f32>(at + 4 * i).to_f64()
+    }
+}
+fn put(z: u64, at: u64, i: u64, v: u64) needs { std.Unsafe } {
+    match z {
+        1 => mvu.px.wr<u8>(at + i, v.to_u8())
+        2 => mvu.px.wr<u16>(at + 2 * i, v.to_u16())
+        _ => mvu.px.wr<f32>(at + 4 * i, v.to_f32() / 65535.0)
+    }
+}
+/// The largest sample `put` takes.
+fn top(z: u64) -> u64 { if z == 1 { 255 } else { 65535 } }
+
+/// Fresh memory for `n` random samples.
+fn Dice.plane(mut d: Dice, z: u64, n: u64, how: u64) -> u64 needs { std.Unsafe, mvu.vs.Libc } {
+    let at = mvu.vs.Libc.malloc(n * z)
+    for i in 0..n { put(z, at, i, d.sample(how, top(z))) }
+    at
+}
+fn near(a: f64, b: f64, by: f64) -> bool { a - b <= by && b - a <= by }

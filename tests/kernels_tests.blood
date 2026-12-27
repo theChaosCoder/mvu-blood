@@ -1,0 +1,161 @@
+/// The vector kernels against formulas as one would write them down: random block sizes, pitches and samples.
+namespace mvu.tests
+
+/// One random pair of a packed block and a block in a plane, and what `kernel` and `plain` make of it. Floats may
+/// differ by 1 / 1000 of the sum, and by the rounding. SATD knows luma blocks only, and none of 16x2.
+@inline
+fn agree(name: str, luma: bool, kernel: (u64, u64, u64, u64, u64, u64) -> i64, plain: (u64, u64, u64, u64, u64, u64) -> f64) needs { std.test.Asserts, std.Unsafe, mvu.vs.Libc } {
+    verify.property(.{ name: name.clone(), trials: 1500 }) { mut t =>
+        let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+        let z = [1u64, 2, 4][t.pick(3)]
+        let how = t.pick(3)
+        let other = t.pick(3)
+        let size = d.size()
+        if luma {
+            let whole = SIZES[d.below(12)]
+            size = (whole.0.to_u64(), if whole.1 == 2 { 8 } else { whole.1.to_u64() })
+        }
+        let pitch = size.0 + d.below(40)
+        let s = d.plane(z, size.0 * size.1, how)
+        let r = d.plane(z, pitch * size.1, other)
+        if other == 2 && how == 2 { for i in 0..pitch * size.1 { put(z, r, i, 0) } }
+        let got = kernel(z, s, r, pitch * z, size.0, size.1).to_f64()
+        let want = plain(z, s, r, pitch, size.0, size.1)
+        mvu.vs.Libc.free(s)
+        mvu.vs.Libc.free(r)
+        if z == 4 { near(got, want * 65535.0, want * 65.5 + 1.0) } else { got == want }
+    }
+}
+
+fn plain_sad(z: u64, s: u64, r: u64, pitch: u64, w: u64, h: u64) -> f64 needs { std.Unsafe } {
+    let sum = 0.0f64
+    for y in 0..h {
+        for x in 0..w { sum += std.f64.abs(get(z, s, y * w + x) - get(z, r, y * pitch + x)) }
+    }
+    sum
+}
+/// Half the sum of the magnitudes of H D H, for every 4x4 block D of the differences. H is the Hadamard matrix, whose
+/// element `i`, `j` is negative where `i & j` has an odd number of bits.
+fn plain_satd(z: u64, s: u64, r: u64, pitch: u64, w: u64, h: u64) -> f64 needs { std.Unsafe } {
+    let sum = 0.0f64
+    for by in 0..h / 4 {
+        for bx in 0..w / 4 {
+            for i in 0u64..16u64 {
+                let c = 0.0f64
+                for j in 0u64..16u64 {
+                    let y = 4 * by + j / 4
+                    let x = 4 * bx + j % 4
+                    let v = get(z, s, y * w + x) - get(z, r, y * pitch + x)
+                    c += if (i & j).popcount() % 2 == 0 { v } else { -v }
+                }
+                sum += std.f64.abs(c)
+            }
+        }
+    }
+    let half = sum / 2.0
+    if z == 4 { half } else { std.f64.floor(half) }
+}
+
+test "SAD is the sum of absolute differences" {
+    provide { std.Unsafe } { provide { mvu.vs.Libc } {
+        agree("sad", false, { z, s, r, rp, w, h => match z {
+            1 => mvu.block.sad<u8>(s, r, rp, w, h)
+            2 => mvu.block.sad<u16>(s, r, rp, w, h)
+            _ => mvu.block.sad<f32>(s, r, rp, w, h)
+        } }, { z, s, r, pitch, w, h => plain_sad(z, s, r, pitch, w, h) })
+    } }
+}
+test "SATD is half the sum of the Hadamard coefficients" {
+    provide { std.Unsafe } { provide { mvu.vs.Libc } {
+        agree("satd", true, { z, s, r, rp, w, h => match z {
+            1 => mvu.block.satd<u8>(s, r, rp, w, h)
+            2 => mvu.block.satd<u16>(s, r, rp, w, h)
+            _ => mvu.block.satd<f32>(s, r, rp, w, h)
+        } }, { z, s, r, pitch, w, h => plain_satd(z, s, r, pitch, w, h) })
+    } }
+}
+
+test "mixing blocks gives their weighted mean" {
+    provide { std.Unsafe } { provide { mvu.vs.Libc } {
+        verify.property(.{ name: "mix", trials: 1500 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            let z = [1u64, 2, 4][t.pick(3)]
+            let how = t.pick(3)
+            let n = t.uint_span(2, 9)
+            let size = d.size()
+            let pitch = size.0 + d.below(40)
+            let from = [0u64; 51]
+            let weights = [0u16; 51]
+            let rest = 256u64
+            for k in 0..n {
+                from[k] = d.plane(z, pitch * size.1, how)
+                weights[k] = (if k == n - 1 { rest } else { d.below(rest + 1) }).to_u16()
+                rest -= weights[k].to_u64()
+            }
+            let to = mvu.vs.Libc.malloc((size.0 * size.1 + 32) * z)
+            mvu.degrain.mix(z, to, from, pitch * z, weights, n, size.0 * z, size.1)
+            let good = true
+            for y in 0..size.1 {
+                for x in 0..size.0 {
+                    let sum = 0.0f64
+                    for k in 0..n { sum += get(z, from[k], y * pitch + x) * weights[k].to_f64() }
+                    let got = get(z, to, y * size.0 + x)
+                    good = good && (if z == 4 { near(got, sum / 256.0, 0.000001) } else { got == std.f64.floor((sum + 128.0) / 256.0) })
+                }
+            }
+            for k in 0..n { mvu.vs.Libc.free(from[k]) }
+            mvu.vs.Libc.free(to)
+            good
+        }
+    } }
+}
+
+/// The weight of a pixel in a block, times 2048: what `mvu.mosaic` has to tabulate.
+fn plain_weight(i: i32, n: i32, o: i32, first: bool, last: bool) -> f64 {
+    let angle = if i < o && !first { (i - o).to_f64() + 0.5 } else { if i >= n - o && !last { (i - n + o).to_f64() + 0.5 } else { 0.0 } }
+    let c = std.f64.cos(std.f64.PI * angle / (2 * o + (if o == 0 { 1 } else { 0 })).to_f64())
+    c * c
+}
+
+test "laying blocks sums them up by their weights" {
+    provide { std.Unsafe } { provide { mvu.vs.Libc } { provide { mvu.vs.Host } {
+        verify.property(.{ name: "lay", trials: 600 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            let z = [1u64, 2, 4][t.pick(3)]
+            let how = t.pick(3)
+            let size = SIZES[t.pick(8)]
+            let g = mvu.pyramid.Grid { bx: size.0, by: size.1, ox: t.pick((size.0 / 2 + 1).to_u64()).to_i32(), oy: t.pick((size.1 / 2 + 1).to_u64()).to_i32() }
+            let nx = t.uint_span(2, 5).to_i32()
+            let ny = t.uint_span(2, 5).to_i32()
+            // The frame may end within the last blocks.
+            let w = nx * (g.bx - g.ox) + g.ox - t.pick(3).to_i32()
+            let h = ny * (g.by - g.oy) + g.oy - t.pick(2).to_i32()
+            let block = (g.bx * g.by).to_u64()
+            let blocks = d.plane(z, block * (nx * ny).to_u64(), how)
+            let windows = mvu.vs.Libc.malloc(mvu.mosaic.window_bytes(z, g))
+            mvu.mosaic.draw_windows(z, windows, g)
+            let pitch = w.to_u64() + d.below(9)
+            let to = mvu.vs.Libc.malloc(pitch * h.to_u64() * z)
+            mvu.mosaic.lay(z, mvu.mosaic.Area { at: to, pitch: pitch * z, w, h }, g, nx, ny, windows, (8 * z).to_i32()) { x, y, _place => (blocks + (y * nx + x).to_u64() * block * z, g.bx.to_u64() * z) }
+            let good = true
+            for y in 0..h {
+                for x in 0..w {
+                    let sum = 0.0f64
+                    for by in 0..ny {
+                        let j = y - by * (g.by - g.oy)
+                        if j < 0 || j >= g.by { continue }
+                        for bx in 0..nx {
+                            let i = x - bx * (g.bx - g.ox)
+                            if i < 0 || i >= g.bx { continue }
+                            sum += get(z, blocks, (by * nx + bx).to_u64() * block + (j * g.bx + i).to_u64()) * plain_weight(i, g.bx, g.ox, bx == 0, bx == nx - 1) * plain_weight(j, g.by, g.oy, by == 0, by == ny - 1)
+                        }
+                    }
+                    // Up to four products are rounded, and so are their weights, by half of 1 / 2048.
+                    good = good && near(get(z, to, (y.to_u64() * pitch + x.to_u64())), sum, if z == 4 { 0.002 } else { 1.0 + top(z).to_f64() * 0.0011 })
+                }
+            }
+            for a in [blocks, windows, to] { mvu.vs.Libc.free(a) }
+            good
+        }
+    } } }
+}

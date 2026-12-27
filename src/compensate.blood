@@ -71,7 +71,7 @@ pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad 
         let ratio = s.geo.ratio(p)
         let a = cur.plane(0, p).view_from(ratio)
         let b = other.plane(0, p).view_from(ratio)
-        mvu.mosaic.lay(s.vi.format.bytes.to_u64(), mvu.mosaic.area(v, dst, p), l.grid.over(ratio), l.nx, l.ny, s.windows[std.num.min(p.to_u64(), 1u64)], s.vi.format.bits) { x, y, place =>
+        mvu.mosaic.lay(s.vi.format.bytes.to_u64(), mvu.mosaic.area(v, dst, p), l.grid.over(ratio), l.nx, l.ny, s.windows[std.num.min(p.to_u64(), 1u64)], s.vi.format.bits) { x, y, _place =>
             let m = field.at(x, y)
             if m.sad < s.limit { (b.target(x * l.step_x(), y * l.step_y(), m.x * s.part / 256, m.y * s.part / 256), b.plane.pitch) } else { (a.target(x * l.step_x(), y * l.step_y(), 0, 0), a.plane.pitch) }
         }

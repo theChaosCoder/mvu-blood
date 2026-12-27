@@ -46,6 +46,20 @@ def source(fmt, w, h, n, seed=3):
     return keep(core.std.Splice(clips))
 
 
+def harsh(fmt, w, h, n):
+    """Frames of the darkest and the brightest value in turn, some with a few blocks the other way round: the largest sums."""
+    f = core.get_video_format(getattr(vs, fmt))
+    peak = 1.0 if f.sample_type == vs.FLOAT else (1 << f.bits_per_sample) - 1
+    low = [0.0 if p == 0 or f.sample_type != vs.FLOAT else -0.5 for p in range(f.num_planes)]
+    ends = [low, [v + peak for v in low]]
+    def frame(i):
+        base = core.std.BlankClip(width=w, height=h, format=f.id, length=1, color=ends[i % 2], keep=True)
+        spot = core.std.BlankClip(width=w // 32 * 16, height=h // 32 * 16, format=f.id, length=1, color=ends[1 - i % 2], keep=True)
+        spot = spot.std.AddBorders(left=16, right=w - 16 - spot.width, top=16, bottom=h - 16 - spot.height, color=ends[i % 2])
+        return spot if i % 3 == 2 else base
+    return keep(core.std.Splice([frame(i) for i in range(n)]))
+
+
 def keep(node):
     node.std.SetVideoCache(mode=1, fixedsize=1, maxsize=node.num_frames + 8, maxhistory=node.num_frames + 8)
     return node
@@ -349,6 +363,24 @@ def test_scdetection(t, A, B, fmt):
     both("errors short", change=lambda s, v: v[:3])
     both("errors source", change=lambda s, v: src)
     both("errors super", change=lambda s, v: s)
+
+
+def test_harsh(t, A, B, fmt):
+    """Every filter on the largest contrasts there are, for every block size."""
+    src = harsh(fmt, 160, 128, 4)
+    for (blk, ov), pel in itertools.product(GRIDS + ((128, 0), ([128, 64], [64, 32])), (1, 2)):
+        for satd in ((False, True) if blk != [16, 2] else (False,)):
+            sup = dict(blksize=blk, overlap=ov, pel=pel, pad=16)
+            s = [keep(X.Super(src, **sup)) for X in (A, B)]
+            v = [[keep(X.Analyse(s[0], delta=d, satd=satd)) for d in (1, -1)] for X in (A, B)]
+            name = f"{fmt} harsh {sup} satd={satd}"
+            loose = satd and fmt.endswith("S")
+            t.case(name + " Super", lambda: s[0], lambda: s[1])
+            t.case(name + " Analyse", lambda: v[0], lambda: v[1], loose=loose)
+            wide = dict(thsad=10**6, thscd1=16320)
+            for f, args in (("Degrain1", (src, s[0], v[0])), ("Compensate", (src, s[0], v[0][0])), ("Recalculate", (s[0], v[0][0])), ("SADMask", (v[0][0],)), ("SCDetection", (src, v[0][0]))):
+                kw = {k: x for k, x in wide.items() if f in ("Degrain1", "Compensate") or (k == "thscd1" and f == "SADMask")}
+                t.case(f"{name} {f}", *(lambda X=X: getattr(X, f)(*args, **kw) for X in (A, B)))
 
 
 TESTS = {k[5:]: v for k, v in list(globals().items()) if k.startswith("test_")}

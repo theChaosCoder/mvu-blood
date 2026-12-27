@@ -277,7 +277,6 @@ fn diagonal<T: mvu.px.Px + std.Copy>(p: mvu.pyramid.Plane, d: u64, s: u64) needs
 /// The quarter positions, as means of the full and half positions around them.
 @overflow(wrap)
 fn quarters<T: mvu.px.Px + std.Copy>(p: mvu.pyramid.Plane) needs { std.Unsafe } {
-    let z = std.mem.size_of<T>()
     let w = p.full_w().to_u64()
     let h = p.full_h().to_u64()
     for y in 0..h {

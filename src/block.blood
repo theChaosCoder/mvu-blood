@@ -94,8 +94,8 @@ fn narrow_u8(s: u64, r0: u64, rp0: u64, w: u64, h: u64) -> i64 needs { std.Unsaf
     let from = mvu.px.solid(s)
     let acc = std.simd.i16x16.splat(0)
     for i in 0..w * h / 32 { acc = std.simd.i16x16.wrapping_add(acc, apart_u8(mvu.px.rd<[u8; 32]>(from + 32 * i), mvu.px.gather32(r + 32 / w * i * rp, rp, w, 32 / w))) }
-    // 256 bytes at most, so the sum fits 16 bits.
-    std.simd.i16x16.reduce_add(acc).to_i64() & 65535
+    // The sum of 256 bytes fits 16 bits, that of 16x32 does not.
+    if w * h <= 256 { std.simd.i16x16.reduce_add(acc).to_i64() & 65535 } else { std.simd.i32x8.reduce_add(std.simd.i16x16.madd(acc, std.simd.i16x16.splat(1))).to_i64() }
 }
 @inline(never) fn sad_16x16(s: u64, r: u64, rp: u64) -> i64 needs { std.Unsafe } { narrow_u8(s, r, rp, 16, 16) }
 @inline(never) fn sad_8x8(s: u64, r: u64, rp: u64) -> i64 needs { std.Unsafe } { narrow_u8(s, r, rp, 8, 8) }

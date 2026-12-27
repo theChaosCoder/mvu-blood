@@ -229,7 +229,7 @@ pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad 
     for p in 0..s.vi.format.planes {
         if !s.process[p.to_u64()] { continue }
         let set = if p == 0 || s.limits[0] == s.limits[1] { 0u64 } else { 1 }
-        if set != made { weights = weigh(s, fields, live, s.limits[set]) }
+        if set != made { weights = weigh(s.share, s.layout.blocks(), fields, live, s.limits[set]) }
         made = set
         let to = mvu.mosaic.area(v, dst, p)
         plane(s, to, p, cur, others, fields, weights)
@@ -240,16 +240,15 @@ fn Spec.inside(s: Spec, n: i32, r: u64) -> bool { n + s.delta[r] >= 0 && n + s.d
 
 /// For every block the weights of the current frame and of the usable references, which add up to 256.
 @overflow(wrap)
-fn weigh(s: Spec, fields: [mvu.field.Field], live: [u64], limits: [i64; 50]) -> Vec<u16> {
+fn weigh(shares: [i32; 51], blocks: u64, fields: [mvu.field.Field], live: [u64], limits: [i64; 50]) -> Vec<u16> {
     let n = fields.len() + 1
-    let blocks = s.layout.blocks()
     let out: Vec<u16> = Vec.filled(blocks * n, 0)
     // All references count into the sum with their share, also those that weigh nothing.
-    let sum: Vec<i32> = Vec.filled(blocks, 256 * s.share[0] + 1)
+    let sum: Vec<i32> = Vec.filled(blocks, 256 * shares[0] + 1)
     let raw: Vec<i32> = Vec.filled(blocks * n, 0)
     for k in 1..n {
         let most = limits[live[k - 1]]
-        let share = s.share[live[k - 1] + 1]
+        let share = shares[live[k - 1] + 1]
         let mv = fields[k - 1].mv[..]
         for i in 0..blocks {
             let w = weight(most, mv[i].sad) * share

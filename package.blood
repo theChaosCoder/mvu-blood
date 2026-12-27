@@ -1,6 +1,7 @@
 Package {
     name: "mvutensils_blood"
     caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
     ffi: Ffi {
         symbols: ["VapourSynthPluginInit2", "mvub_*", "@indirect", "malloc", "free", "memcpy", "memmove", "memset"]
     }
