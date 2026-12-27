@@ -1,0 +1,136 @@
+/// `Analyse` finds the motion between a frame and one `delta` frames away; `AnalyseMany` does so for several distances.
+namespace mvu.analyse
+
+/// Without the prefix, which `AnalyseMany` puts after an argument of its own.
+pub const ARGS: str = "super:vnode;blksize:int[]:opt;levels:int:opt;search:int:opt;searchparam:int:opt;pelsearch:int:opt;mvlambda:int:opt;chroma:int:opt;delta:int:opt;lsad:int:opt;plevel:int:opt;globalmv:int:opt;pnew:int:opt;pzero:int:opt;pglobal:int:opt;overlap:int[]:opt;badsad:int:opt;badrange:int:opt;meander:int:opt;trymany:int:opt;satd:int:opt;"
+
+@derive(Copy)
+struct Spec {
+    clip: u64
+    frames: i32
+    geo: mvu.pyramid.Geometry
+    layout: mvu.field.Layout
+    rules: mvu.search.Rules
+}
+
+/// The bits of the scale SADs are on: that of the samples, for floats that of 16 bits.
+pub fn depth(bits: i32) -> i32 { std.num.min(16i32, bits) }
+/// A SAD given for 8-bit samples, on the scale of `bits` deep ones.
+pub fn to_depth(sad: i64, bits: i32) -> i64 { (sad.to_f64() * ((1i32 << depth(bits)) - 1).to_f64() / 255.0 + 0.5).to_i64() }
+
+/// The `mvlambda` argument, given for 8x8 blocks of 8-bit samples, on the scale of the clip.
+pub fn lambda_of(m: mvu.filter.Making, area: i64, bits: i32) -> i64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let x = m.args.int("mvlambda", 1000).to_i64()
+    mvu.filter.check(x >= 0, "mvlambda must be non-negative")?
+    to_depth(x * area / 64, bits)
+}
+
+/// `delta` stands in for the argument if given.
+pub fn make(mut m: mvu.filter.Making, delta: Option<i32>) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
+    let a = m.args
+    let clip = m.node("super")?
+    let vi = m.vs.info(clip)
+    let sup = mvu.pyramid.describe(m.vs, clip, m.prefix)?
+    let satd = a.flag("satd", false)
+    let grid = m.grid(sup.grid, vi.format, satd)?
+    let area = (grid.bx * grid.by).to_i64()
+    let bits = vi.format.bits
+    let pelsearch = a.int("pelsearch", sup.geo.pel)
+    mvu.filter.check(pelsearch > 0, "pelsearch must be positive")?
+    let lambda = lambda_of(m, area, bits)?
+    let trymany = m.within("trymany", 0, 0, 2)?
+    let kind = mvu.search.kind_of(a.int("search", 2))?
+    let plevel = m.within("plevel", 1, 0, 2)?
+    let pnew = m.within("pnew", 25, 0, 256)?
+    let rules = mvu.search.Rules {
+        kind
+        param: std.num.max(a.int("searchparam", 2), 1)
+        pelsearch
+        lambda
+        lsad: to_depth(a.int("lsad", 400).to_i64(), bits) * area / 64
+        pnew
+        pzero: m.within("pzero", pnew, 0, 256)?
+        pglobal: m.within("pglobal", 0, 0, 256)?
+        plevel
+        global: a.flag("globalmv", true)
+        badsad: to_depth(a.int("badsad", 10000).to_i64(), bits) * area / 64
+        badrange: a.int("badrange", 24)
+        meander: a.flag("meander", true)
+        trymany
+        satd
+        depth: depth(bits).to_i64()
+    }
+    let off = delta ?? a.int("delta", 1)
+    mvu.filter.check(off != 0, "delta can't be 0")?
+    let layout = mvu.field.lay_out(sup.geo, grid, a.flag("chroma", true), off)?
+    layout.geo.levels = levels_of(layout, a.int("levels", 0), sup.geo.levels)?
+    m.uses(clip, mvu.vs.GENERAL)
+    m.finish<Spec>(Spec { clip, frames: vi.frames, geo: sup.geo, layout, rules }, vi)
+}
+
+/// How many levels to search: `want` of them, or for 0 and below all but `-want`.
+fn levels_of(l: mvu.field.Layout, want: i32, have: i32) -> i32 fails { mvu.vs.Bad } {
+    let most: i32 = 0
+    while true {
+        let n = l.blocks_at(most)
+        if n.0 < 1 || n.1 < 1 { break }
+        most += 1
+    }
+    mvu.filter.check(most >= 1, "the frame is too small to hold a single block at this block size and overlap")?
+    if want > most { fail mvu.vs.Bad { why: "levels is $want but at most $most levels fit a block at this frame and block size" } }
+    if want > have { fail mvu.vs.Bad { why: "levels is $want but the super clip only has $have ${if have == 1 { "level" } else { "levels" }}" } }
+    let n = if want > 0 { want } else { std.num.min(most + want, have) }
+    mvu.filter.check(n >= 1, "the levels argument resolves to a non-positive level count")?
+    n
+}
+
+/// Creates two filters for every distance up to `radius`: backward, then forward.
+pub fn make_many(args: mvu.vs.Map, out: mvu.vs.Map) needs { mvu.vs.Sys, mvu.Callbacks } {
+    let radius = args.int("radius", 1)
+    let delta = args.int("delta", 1)
+    if radius < 1 {
+        out.set_error("AnalyseMany: radius must be a positive number")
+        return
+    }
+    if delta < 1 {
+        out.set_error("AnalyseMany: delta must be a positive number")
+        return
+    }
+    for r in 1..=radius {
+        for d in [r * delta, -r * delta] {
+            let m = mvu.filter.Making.new(args, out, mvu.ANALYSE)
+            make(mut m, .Some(d)) catch { mvu.vs.Bad { why } => m.refuse(why) }
+            if out.wrap_error("AnalyseMany: ") { return }
+        }
+    }
+}
+
+pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let v = c.vs
+    let s = c.spec<Spec>()
+    let to = c.n + s.layout.delta
+    let paired = to >= 0 && to < s.frames
+    if !c.ready {
+        c.request(if paired { std.num.min(c.n, to) } else { c.n }, s.clip)
+        if paired { c.request(std.num.max(c.n, to), s.clip) }
+        return 0
+    }
+    let src = c.fetch(c.n, s.clip)
+    defer v.free_frame(src)
+    let cur = mvu.pyramid.load_like(v, src, c.prefix(), s.layout.geo.levels, s.geo)?
+    let found = mvu.field.Field { layout: s.layout, state: .Bare, mv: [] }
+    if paired {
+        let ref = c.fetch(to, s.clip)
+        defer v.free_frame(ref)
+        let other = mvu.pyramid.load_like(v, ref, c.prefix(), s.layout.geo.levels, s.geo)?
+        found.state = .Vectors
+        found.mv = match v.format(src).bytes {
+            1 => mvu.search.run<u8>(cur, other, s.layout, s.rules)
+            2 => mvu.search.run<u16>(cur, other, s.layout, s.rules)
+            _ => mvu.search.run<f32>(cur, other, s.layout, s.rules)
+        }
+    }
+    let dst = v.copy_frame(src)
+    found.store(v, dst, c.prefix())
+    dst
+}

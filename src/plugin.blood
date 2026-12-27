@@ -1,4 +1,4 @@
-/// The plugin's identity and entry point.
+/// The plugin: its identity, its filters, and the three callbacks all of them share.
 namespace mvu
 
 /// Its own identifier and namespace, so the port loads beside the original.
@@ -7,18 +7,93 @@ pub const DEFAULT_PREFIX: str = "MVUtensils"
 
 /// Addresses of the callbacks VapourSynth keeps.
 pub extern service Callbacks {
+    @c_symbol("mvub_create") fn create() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64)>;
+    @c_symbol("mvub_frame") fn frame() -> std.ffi.CFn<fn(i32, i32, u64, u64, u64, u64, u64) -> u64>;
     @c_symbol("mvub_free") fn free() -> std.ffi.CFn<fn(u64, u64, u64)>;
-    @c_symbol("mvub_super_create") fn super_create() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64)>;
-    @c_symbol("mvub_super_frame") fn super_frame() -> std.ffi.CFn<fn(i32, i32, u64, u64, u64, u64, u64) -> u64>;
 }
 
 pub bundle Env = { mvu.vs.Host, mvu.vs.Libc, Callbacks }
+
+pub const SUPER: u64 = 0
+pub const ANALYSE: u64 = 1
+pub const ANALYSE_MANY: u64 = 2
+pub const RECALCULATE: u64 = 3
+const FILTERS: u64 = 4
+
+/// A filter's name and its signature in VapourSynth's notation.
+pub struct Entry {
+    pub name: str
+    args: str
+    ret: str
+}
+
+/// The filter behind the number that VapourSynth hands to `create`, and that its instances carry.
+pub fn entry(id: u64) -> Entry {
+    let one = "clip:vnode;"
+    let many = "clip:vnode[];"
+    match id {
+        SUPER => Entry { name: "Super", args: mvu.supers.ARGS, ret: one }
+        ANALYSE => Entry { name: "Analyse", args: "${mvu.analyse.ARGS}prefix:data:opt;", ret: one }
+        ANALYSE_MANY => Entry { name: "AnalyseMany", args: "${mvu.analyse.ARGS}radius:int:opt;prefix:data:opt;", ret: many }
+        _ => Entry { name: "Recalculate", args: mvu.recalculate.ARGS, ret: many }
+    }
+}
+
+/// Creates one filter. `AnalyseMany` and `Recalculate` create several, and see to that themselves.
+fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, Callbacks } fails { mvu.vs.Bad } {
+    match m.id {
+        SUPER => mvu.supers.make(mut m)?
+        _ => mvu.analyse.make(mut m, .None)?
+    }
+}
+
+fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    match c.id() {
+        SUPER => mvu.supers.frame(c)
+        ANALYSE => mvu.analyse.frame(c)?
+        _ => mvu.recalculate.frame(c)?
+    }
+}
+
+@c_fn("mvub_create")
+pub fn on_create(args: u64, out: u64, id: u64, core: u64, api: u64) {
+    provide { std.Unsafe } { provide { Env } {
+        let v = mvu.vs.Vs { api, core }
+        let a = mvu.vs.Map { vs: v, at: args }
+        let o = mvu.vs.Map { vs: v, at: out }
+        match id {
+            ANALYSE_MANY => mvu.analyse.make_many(a, o)
+            RECALCULATE => mvu.recalculate.make_all(a, o)
+            _ => {
+                let m = mvu.filter.Making.new(a, o, id)
+                make(mut m) catch { mvu.vs.Bad { why } => m.refuse(why) }
+            }
+        }
+    } }
+}
+
+@c_fn("mvub_frame")
+pub fn on_frame(n: i32, reason: i32, inst: u64, _data: u64, ctx: u64, core: u64, api: u64) -> u64 {
+    provide { std.Unsafe } { provide { Env } {
+        if reason != mvu.vs.INITIAL && reason != mvu.vs.READY { return 0 }
+        let c = mvu.filter.Call { vs: mvu.vs.Vs { api, core }, n, ready: reason == mvu.vs.READY, ctx, inst }
+        frame(c) catch { mvu.vs.Bad { why } => c.refuse(why) }
+    } }
+}
+
+@c_fn("mvub_free")
+pub fn on_free(inst: u64, core: u64, api: u64) {
+    provide { std.Unsafe } { provide { Env } { mvu.filter.release_instance(mvu.vs.Vs { api, core }, inst) } }
+}
 
 @export("VapourSynthPluginInit2")
 pub fn plugin_init(plugin: u64, vspapi: u64) {
     provide { std.Unsafe } { provide { Env } {
         let _ = mvu.vs.Host.config(mvu.vs.slot(vspapi, 1), PLUGIN_ID, b"mvub\0", b"MVUtensils in Blood\0", 11 << 16, 262146, 0, plugin)
         let add = mvu.vs.slot(vspapi, 2)
-        let _ = mvu.vs.Host.register(add, b"Super\0", "${mvu.pyramid.ARGS}\0", b"clip:vnode;\0", Callbacks.super_create().raw(), 0, plugin)
+        for id in 0..FILTERS {
+            let e = entry(id)
+            let _ = mvu.vs.Host.register(add, "${e.name}\0", "${e.args}\0", "${e.ret}\0", Callbacks.create().raw(), id, plugin)
+        }
     } }
 }

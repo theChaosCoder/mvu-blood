@@ -6,15 +6,11 @@ pub extern service Host {
     @indirect fn config(fp: u64, @ptr id: [u8], @ptr ns: [u8], @ptr name: [u8], ver: i32, api: i32, flags: i32, plugin: u64) -> i32
     @indirect fn register(fp: u64, @ptr name: [u8], @ptr args: [u8], @ptr ret: [u8], f: u64, data: u64, plugin: u64) -> i32
     @indirect fn v_p(fp: u64, a: u64)
-    @indirect fn v_pp(fp: u64, a: u64, b: u64)
     @indirect fn v_ipp(fp: u64, n: i32, node: u64, ctx: u64)
     @indirect fn v_sp(fp: u64, @ptr s: [u8], a: u64)
     @indirect fn v_ps(fp: u64, a: u64, @ptr s: [u8])
-    @indirect fn p_0(fp: u64) -> u64
     @indirect fn p_p(fp: u64, a: u64) -> u64
     @indirect fn p_pp(fp: u64, a: u64, b: u64) -> u64
-    @indirect fn p_sp(fp: u64, @ptr s: [u8], a: u64) -> u64
-    @indirect fn p_psp(fp: u64, a: u64, @ptr s: [u8], b: u64) -> u64
     @indirect fn p_ipp(fp: u64, n: i32, node: u64, ctx: u64) -> u64
     @indirect fn p_pi(fp: u64, a: u64, plane: i32) -> u64
     @indirect fn i_pi(fp: u64, a: u64, plane: i32) -> i32
@@ -102,7 +98,6 @@ pub struct Vs {
 
 pub fn Vs.free_node(v: Vs, node: u64) needs { Sys } { if node != 0 { Host.v_p(slot(v.api, 7), node) } }
 pub fn Vs.free_frame(v: Vs, f: u64) needs { Sys } { if f != 0 { Host.v_p(slot(v.api, 16), f) } }
-pub fn Vs.free_map(v: Vs, m: u64) needs { Sys } { Host.v_p(slot(v.api, 48), m) }
 pub fn Vs.info(v: Vs, node: u64) -> Info needs { Sys } { std.ffi.Ptr.from_raw<Info>(Host.p_p(slot(v.api, 10), node)).read() }
 pub fn Vs.format(v: Vs, f: u64) -> Format needs { Sys } { std.ffi.Ptr.from_raw<Format>(Host.p_p(slot(v.api, 24), f)).read() }
 pub fn Vs.copy_frame(v: Vs, f: u64) -> u64 needs { Sys } { Host.p_pp(slot(v.api, 18), f, v.core) }
@@ -116,7 +111,6 @@ pub fn Vs.height(v: Vs, f: u64, plane: i32) -> i32 needs { Sys } { Host.i_pi(slo
 pub fn Vs.request(v: Vs, n: i32, node: u64, ctx: u64) needs { Sys } { Host.v_ipp(slot(v.api, 39), n, node, ctx) }
 pub fn Vs.fetch(v: Vs, n: i32, node: u64, ctx: u64) -> u64 needs { Sys } { Host.p_ipp(slot(v.api, 38), n, node, ctx) }
 pub fn Vs.filter_error(v: Vs, msg: str, ctx: u64) needs { Sys } { Host.v_sp(slot(v.api, 42), "$msg\0", ctx) }
-pub fn Vs.new_map(v: Vs) -> Map needs { Sys } { Map { vs: v, at: Host.p_0(slot(v.api, 47)) } }
 
 pub fn Vs.new_frame(v: Vs, f: Format, w: i32, h: i32, props: u64) -> u64 needs { Sys } {
     Host.new_frame(slot(v.api, 12), f, w, h, props, v.core)
@@ -147,12 +141,6 @@ pub fn Vs.first_frame(v: Vs, node: u64, what: str) -> u64 needs { Sys } fails { 
     f
 }
 
-/// Invokes a function of this plugin, addressed by its identifier.
-pub fn Vs.invoke_own(v: Vs, name: str, args: Map) -> Map needs { Sys } {
-    let plugin = Host.p_sp(slot(v.api, 83), mvu.PLUGIN_ID, v.core)
-    Map { vs: v, at: Host.p_psp(slot(v.api, 96), plugin, "$name\0", args.at) }
-}
-
 pub fn Vs.create_filter(v: Vs, out: Map, name: str, vi: Info, get: u64, release: u64, deps: [Dep], data: u64) needs { Sys } {
     Host.create_filter(slot(v.api, 0), out.at, "$name\0", vi, get, release, 0, deps, deps.len().to_i32(), data, v.core)
 }
@@ -166,11 +154,16 @@ pub struct Map {
 
 pub fn Map.count(m: Map, key: str) -> i32 needs { Sys } { Host.i_ps(slot(m.vs.api, 56), m.at, "$key\0") }
 pub fn Map.delete(m: Map, key: str) needs { Sys } { let _ = Host.i_ps(slot(m.vs.api, 55), m.at, "$key\0") }
-pub fn Map.clear(m: Map) needs { Sys } { Host.v_p(slot(m.vs.api, 49), m.at) }
-pub fn Map.copy_to(m: Map, to: Map) needs { Sys } { Host.v_pp(slot(m.vs.api, 50), m.at, to.at) }
 pub fn Map.set_error(m: Map, msg: str) needs { Sys } { Host.v_ps(slot(m.vs.api, 51), m.at, "$msg\0") }
 
-pub fn Map.error(m: Map) -> Option<str> needs { Sys } {
+/// Puts `before` in front of the error in a map; false if there is none.
+pub fn Map.wrap_error(m: Map, before: str) -> bool needs { Sys } {
+    if m.error() is .Some(why) {
+        m.set_error("$before$why")
+        true
+    } else { false }
+}
+fn Map.error(m: Map) -> Option<str> needs { Sys } {
     let p = Host.p_p(slot(m.vs.api, 52), m.at)
     if p == 0 { .None } else { .Some(text_at(p)) }
 }
@@ -235,6 +228,7 @@ pub struct Keys {
 pub fn Map.under(m: Map, prefix: str) -> Keys { Keys { map: m, prefix: prefix.clone() } }
 pub fn Keys.set_int(k: Keys, key: str, x: i64) needs { Sys } { k.map.set_int("${k.prefix}$key", x) }
 pub fn Keys.int(k: Keys, key: str) -> i32 needs { Sys } { k.map.int("${k.prefix}$key", 0) }
+pub fn Keys.count(k: Keys, key: str) -> i32 needs { Sys } { k.map.count("${k.prefix}$key") }
 pub fn Keys.delete(k: Keys, key: str) needs { Sys } { k.map.delete("${k.prefix}$key") }
 pub fn Keys.frame_at(k: Keys, key: str, i: i32) -> u64 needs { Sys } { k.map.frame_at("${k.prefix}$key", i) }
 pub fn Keys.give_frame(k: Keys, key: str, f: u64, mode: i32) needs { Sys } { k.map.give_frame("${k.prefix}$key", f, mode) }

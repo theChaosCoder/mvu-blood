@@ -1,0 +1,88 @@
+/// `Recalculate`: refines vectors on a finer grid, or carries them over to another super clip.
+namespace mvu.recalculate
+
+pub const ARGS: str = "super:vnode;vectors:vnode[];thsad:int:opt;smooth:int:opt;blksize:int[]:opt;search:int:opt;searchparam:int:opt;mvlambda:int:opt;chroma:int:opt;pnew:int:opt;overlap:int[]:opt;meander:int:opt;satd:int:opt;prefix:data:opt;"
+
+@derive(Copy)
+struct Spec {
+    clip: u64
+    vectors: u64
+    frames: i32
+    geo: mvu.pyramid.Geometry
+    /// What the vector clip's first frame says.
+    old: mvu.field.Layout
+    grid: mvu.pyramid.Grid
+    chroma: bool
+    rules: mvu.search.Again
+}
+
+/// Creates one filter for each vector clip.
+pub fn make_all(args: mvu.vs.Map, out: mvu.vs.Map) needs { mvu.vs.Sys, mvu.Callbacks } {
+    let n = args.count("vectors")
+    for i in 0..n {
+        let m = mvu.filter.Making.new(args, out, mvu.RECALCULATE)
+        make(mut m, i) catch { mvu.vs.Bad { why } => m.refuse(why) }
+        if n > 1 && out.wrap_error("Recalculate: Error when recalculating vector $i: ") { return }
+    }
+}
+
+fn make(mut m: mvu.filter.Making, i: i32) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
+    let a = m.args
+    let clip = m.node("super")?
+    let vi = m.vs.info(clip)
+    let sup = mvu.pyramid.describe(m.vs, clip, m.prefix)?
+    let satd = a.flag("satd", false)
+    let grid = m.grid(sup.grid, vi.format, satd)?
+    let area = (grid.bx * grid.by).to_i64()
+    let bits = vi.format.bits
+    let chroma = a.flag("chroma", true) && vi.format.family != mvu.vs.GRAY
+    let lambda = mvu.analyse.lambda_of(m, area, bits)?
+    let kind = mvu.search.kind_of(a.int("search", 2))?
+    let pnew = m.within("pnew", 25, 0, 256)?
+    let vectors = m.node_at("vectors", i)?
+    m.lasts(vectors, "vectors", vi.frames, "super")?
+    let old = mvu.field.describe(m.vs, vectors, m.prefix)?.layout
+    let limit = mvu.analyse.to_depth(a.int("thsad", 200).to_i64(), bits) * area / 64
+    if chroma { limit += limit / (sup.geo.xr * sup.geo.yr).to_i64() * 2 }
+    mvu.filter.check(old.geo.bits == sup.geo.bits, "wrong source or super clip frame size")?
+    let rules = mvu.search.Again { kind, param: std.num.max(a.int("searchparam", 2), 1), lambda, pnew, limit, smooth: a.flag("smooth", true), satd }
+    m.uses(clip, mvu.vs.GENERAL)
+    m.uses(vectors, mvu.vs.STRICT_SPATIAL)
+    m.finish<Spec>(Spec { clip, vectors, frames: vi.frames, geo: sup.geo, old, grid, chroma, rules }, vi)
+}
+
+/// A frame whose reference lies outside the super clip gets no vectors, even where a longer vector clip has some.
+pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let v = c.vs
+    let s = c.spec<Spec>()
+    let to = c.n + s.old.delta
+    let paired = to >= 0 && to < s.frames
+    if !c.ready {
+        c.request(c.n, s.vectors)
+        c.request(if paired { std.num.min(c.n, to) } else { c.n }, s.clip)
+        if paired { c.request(std.num.max(c.n, to), s.clip) }
+        return 0
+    }
+    let src = c.fetch(c.n, s.clip)
+    defer v.free_frame(src)
+    let cur = mvu.pyramid.load_like(v, src, c.prefix(), 1, s.geo)?
+    let vf = c.fetch(c.n, s.vectors)
+    defer v.free_frame(vf)
+    let old = mvu.field.load_like(v, vf, c.prefix(), paired, s.old)?
+    let ref = if paired { c.fetch(to, s.clip) } else { 0 }
+    defer v.free_frame(ref)
+    let other = if paired { mvu.pyramid.load_like(v, ref, c.prefix(), 1, s.geo)? } else { cur.clone() }
+    mvu.filter.check(old.layout.geo.bits == s.geo.bits, "Incompatible frame format for motion vector recalculation, bitdepth must match")?
+    mvu.filter.check(old.state != .Invalid, "The vectors passed are not a valid analysis result")?
+    let found = mvu.field.Field { layout: mvu.field.lay_out(s.geo, s.grid, s.chroma, s.old.delta)?, state: old.state, mv: [] }
+    if old.has_vectors() {
+        found.mv = match v.format(src).bytes {
+            1 => mvu.search.redo<u8>(cur, other, old, found.layout, s.rules)
+            2 => mvu.search.redo<u16>(cur, other, old, found.layout, s.rules)
+            _ => mvu.search.redo<f32>(cur, other, old, found.layout, s.rules)
+        }
+    }
+    let dst = v.copy_frame(src)
+    found.store(v, dst, c.prefix())
+    dst
+}

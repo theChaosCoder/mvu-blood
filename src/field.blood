@@ -1,0 +1,203 @@
+/// Motion vector fields: one vector per block, and the frame properties they travel in.
+namespace mvu.field
+
+@derive(Copy)
+pub struct Mv {
+    /// In units of 1 / pel pixels, from the block to its match in the reference.
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub sad: i64 = 0
+}
+
+/// The parameters a vector clip was made with. `geo.levels` counts the levels searched, `geo.chroma` tells whether
+/// chroma took part.
+@derive(Copy, Eq)
+pub struct Layout {
+    pub geo: mvu.pyramid.Geometry
+    pub grid: mvu.pyramid.Grid
+    /// Blocks across and down.
+    pub nx: i32
+    pub ny: i32
+    /// The reference's offset in frames: positive for backward vectors.
+    pub delta: i32
+}
+
+pub fn Layout.each(mut l: Layout, f: (str, mut i32) -> ()) {
+    l.geo.each(f)
+    l.grid.each(f)
+    f("NBlkX", mut l.nx)
+    f("NBlkY", mut l.ny)
+    f("DeltaFrame", mut l.delta)
+}
+
+pub fn Layout.step_x(l: Layout) -> i32 { l.grid.bx - l.grid.ox }
+pub fn Layout.step_y(l: Layout) -> i32 { l.grid.by - l.grid.oy }
+pub fn Layout.blocks(l: Layout) -> u64 { (l.nx * l.ny).to_u64() }
+
+/// Equal but for the number of levels, and for the subsampling where chroma took no part.
+pub fn Layout.same(a: Layout, b: Layout) -> bool { a.essence() == b.essence() }
+/// The same without the reference's offset, in which the vector clips of one filter differ.
+pub fn Layout.matches(a: Layout, b: Layout) -> bool { a.essence() == Layout { delta: a.delta, ..b.essence() } }
+fn Layout.essence(l: Layout) -> Layout {
+    let g = l.geo
+    g.levels = 0
+    if g.chroma == 0 {
+        g.xr = 0
+        g.yr = 0
+    }
+    Layout { geo: g, ..l }
+}
+
+/// Whether these vectors can be applied to a super clip. Consumers divide the grid by the super clip's subsampling,
+/// so the overlap must allow that also where the vectors come from luma alone.
+pub fn Layout.suits(l: Layout, s: mvu.pyramid.Geometry) -> bool {
+    let g = l.geo
+    g.w == s.w && g.h == s.h && g.real_w == s.real_w && g.real_h == s.real_h && g.hpad == s.hpad && g.vpad == s.vpad && g.pel == s.pel
+        && (g.chroma == 0 || (g.xr == s.xr && g.yr == s.yr))
+        && (s.chroma == 0 || (l.grid.ox % s.xr == 0 && l.grid.oy % s.yr == 0))
+}
+
+/// The blocks of `grid` that cover a super clip's picture.
+pub fn lay_out(s: mvu.pyramid.Geometry, grid: mvu.pyramid.Grid, chroma: bool, delta: i32) -> Layout fails { mvu.vs.Bad } {
+    let w = mvu.pyramid.block_span(s.real_w, grid.bx, grid.ox)
+    let h = mvu.pyramid.block_span(s.real_h, grid.by, grid.oy)
+    mvu.filter.check(w <= s.w && h <= s.h, "The chosen block size has no multiple that will process the entire frame without exceeding the super clip padding, derive a new suitable super clip and try again")?
+    let g = s
+    g.levels = 1
+    g.chroma = if chroma && s.chroma != 0 { 1 } else { 0 }
+    Layout { geo: g, grid, nx: (w - grid.ox) / (grid.bx - grid.ox), ny: (h - grid.oy) / (grid.by - grid.oy), delta }
+}
+
+/// Blocks across and down on a coarser level.
+pub fn Layout.blocks_at(l: Layout, level: i32) -> (i32, i32) {
+    let w = l.nx * l.step_x() + l.grid.ox
+    let h = l.ny * l.step_y() + l.grid.oy
+    (((w >> level) - l.grid.ox) / l.step_x(), ((h >> level) - l.grid.oy) / l.step_y())
+}
+
+@derive(Copy, Eq)
+pub enum State {
+    /// The properties do not describe a vector field.
+    Invalid
+    /// They do, but the frame carries no vectors: its reference lies outside the clip.
+    Bare
+    Vectors
+}
+
+pub struct Field {
+    pub layout: Layout
+    pub state: State
+    pub mv: Vec<Mv>
+}
+
+pub fn Field.has_vectors(f: Field) -> bool { f.state == State.Vectors }
+pub fn Field.at(f: Field, bx: i32, by: i32) -> Mv { f.mv[(by * f.layout.nx + bx).to_u64()] }
+
+/// Where a block of layout `l` lies among the blocks of this field: the first of the two columns or rows around its
+/// centre, how far the centre is past that one's, and both, kept inside the field.
+fn around(center: i32, blk: i32, step: i32, n: i32) -> (i32, i32, i32) {
+    let i = (center - blk / 2) / step
+    let past = std.num.max(0i32, center - (blk / 2 + step * i))
+    (std.num.min(n - 1, std.num.max(0i32, i)), std.num.min(n - 1, std.num.max(0i32, i + 1)), past)
+}
+fn Field.columns(f: Field, l: Layout, bx: i32) -> (i32, i32, i32) { around(l.grid.bx / 2 + l.step_x() * bx, f.layout.grid.bx, f.layout.step_x(), f.layout.nx) }
+fn Field.rows(f: Field, l: Layout, by: i32) -> (i32, i32, i32) { around(l.grid.by / 2 + l.step_y() * by, f.layout.grid.by, f.layout.step_y(), f.layout.ny) }
+
+/// The vector whose block is nearest to block `bx`, `by` of layout `l`.
+pub fn Field.nearest(f: Field, l: Layout, bx: i32, by: i32) -> Mv {
+    let c = f.columns(l, bx)
+    let r = f.rows(l, by)
+    f.at(if c.2 * 2 < f.layout.step_x() { c.0 } else { c.1 }, if r.2 * 2 < f.layout.step_y() { r.0 } else { r.1 })
+}
+/// The four vectors around block `bx`, `by` of layout `l`, weighed by distance. Its SAD is not set.
+pub fn Field.between(f: Field, l: Layout, bx: i32, by: i32) -> Mv {
+    let c = f.columns(l, bx)
+    let r = f.rows(l, by)
+    let a = f.at(c.0, r.0)
+    let b = f.at(c.1, r.0)
+    let d = f.at(c.0, r.1)
+    let e = f.at(c.1, r.1)
+    let step = (f.layout.step_x(), f.layout.step_y())
+    Mv { x: blend(a.x, b.x, d.x, e.x, (c.2, r.2), step), y: blend(a.y, b.y, d.y, e.y, (c.2, r.2), step) }
+}
+@overflow(wrap)
+fn blend(a: i32, b: i32, d: i32, e: i32, past: (i32, i32), step: (i32, i32)) -> i32 {
+    // Scaled by the horizontal step until the end.
+    let top = a * step.0 + past.0 * (b - a)
+    let bottom = d * step.0 + past.0 * (e - d)
+    (top + past.1 * (bottom - top) / step.1) / step.0
+}
+
+/// Reads the vector field of a frame.
+pub fn load(v: mvu.vs.Vs, frame: u64, prefix: str, vectors: bool) -> Field needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let keys = v.props(frame).under("${prefix}Analysis")
+    let l = Layout { geo: mvu.pyramid.Geometry {}, grid: mvu.pyramid.Grid {}, nx: 0, ny: 0, delta: 0 }
+    l.each { key, mut x => x = keys.int(key) }
+    l.geo.chroma = if l.geo.chroma != 0 { 1 } else { 0 }
+    let f = Field { layout: l, state: State.Invalid, mv: [] }
+    let g = l.grid
+    if !(l.geo.sane() && g.bx >= 2 && g.by >= 2 && g.ox >= 0 && g.oy >= 0 && g.ox <= g.bx / 2 && g.oy <= g.by / 2 && l.nx >= 1 && l.ny >= 1) { return f }
+    f.state = State.Bare
+    let n = keys.count("Vectors")
+    if !vectors || n != keys.count("SAD") || n.to_i64() != l.nx.to_i64() * l.ny.to_i64() { return f }
+    let at = keys.longs("Vectors")
+    let sads = keys.longs("SAD")
+    for i in 0..n.to_u64() {
+        let xy = mvu.px.rd<i64>(at + i * 8)
+        f.mv.push(Mv { x: xy.to_i32(), y: (xy >> 32).to_i32(), sad: mvu.px.rd<i64>(sads + i * 8) })
+    }
+    f.validate()?
+    f.state = State.Vectors
+    f
+}
+
+/// Refuses vectors no search can have produced, before anything is read through them.
+fn Field.validate(f: Field) fails { mvu.vs.Bad } {
+    let l = f.layout
+    let g = l.geo
+    let pel = g.pel.to_i64()
+    for by in 0..l.ny {
+        let y = g.vpad.to_i64() + l.step_y().to_i64() * by.to_i64()
+        let max_y = (g.h.to_i64() + 2 * g.vpad.to_i64() - y - l.grid.by.to_i64()) * pel
+        for bx in 0..l.nx {
+            let x = g.hpad.to_i64() + l.step_x().to_i64() * bx.to_i64()
+            let max_x = (g.w.to_i64() + 2 * g.hpad.to_i64() - x - l.grid.bx.to_i64()) * pel
+            let v = f.at(bx, by)
+            mvu.filter.check(v.sad >= 0, "Motion vector data contains a negative SAD value")?
+            mvu.filter.check(
+                v.x.to_i64() >= -x * pel && v.x.to_i64() < max_x && v.y.to_i64() >= -y * pel && v.y.to_i64() < max_y,
+                "Motion vector out of bounds; it would cause an out-of-bounds reference read"
+            )?
+        }
+    }
+}
+
+/// The same, for a frame of a clip whose first frame had the layout `first`.
+pub fn load_like(v: mvu.vs.Vs, frame: u64, prefix: str, vectors: bool, first: Layout) -> Field needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let f = load(v, frame, prefix, vectors)?
+    mvu.filter.check(!f.has_vectors() || f.layout.same(first), "a vector clip frame was made with different Analyse/Recalculate arguments than its first frame")?
+    f
+}
+
+/// What the first frame of a vector clip says about it.
+pub fn describe(v: mvu.vs.Vs, node: u64, prefix: str) -> Field needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let f = v.first_frame(node, "vector")?
+    defer v.free_frame(f)
+    load(v, f, prefix, false)?
+}
+
+/// Stores the field in a frame of the caller's own.
+pub fn Field.store(f: Field, v: mvu.vs.Vs, frame: u64, prefix: str) needs { mvu.vs.Sys } {
+    let keys = v.props_mut(frame).under("${prefix}Analysis")
+    let l = f.layout
+    l.each { key, mut x => keys.set_int(key, x.to_i64()) }
+    if !f.has_vectors() { return }
+    let xy: Vec<i64> = []
+    let sads: Vec<i64> = []
+    for m in f.mv {
+        xy.push((m.x.to_i64() & 0xFFFFFFFF) | (m.y.to_i64() << 32))
+        sads.push(m.sad)
+    }
+    keys.set_longs("Vectors", xy)
+    keys.set_longs("SAD", sads)
+}
