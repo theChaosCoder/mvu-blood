@@ -93,15 +93,15 @@ priv fn tap<T: Px>(k: Tap, max: i32, a: T, b: T, c: T, d: T, e: T, f: T) -> T {
 
 @inline(always) @overflow(wrap)
 priv fn chunk<T: Px + std.Copy>(k: Tap, max: i32, d: u64, s: [u64; 6], at: u64) needs { std.Unsafe } {
-    let a = rd<[T; 16]>(s[0] + at)
-    let b = rd<[T; 16]>(s[1] + at)
-    let c = rd<[T; 16]>(s[2] + at)
-    let e = rd<[T; 16]>(s[3] + at)
-    let g = rd<[T; 16]>(s[4] + at)
-    let h = rd<[T; 16]>(s[5] + at)
-    let o = [Px.of_int<T>(0); 16]
-    for i in 0u64..16u64 { o[i] = tap<T>(k, max, a[i], b[i], c[i], e[i], g[i], h[i]) }
-    wr<[T; 16]>(d + at, o)
+    let a = rd<[T; 32]>(s[0] + at)
+    let b = rd<[T; 32]>(s[1] + at)
+    let c = rd<[T; 32]>(s[2] + at)
+    let e = rd<[T; 32]>(s[3] + at)
+    let g = rd<[T; 32]>(s[4] + at)
+    let h = rd<[T; 32]>(s[5] + at)
+    let o = [Px.of_int<T>(0); 32]
+    for i in 0u64..32u64 { o[i] = tap<T>(k, max, a[i], b[i], c[i], e[i], g[i], h[i]) }
+    wr<[T; 32]>(d + at, o)
 }
 
 /// Writes `n` pixels at `d`, clamped to `max` where `k` can overshoot. Pixel `x` is `k` of the pixels `x` at the six
@@ -110,13 +110,13 @@ priv fn chunk<T: Px + std.Copy>(k: Tap, max: i32, d: u64, s: [u64; 6], at: u64) 
 pub fn row<T: Px + std.Copy>(k: Tap, max: i32, d: u64, n: u64, s: [u64; 6]) needs { std.Unsafe } {
     let z = std.mem.size_of<T>()
     let x = 0u64
-    while x + 16 <= n {
+    while x + 32 <= n {
         chunk<T>(k, max, d, s, x * z)
-        x += 16
+        x += 32
     }
     // The end is covered by one more, overlapping step.
-    if x < n && n >= 16 {
-        chunk<T>(k, max, d, s, (n - 16) * z)
+    if x < n && n >= 32 {
+        chunk<T>(k, max, d, s, (n - 32) * z)
         return
     }
     while x < n {
