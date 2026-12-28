@@ -199,7 +199,17 @@ FIELD = ("AnalysisVectors", "AnalysisSAD")
 
 def usual(kw, pel=2):
     """Whether arguments ask for no more than the usual search, the one with shortcuts."""
-    return kw.get("search", 2) == 2 and kw.get("searchparam", 2) <= 2 and kw.get("pelsearch", pel) <= pel and not kw.get("trymany")
+    return kw.get("search", 2) == 2 and kw.get("searchparam", 2) <= 2 and kw.get("pelsearch", pel) <= pel and not kw.get("trymany") and kw.get("lsad", 0) >= 0
+
+
+def shortcuts(make, levels=2):
+    """Whether the usual search has shortcuts for a clip of vectors: on at least so many levels, for blocks of 64 pixels or more."""
+    try: c = make()
+    except vs.Error: return False
+    def fits(p):
+        name = next((k for k in p if k.endswith("AnalysisLevels")), "")[:-len("Levels")]
+        return name != "" and p[name + "Levels"] >= levels and p[name + "BlkSizeX"] * p[name + "BlkSizeY"] >= 64
+    return any(fits(f.props) for f in (c[0] if isinstance(c, list) else c).frames(close=True))
 
 
 def measured(A, sup, kw):
@@ -360,7 +370,7 @@ def test_analyse(t, A, B, fmt):
         s = keep(A.Super(clip, **{"blksize": 8, "overlap": 4, "pad": 16, **sup}))
         f = "AnalyseMany" if many else "Analyse"
         t.case(f"{fmt} {f} {name} {sup} {kw}", lambda: getattr(A, f)(s, **kw), lambda: getattr(B, f)(s, **kw),
-               loose=rounded(fmt, kw.get("satd")), yardstick=measured(A, s, kw) if usual(kw, sup.get("pel", 2)) else None)
+               loose=rounded(fmt, kw.get("satd")), yardstick=measured(A, s, kw) if usual(kw, sup.get("pel", 2)) and shortcuts(lambda: getattr(A, f)(s, **kw)) else None)
     for kw in SEARCHES:
         both("search", **kw)
     for pel, kw in itertools.product((1, 2, 4), (dict(), dict(chroma=False), dict(satd=True), dict(trymany=1), dict(trymany=2), dict(delta=-1), dict(delta=2), dict(delta=2**31 - 1))):
@@ -870,7 +880,7 @@ def test_harsh(t, A, B, fmt):
             v = [[keep(X.Analyse(s[0], delta=d, satd=satd)) for d in (1, -1)] for X in (A, B)]
             name = f"{fmt} harsh {sup} satd={satd}"
             t.case(name + " Super", lambda: s[0], lambda: s[1])
-            t.case(name + " Analyse", lambda: v[0], lambda: v[1], loose=rounded(fmt, satd), yardstick=measured(A, s[0], dict(satd=satd)))
+            t.case(name + " Analyse", lambda: v[0], lambda: v[1], loose=rounded(fmt, satd), yardstick=measured(A, s[0], dict(satd=satd)) if shortcuts(lambda: v[0]) else None)
             wide = dict(thsad=10**6, thscd1=16320)
             for f, args in (("Degrain1", (src, s[0], v[0])), ("Compensate", (src, s[0], v[0][0])), ("Recalculate", (s[0], v[0][0])), ("SADMask", (v[0][0],)), ("SCDetection", (src, v[0][0]))):
                 kw = {k: x for k, x in wide.items() if f in ("Degrain1", "Compensate") or (k == "thscd1" and f == "SADMask")}

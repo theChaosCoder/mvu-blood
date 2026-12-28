@@ -1,5 +1,5 @@
 /// The motion search as one would write it down, to hold `mvu.search` against: one vector at a time, each with all of its
-/// cost, nothing left out, batched or remembered. Its numbers trap where they overflow, and so does a vector that leads
+/// cost, nothing batched or remembered, and nothing left out but what the shortcuts of the usual search leave out. Its numbers trap where they overflow, and so does a vector that leads
 /// out of the padded planes. Of vectors that cost the same the first one wins, so their order is part of the result.
 namespace mvu.tests
 
@@ -424,7 +424,7 @@ fn plain_run<T: mvu.px.Px + std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyram
         }
         // Coarse levels are searched exhaustively, unless the search has but one dimension or takes shortcuts.
         let straight = r.kind == mvu.search.Kind.Horizontal || r.kind == mvu.search.Kind.Vertical
-        let usual = r.kind == mvu.search.Kind.Hex2 && r.param <= 2 && r.pelsearch <= l.geo.pel && r.trymany == 0 && l.geo.levels > 1
+        let usual = r.kind == mvu.search.Kind.Hex2 && r.param <= 2 && r.pelsearch <= l.geo.pel && r.trymany == 0 && r.lsad >= 0 && l.geo.levels > 1 && l.grid.bx * l.grid.by >= 64
         let kind = if level == 0 || straight || usual { r.kind } else { mvu.search.Kind.Exhaustive }
         let s = Plain.new(cur, other, level, l, r.satd, if usual && level == 0 { mvu.search.Kind.Cross } else { kind }, if level == 0 { r.pelsearch } else { r.param }, r.pnew, usual, room)
         s.whole_level<T>(mut found, mvu.search.Rules { lambda: lambda_for(usual, r.lambda, l), ..r }, level, k == 1, shared)

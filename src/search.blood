@@ -1,7 +1,7 @@
 /// The block matching search: a reference block for every block, found level by level from coarse to fine.
 namespace mvu.search
 
-/// `Cross` is not for the user to choose: the usual search takes it instead of `Hex2`.
+/// `Cross` is not for the user to choose: the usual search takes it instead of `Hex2` on the finest level.
 @derive(Copy, Eq)
 pub enum Kind { Logarithmic, Exhaustive, Hex2, UnevenMultiHexagon, Horizontal, Vertical, Cross }
 
@@ -682,8 +682,8 @@ fn Search.refine<T: std.Copy>(mut s: Search) needs { std.Unsafe } {
     s.settle<T>(s.pnew)
 }
 
-/// Refines by luma alone, which takes half the time: chroma has its say about the start, and about whether the result is
-/// better than that.
+/// Refines by luma alone, which saves a good part of the time: chroma has its say about the start, and about whether the
+/// result is better than that.
 @overflow(wrap)
 fn Search.refine_by_luma<T: std.Copy>(mut s: Search) needs { std.Unsafe } {
     if !s.chroma { return s.refine<T>() }
@@ -730,9 +730,14 @@ pub struct Rules {
 }
 
 /// Whether nobody asked for more than the usual search, and coarser levels predict the vectors of the finest. All others
-/// find what the original finds.
-fn Rules.usual(r: Rules, g: mvu.pyramid.Geometry) -> bool { r.kind == Kind.Hex2 && r.param <= 2 && r.pelsearch <= g.pel && r.trymany == 0 && g.levels > 1 }
-/// `lambda` for the usual search. It weighs distances against luma alone, so it shrinks by the share of chroma in a SAD.
+/// find what the original finds, and so do small blocks, which would lose too much by the shortcuts.
+fn Rules.usual(r: Rules, l: mvu.field.Layout) -> bool {
+    r.kind == Kind.Hex2 && r.param <= 2 && r.pelsearch <= l.geo.pel && r.trymany == 0 && r.lsad >= 0 && l.geo.levels > 1 && large(l.grid)
+}
+/// Whether blocks have pixels enough for the shortcuts of the usual search.
+fn large(g: mvu.pyramid.Grid) -> bool { g.bx * g.by >= 64 }
+/// `lambda` for the usual search. Where it refines, distances weigh against luma alone, so it shrinks by the share of chroma in
+/// a SAD. That holds for the whole block, also where chroma counts: for the start, and for the wide search after a bad match.
 fn by_luma(lambda: i64, g: mvu.pyramid.Geometry) -> i64 {
     let n = (g.xr * g.yr).to_i64()
     if g.chroma != 0 { lambda / (n + 2) * n } else { lambda }
@@ -755,7 +760,7 @@ pub fn run<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, l:
     let zero = mvu.field.Mv {}
     let found = Level { mv: Vec.filled((n.0 * n.1).to_u64(), zero), nx: n.0, ny: n.1 }
     let global = zero
-    let usual = r.usual(l.geo)
+    let usual = r.usual(l)
     let rules = Rules { lambda: if usual { by_luma(r.lambda, l.geo) } else { r.lambda }, ..r }
     for k in 0..l.geo.levels {
         let level = top - k
