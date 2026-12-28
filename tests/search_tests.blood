@@ -165,8 +165,8 @@ fn any_satd(mut t: std.Tape, l: mvu.field.Layout) -> bool { l.grid.by > 2 && t.p
 
 /// Arguments of `Analyse` from all over their range.
 fn any_rules(mut t: std.Tape, l: mvu.field.Layout) -> mvu.search.Rules {
-    // Half of the time the usual search with its shortcuts.
-    let usual = t.pick(2) == 0
+    // Two times out of three the usual search, whose shortcuts are not for every layout.
+    let usual = t.pick(3) > 0
     let kind = if usual { mvu.search.Kind.Hex2 } else { any_kind(mut t) }
     let satd = any_satd(mut t, l)
     let most = reach(l, satd)
@@ -228,7 +228,7 @@ fn equal(mut t: std.Tape, got: Vec<mvu.field.Mv>, want: Vec<mvu.field.Mv>) -> bo
 
 test "the search finds what a plain one does" {
     provide { std.Unsafe, mvu.vs.Libc, Pages } {
-        verify.property(.{ name: "run", trials: 1200 }) { mut t =>
+        verify.property(.{ name: "run", trials: 1500 }) { mut t =>
             let l = any_layout(mut t, any_bits(mut t))
             let r = any_rules(mut t, l)
             let f = any_frames(mut t, l)
@@ -284,11 +284,13 @@ test "recalculating vectors finds what a plain search does" {
             // Vectors of any grid and pel will do, even of a picture of another size.
             let from = any_layout(mut t, l.geo.bits)
             let old = field(from, any_vectors(mut t, from.blocks()))
-            let kind = any_kind(mut t)
+            // Half of the time the usual search with its shortcuts.
+            let usual = t.pick(2) == 0
+            let kind = if usual { mvu.search.Kind.Hex2 } else { any_kind(mut t) }
             let satd = any_satd(mut t, l)
             let r = mvu.search.Again {
                 kind
-                param: any_param(mut t, kind, reach(l, satd))
+                param: if usual { 1 + t.pick(2).to_i32() } else { any_param(mut t, kind, reach(l, satd)) }
                 lambda: any_lambda(mut t, l)
                 pnew: any_penalty(mut t)
                 limit: any_sad(mut t, l)

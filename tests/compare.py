@@ -55,6 +55,18 @@ def source(fmt, w, h, n, seed=3):
     return drawn(fmt, w, h, n, draw)
 
 
+def drifting(fmt, w, h, n, dx, dy):
+    """Waves that move by `dx` and `dy` pixels from frame to frame. Parts of a pixel make whole ones match badly."""
+    f = core.get_video_format(getattr(vs, fmt))
+    rng = np.random.default_rng(6)
+    waves = [[(rng.uniform(-0.7, 0.7), rng.uniform(-0.7, 0.7), rng.uniform(0, 6)) for _ in range(12)] for _ in range(f.num_planes)]
+    def draw(i, p, ph, pw):
+        sx, sy = (1 << f.subsampling_w, 1 << f.subsampling_h) if p else (1, 1)
+        y, x = np.mgrid[:ph, :pw]
+        return sum(12 * np.cos(a * (x + dx * i / sx) + b * (y + dy * i / sy) + c) for a, b, c in waves[p]).astype(np.float32) + 128
+    return drawn(fmt, w, h, n, draw)
+
+
 def tiled(fmt, w, h, n):
     """Small tiles of a few values, others in each plane, that move: many vectors cost the same in luma, and some in all planes."""
     rng = np.random.default_rng(5)
@@ -110,6 +122,16 @@ def rename(node, a, b):
                 del g.props[k]
         return g
     return node.std.ModifyFrame(node, move)
+
+
+def emptied(vectors):
+    """The same clip without its vectors. Not by std.RemoveFrameProps: that of VapourSynth R83 reads memory it has just freed."""
+    def drop(n, f):
+        g = f.copy()
+        for k in ("MVUtensilsAnalysisVectors", "MVUtensilsAnalysisSAD"):
+            if k in g.props: del g.props[k]
+        return g
+    return vectors.std.ModifyFrame(vectors, drop)
 
 
 def altered(vectors, **props):
@@ -177,7 +199,18 @@ FIELD = ("AnalysisVectors", "AnalysisSAD")
 
 def usual(kw, pel=2):
     """Whether arguments ask for no more than the usual search, the one with shortcuts."""
-    return kw.get("search", 2) == 2 and kw.get("searchparam", 2) <= 2 and kw.get("pelsearch", pel) <= pel and not kw.get("trymany")
+    return kw.get("search", 2) == 2 and kw.get("searchparam", 2) <= 2 and kw.get("pelsearch", pel) <= pel and not kw.get("trymany") and kw.get("lsad", 0) >= 0
+
+
+def shortcuts(make, levels=2):
+    """Whether the usual search has shortcuts for a clip of vectors: on at least so many levels, for blocks of 64 pixels or more."""
+    def fits(p):
+        name = next((k for k in p if k.endswith("AnalysisLevels")), "")[:-len("Levels")]
+        return name != "" and p[name + "Levels"] >= levels and p[name + "BlkSizeX"] * p[name + "BlkSizeY"] >= 64
+    try:
+        c = make()
+        return any(fits(f.props) for f in (c[0] if isinstance(c, list) else c).frames(close=True))
+    except vs.Error: return False
 
 
 def measured(A, sup, kw):
@@ -338,7 +371,7 @@ def test_analyse(t, A, B, fmt):
         s = keep(A.Super(clip, **{"blksize": 8, "overlap": 4, "pad": 16, **sup}))
         f = "AnalyseMany" if many else "Analyse"
         t.case(f"{fmt} {f} {name} {sup} {kw}", lambda: getattr(A, f)(s, **kw), lambda: getattr(B, f)(s, **kw),
-               loose=rounded(fmt, kw.get("satd")), yardstick=measured(A, s, kw) if usual(kw, sup.get("pel", 2)) else None)
+               loose=rounded(fmt, kw.get("satd")), yardstick=measured(A, s, kw) if usual(kw, sup.get("pel", 2)) and shortcuts(lambda: getattr(A, f)(s, **kw)) else None)
     for kw in SEARCHES:
         both("search", **kw)
     for pel, kw in itertools.product((1, 2, 4), (dict(), dict(chroma=False), dict(satd=True), dict(trymany=1), dict(trymany=2), dict(delta=-1), dict(delta=2), dict(delta=2**31 - 1))):
@@ -352,6 +385,10 @@ def test_analyse(t, A, B, fmt):
                dict(badsad=100, badrange=6), dict(badsad=50, badrange=0), dict(meander=False), dict(levels=1), dict(levels=2), dict(levels=-1),
                dict(blksize=16, overlap=[4, 8]), dict(blksize=[8, 4])):
         both("option", **kw)
+    for pel, dx, dy in ((2, 1.5, 0.5), (4, 1.25, 0.75)):
+        drift = drifting(fmt, *even(fmt), 3, dx, dy)
+        for blk in (8, 16):
+            both("between pixels", dict(pel=pel, blksize=blk, overlap=blk // 2), clip=drift)
     # What is tried first wins a tie.
     ties = tiled(fmt, *even(fmt), 3)
     for search, mvlambda, more in itertools.product(range(6), (0, 300), (dict(), dict(trymany=2), dict(pnew=0, pzero=0, badsad=0, badrange=-4), dict(satd=True, pelsearch=3))):
@@ -392,10 +429,8 @@ def test_recalculate(t, A, B, fmt):
         s = keep(A.Super(clip, **{"blksize": 8, "overlap": 4, "pad": 16, **sup}))
         v = keep(A.Analyse(s, **first))
         r = keep(A.Super(clip, **{"blksize": 8, "overlap": 4, "pad": 16, **sup, **new})) if new else s
-        blk = {"blksize": 8, **sup, **new, **kw}["blksize"]
-        large = (blk ** 2 if isinstance(blk, int) else blk[0] * blk[1]) >= 64
         t.case(f"{fmt} Recalculate {name} {sup} {new} {first} {kw}", *(lambda X=X: X.Recalculate(r, [v] * clips, **kw) for X in (A, B)),
-               loose=rounded(fmt, kw.get("satd")), yardstick=measured(A, r, kw) if usual(kw) and large else None)
+               loose=rounded(fmt, kw.get("satd")), yardstick=measured(A, r, kw) if usual(kw) and shortcuts(lambda: A.Recalculate(r, v, **kw), 1) else None)
     for kw in SEARCHES:
         both("search", thsad=30, search=kw["search"], searchparam=kw["searchparam"])
     ties = tiled(fmt, *even(fmt), 3)
@@ -482,6 +517,11 @@ def test_degrain(t, A, B, fmt):
     for rows, why in ROWS_OF_BLOCKS:
         v = [altered(x, NBlkY=lambda p: p["NBlkY"] + rows) for x in A.AnalyseMany(s, radius=1)]
         t.refused(f"{fmt} Degrain with {rows} rows of blocks more", lambda: B.Degrain(src, s, v), why)
+    # Where the overlap covers the whole picture Recalculate makes no blocks, and the original returns a picture it never wrote.
+    bare = keep(core.std.BlankClip(src, width=8, height=8, length=3))
+    s = keep(A.Super(bare, blksize=8, overlap=0, pad=16))
+    v = [keep(A.Recalculate(s, A.Analyse(s, delta=d), blksize=16, overlap=8)) for d in (1, -1)]
+    t.refused(f"{fmt} Degrain without blocks", lambda: B.Degrain(bare, s, v), "the vector clip has no blocks")
     both("errors centersuper", over=lambda s, v: dict(centersuper=A.Super(src, blksize=8, overlap=4, pad=16, pel=1)))
     small = source(fmt, 16, 16, 3)
     s = keep(A.Super(small, blksize=16, overlap=8, pad=16, pel=1, onelevel=True))
@@ -512,6 +552,11 @@ def test_compensate(t, A, B, fmt):
     s = keep(A.Super(src, blksize=8, overlap=4, pad=16))
     for rows, why in ROWS_OF_BLOCKS:
         t.refused(f"{fmt} Compensate with {rows} rows of blocks more", lambda: B.Compensate(src, s, altered(A.Analyse(s), NBlkY=lambda p: p["NBlkY"] + rows)), why)
+    # Without blocks the picture stays as it is. The second grid has an overlap larger than the padded picture.
+    for (w, h), blk, ov in (((8, 8), 16, 8), ((8, 16), [32, 16], [16, 2])):
+        bare = keep(source(fmt, w, h, 3))
+        s = keep(A.Super(bare, blksize=[8, 8], overlap=0, pad=[2, 16], pel=1))
+        t.case(f"{fmt} Compensate {w}x{h} without blocks", *(lambda X=X: X.Compensate(bare, s, A.Recalculate(s, A.Analyse(s), blksize=blk, overlap=ov)) for X in (A, B)))
     both("other clip", clip=src.std.FlipVertical(), thsad=500)
     both("errors clip", clip=src.resize.Point(64, 64))
     both("errors super", over=lambda s, v: dict(super=src))
@@ -714,8 +759,8 @@ def test_flowinter(t, A, B, fmt):
         both("strewn", sup, over=far, time=71.3, ml=8)
     for pel, time, delta in itertools.product((1, 2, 4), (0, 0.2, 0.4, 33.3, 50, 99.7, 100), (1, 2)):
         both("time", dict(pel=pel), dict(delta=delta), time=time, ml=30)
-    # The original works in tiles of 64 pixels and the port in parts of 256. Some of these leave a narrow one at the end.
-    for w, h in ((4, 4), (16, 16), (8, 70), (66, 20), (70, 66), (130, 72), (200, 134), (260, 34), (512, 32), (590, 66)):
+    # The original works in tiles of 64 pixels. Some of these leave a narrow one at the end.
+    for w, h in ((4, 4), (16, 16), (8, 70), (66, 20), (70, 66), (130, 72), (200, 134), (260, 34)):
         for blk, ov in ((4, 2), (16, 0), (64, 32)):
             if blk <= min(w, h): both("size", dict(blksize=blk, overlap=ov), of=source(fmt, w, h, 4), over=far, ml=10)
     for pad in ([4, 8], [32, 2], 2):
@@ -754,6 +799,8 @@ def test_flowfps(t, A, B, fmt):
     for kw in (dict(ml=0), dict(ml=float("nan")), dict(ml=1e39), dict(num=-1), dict(den=-1), dict(num=0, den=-1), dict(num=1, den=1000), dict(num=[1, 2]), dict(time=1),
                dict(thscd1=-1), dict(thscd2=101), dict(prefix="Other")):
         both("errors", **kw)
+    # New frames so close to the next old one that it is taken instead of them, but for vectors that lead two frames ahead
+    for delta in (1, 2): both("close", first=dict(delta=delta), num=24 * 1024, frames=[1, 2, 1021, 1022, 1023, 1024, 4095, 5119, 6143], ml=10)
     # As many frames as 32 bits can count, and more: then the number is cut.
     for num in (2**31, 2**34 - 1, 2**36 + 48): both("many", num=num, frames=[0, 1, 2**20 + 1, 2**28 + 2**19 + 7])
     for kw in (dict(), dict(num=-1)): both("errors rate", of=keep(src.std.BlankClip(fpsnum=0, fpsden=1)), **kw)
@@ -781,7 +828,7 @@ def between_more(t, A, B, fmt, f, src, kw):
         def without(s, v):
             v = list(v)
             i, n = lack
-            bare = v[i].std.RemoveFrameProps(["MVUtensilsAnalysisVectors", "MVUtensilsAnalysisSAD"])
+            bare = emptied(v[i])
             v[i] = core.std.Splice([bare[k] if k == n else v[i][k] for k in range(v[i].num_frames)])
             return dict(vectors=v)
         both(f"without vectors {lack}", over=without, **kw)
@@ -835,11 +882,11 @@ def test_harsh(t, A, B, fmt):
             v = [[keep(X.Analyse(s[0], delta=d, satd=satd)) for d in (1, -1)] for X in (A, B)]
             name = f"{fmt} harsh {sup} satd={satd}"
             t.case(name + " Super", lambda: s[0], lambda: s[1])
-            t.case(name + " Analyse", lambda: v[0], lambda: v[1], loose=rounded(fmt, satd), yardstick=measured(A, s[0], dict(satd=satd)))
+            t.case(name + " Analyse", lambda: v[0], lambda: v[1], loose=rounded(fmt, satd), yardstick=measured(A, s[0], dict(satd=satd)) if shortcuts(lambda: v[0]) else None)
             wide = dict(thsad=10**6, thscd1=16320)
             for f, args in (("Degrain1", (src, s[0], v[0])), ("Compensate", (src, s[0], v[0][0])), ("Recalculate", (s[0], v[0][0])), ("SADMask", (v[0][0],)), ("SCDetection", (src, v[0][0]))):
                 kw = {k: x for k, x in wide.items() if f in ("Degrain1", "Compensate") or (k == "thscd1" and f == "SADMask")}
-                t.case(f"{name} {f}", *(lambda X=X: getattr(X, f)(*args, **kw) for X in (A, B)), loose=f == "Recalculate" and rounded(fmt, False), yardstick=measured(A, s[0], {}) if f == "Recalculate" else None)
+                t.case(f"{name} {f}", *(lambda X=X: getattr(X, f)(*args, **kw) for X in (A, B)), loose=f == "Recalculate" and rounded(fmt, False), yardstick=measured(A, s[0], {}) if f == "Recalculate" and shortcuts(lambda: v[0], 1) else None)
 
 
 TESTS = {k[5:]: v for k, v in list(globals().items()) if k.startswith("test_")}

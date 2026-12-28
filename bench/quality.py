@@ -2,6 +2,7 @@
 
 The first frames of every clip get noise, the same in every run. Both plugins denoise them, and both results are held against
 the clean frames. "gain" is the port minus the original in dB: 0 means no loss. "alike" is the PSNR between the two results.
+"others" is how many vectors are not the original's, and "far" how many of all are off by more than a pixel.
 Usage: quality.py --plugin build/mvub.so --clips DIR [--noise 3] [--radius 2] [--frames 7] [--args blksize=8,overlap=4]
 With --again blksize=8,overlap=4 both plugins search again with Recalculate, from the original's vectors.
 
@@ -67,7 +68,7 @@ def one(job):
     opt = numbers(a.args)
     grid = {"blksize": 16, "overlap": 8, **{k: opt.pop(k) for k in ("blksize", "overlap", "pel") if k in opt}}
     middle = range(a.radius, len(clean) - a.radius)
-    out, sad = {}, {}
+    out, sad, vec = {}, {}, {}
     for ns in ("mvu", "mvub"):
         m = getattr(core, ns)
         s = m.Super(noisy, **grid)
@@ -75,13 +76,16 @@ def one(job):
         if a.again: v = m.Recalculate(s, v, **numbers(a.again))
         d = m.Degrain(noisy, s, v, thsad=a.thsad, thscd1=a.thscd1)
         out[ns] = [[back(f[p], noisy.format, p) for p in range(3)] for f in (d.get_frame(i) for i in middle)]
+        vec[ns] = np.array([x.get_frame(i).props["MVUtensilsAnalysisVectors"] for x in v for i in middle], np.int64).ravel()
         sad[ns] = np.mean([np.mean(np.asarray(x.get_frame(i).props["MVUtensilsAnalysisSAD"], np.float64)) for x in v for i in middle])
     def error(a, b, p): return np.mean([np.mean((x[p] - y[p].astype(np.float32)) ** 2, dtype=np.float64) for x, y in zip(a, b)])
     truth = clean[a.radius:]
     psnr = {ns: [db(error(out[ns], truth, p)) for p in range(3)] for ns in out}
     alike = db(error(out["mvu"], out["mvub"], 0))
     most = max(np.abs(x[p] - y[p]).max() for x, y in zip(out["mvu"], out["mvub"]) for p in range(3))
-    return os.path.basename(path)[:22], psnr["mvu"], psnr["mvub"], alike, most, sad["mvu"], sad["mvub"]
+    x, y = (np.array([v << 32 >> 32, v >> 32]) for v in vec.values())
+    off = np.abs(x - y).max(0)
+    return os.path.basename(path)[:22], psnr["mvu"], psnr["mvub"], alike, most, sad["mvu"], sad["mvub"], 100 * (off > 0).mean(), 100 * (off > grid.get("pel", 2)).mean()
 
 
 def main():
@@ -92,15 +96,15 @@ def main():
     ap.add_argument("--jobs", type=int, default=3)
     a = ap.parse_args()
     print(f"{a.fmt}, noise {a.noise}, radius {a.radius}, thsad {a.thsad} {a.args}{' again ' * bool(a.again)}{a.again}")
-    print(f"{'clip':24s}{'original Y':>11s}{'gain Y':>9s}{'gain U':>9s}{'gain V':>9s}{'alike Y':>9s}{'max diff':>9s}{'mean SAD':>10s}{'port':>9s}")
+    print(f"{'clip':24s}{'original Y':>11s}{'gain Y':>9s}{'gain U':>9s}{'gain V':>9s}{'alike Y':>9s}{'max diff':>9s}{'mean SAD':>10s}{'port':>9s}{'others':>9s}{'far':>8s}")
     rows = []
     with ProcessPoolExecutor(a.jobs) as pool:
-        for name, x, y, alike, most, sa, sb in pool.map(one, [(p, a) for p in sorted(glob.glob(a.clips + "/*.y4m"))]):
-            rows.append([y[p] - x[p] for p in range(3)] + [100 * (sb / sa - 1)])
+        for name, x, y, alike, most, sa, sb, others, far in pool.map(one, [(p, a) for p in sorted(glob.glob(a.clips + "/*.y4m"))]):
+            rows.append([y[p] - x[p] for p in range(3)] + [100 * (sb / sa - 1), others, far])
             r = rows[-1]
-            print(f"{name:24s}{x[0]:11.3f}{r[0]:+9.4f}{r[1]:+9.4f}{r[2]:+9.4f}{alike:9.1f}{most:9.2f}{sa:10.1f}{r[3]:+8.2f}%", flush=True)
+            print(f"{name:24s}{x[0]:11.3f}{r[0]:+9.4f}{r[1]:+9.4f}{r[2]:+9.4f}{alike:9.1f}{most:9.2f}{sa:10.1f}{r[3]:+8.2f}%{others:8.1f}%{far:7.1f}%", flush=True)
     m = np.mean(rows, 0)
-    print(f"{'mean':24s}{'':11s}{m[0]:+9.4f}{m[1]:+9.4f}{m[2]:+9.4f}{'':28s}{m[3]:+8.2f}%")
+    print(f"{'mean':24s}{'':11s}{m[0]:+9.4f}{m[1]:+9.4f}{m[2]:+9.4f}{'':28s}{m[3]:+8.2f}%{m[4]:8.1f}%{m[5]:7.1f}%")
 
 
 if __name__ == "__main__":

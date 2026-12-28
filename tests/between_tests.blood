@@ -305,10 +305,10 @@ test "wrong sizes and times end in a contract before anything is drawn" {
             short[i].second.w -= 1
             stopped(|| { mvu.between.draw(layers, vi, 128, short) })
         }
-        // Vectors for three directions
+        // Vectors for three directions, with masks that would pass for those of the fourth
         let odd = mvu.flow.Layers.new(l)
         for _ in 0u64..3u64 { odd.add_vectors(d.vectors(l, 0)) }
-        for _ in 0u64..2u64 { odd.add(Vec.filled<f32>(odd.blocks, 9.0)) }
+        for _ in 0u64..2u64 { odd.add(Vec.filled<f32>(odd.blocks, 32768.0)) }
         stopped(|| { mvu.between.draw(odd, vi, 128, sheets) })
     } } }
 }
