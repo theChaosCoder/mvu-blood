@@ -165,14 +165,16 @@ fn any_satd(mut t: std.Tape, l: mvu.field.Layout) -> bool { l.grid.by > 2 && t.p
 
 /// Arguments of `Analyse` from all over their range.
 fn any_rules(mut t: std.Tape, l: mvu.field.Layout) -> mvu.search.Rules {
-    let kind = any_kind(mut t)
+    // Half of the time the usual search with its shortcuts.
+    let usual = t.pick(2) == 0
+    let kind = if usual { mvu.search.Kind.Hex2 } else { any_kind(mut t) }
     let satd = any_satd(mut t, l)
     let most = reach(l, satd)
     let wide = 2 * most.to_i64()
     mvu.search.Rules {
         kind
-        param: any_param(mut t, mvu.search.Kind.Exhaustive, most)
-        pelsearch: any_param(mut t, kind, most)
+        param: if usual { 1 + t.pick(2).to_i32() } else { any_param(mut t, mvu.search.Kind.Exhaustive, most) }
+        pelsearch: if usual { 1 + t.pick(l.geo.pel.to_u64()).to_i32() } else { any_param(mut t, kind, most) }
         lambda: any_lambda(mut t, l)
         lsad: any_sad(mut t, l)
         pnew: any_penalty(mut t)
@@ -183,7 +185,7 @@ fn any_rules(mut t: std.Tape, l: mvu.field.Layout) -> mvu.search.Rules {
         badsad: any_sad(mut t, l)
         badrange: t.int_span(-wide, wide).to_i32()
         meander: t.pick(3) > 0
-        trymany: t.pick(3).to_i32()
+        trymany: if usual { 0 } else { t.pick(3).to_i32() }
         satd
         depth: mvu.analyse.depth(l.geo.bits).to_i64()
     }

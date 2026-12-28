@@ -2,7 +2,9 @@
 
 Integer formats must match bit for bit; float results may differ by --tol (relative). Float SATD adds its coefficients
 in another order than the original, so there a few blocks may even settle on another vector.
-Usage: compare.py --plugin build/mvub.so [--only super,analyse] [--fmt YUV420P8,...]
+With --near the usual motion search may find other vectors (README, "Deviations"). All else must still be equal, the original
+must measure the same SADs for them, and together these must not be much higher than those of its own vectors.
+Usage: compare.py --plugin build/mvub.so [--near] [--only super,analyse] [--fmt YUV420P8,...]
 """
 import argparse, itertools, sys, time
 import numpy as np
@@ -170,10 +172,28 @@ def fused(fmt):
     return 1e-5 if WIDE and fmt.endswith("S") else 0.0
 
 
+FIELD = ("AnalysisVectors", "AnalysisSAD")
+
+
+def usual(kw, pel=2):
+    """Whether arguments ask for no more than the usual search, the one with shortcuts."""
+    return kw.get("search", 2) == 2 and kw.get("searchparam", 2) <= 2 and kw.get("pelsearch", pel) <= pel and not kw.get("trymany")
+
+
+def measured(A, sup, kw):
+    """The original's Recalculate as a yardstick: at this threshold it keeps every vector and only measures its SAD."""
+    kw = {k: kw[k] for k in ("blksize", "overlap", "chroma", "satd", "prefix") if k in kw}
+    return lambda v: A.Recalculate(sup, v, smooth=0, thsad=2**31 - 1, **kw)
+
+
 class Report:
-    def __init__(self, tol):
+    def __init__(self, tol, near=False):
         self.tol, self.cases, self.bad, self.worst = tol, 0, 0, 0.0
-        self.loose, self.apart = False, 0.0
+        self.loose, self.apart, self.near, self.yardstick = False, 0.0, near, None
+        # How much higher the SADs of one field may be with --near, and those of all fields together. Real pictures, larger
+        # and less wild than these, come out much closer: README, "Deviations".
+        self.field_limit, self.limit = 1.4, 1.03
+        self.sads = [0.0, 0.0]
 
     def values(self, what, a, b):
         """Differences between two arrays, as text, or None."""
@@ -206,6 +226,7 @@ class Report:
         if ka != kb:
             return f"{what}: properties {sorted(ka ^ kb)}"
         for k in sorted(ka):
+            if self.yardstick and k.endswith(FIELD): continue
             va, vb = a.props[k], b.props[k]
             if isinstance(va, vs.VideoFrame): va, vb = [va], [vb]
             if isinstance(va, (list, tuple)) and va and isinstance(va[0], vs.VideoFrame):
@@ -221,10 +242,21 @@ class Report:
                 if r: return r
         return None
 
-    def case(self, name, make_a, make_b, frames=None, loose=False, apart=0.0):
-        """Both plugins must give the same frames, or the same error."""
+    def field(self, what, a, b, true):
+        """What is wrong with the vectors of frame `b`, given those of the original and what it measures for them."""
+        sad = {k: [np.asarray(f.props[k], np.float64) for f in (a, b)] for k in b.props if k.endswith(FIELD[1])}
+        for k, (x, y) in sad.items():
+            if x.shape != y.shape: return f"{what} {k}: {x.shape} against {y.shape}"
+            for i, s in enumerate((x, y)): self.sads[i] += s.sum() / max(x.sum(), 1)
+            if y.sum() > self.field_limit * max(x.sum(), 1) + x.size: return f"{what}: SADs of {y.sum()} against {x.sum()}"
+        for k in b.props:
+            r = self.values(f"{what} {k}, as the original measures it,", true.props[k], b.props[k]) if k.endswith(FIELD) else None
+            if r: return r
+
+    def case(self, name, make_a, make_b, frames=None, loose=False, apart=0.0, yardstick=None):
+        """Both plugins must give the same frames, or the same error. Clips of vectors that may be others come with a `yardstick`."""
         self.cases += 1
-        self.loose, self.apart = loose, apart
+        self.loose, self.apart, self.yardstick = loose, apart, yardstick if self.near else None
         def run(make):
             try:
                 c = make()
@@ -241,6 +273,11 @@ class Report:
             infos = sum(isinstance(x, str) for x in a)
             for i, (x, y) in enumerate(zip(a, b), -infos):
                 r = r or (self.frames(f"frame {i}", x, y) if i >= 0 else None if x == y else f"{x} against {y}")
+            if self.yardstick:
+                found = make_b()
+                true = [f for c in (found if isinstance(found, list) else [found]) for f in self.yardstick(c).frames()]
+                for i, (x, y, z) in enumerate(zip(a[infos:], b[infos:], true)):
+                    r = r or self.field(f"frame {i}", x, y, z)
         if r:
             self.bad += 1
             if self.bad <= 25: print(f"DIFF {name}: {r}", flush=True)
@@ -301,7 +338,7 @@ def test_analyse(t, A, B, fmt):
         s = keep(A.Super(clip, **{"blksize": 8, "overlap": 4, "pad": 16, **sup}))
         f = "AnalyseMany" if many else "Analyse"
         t.case(f"{fmt} {f} {name} {sup} {kw}", lambda: getattr(A, f)(s, **kw), lambda: getattr(B, f)(s, **kw),
-               loose=rounded(fmt, kw.get("satd")))
+               loose=rounded(fmt, kw.get("satd")), yardstick=measured(A, s, kw) if usual(kw, sup.get("pel", 2)) else None)
     for kw in SEARCHES:
         both("search", **kw)
     for pel, kw in itertools.product((1, 2, 4), (dict(), dict(chroma=False), dict(satd=True), dict(trymany=1), dict(trymany=2), dict(delta=-1), dict(delta=2), dict(delta=2**31 - 1))):
@@ -332,7 +369,7 @@ def test_analyse(t, A, B, fmt):
     # Chroma that is only left in the super data takes no part, but still has to suit the grid.
     gray = keep(A.Super(src, blksize=8, overlap=4, pad=16).std.ShufflePlanes(0, vs.GRAY))
     for kw in (dict(), dict(overlap=1), dict(satd=True)):
-        t.case(f"{fmt} Analyse gray {kw}", *(lambda X=X: X.Analyse(gray, **kw) for X in (A, B)), loose=fmt.endswith("S") and "satd" in kw)
+        t.case(f"{fmt} Analyse gray {kw}", *(lambda X=X: X.Analyse(gray, **kw) for X in (A, B)), loose=rounded(fmt, kw.get("satd")), yardstick=measured(A, gray, kw))
     # Without padding the original looks one row above the plane, where a block fills it.
     s = keep(A.Super(core.std.BlankClip(src, width=8, height=8), blksize=4, overlap=0, pad=4))
     bare = s.std.SetFrameProps(**{"MVUtensilsSuper" + k: v for k, v in dict(Width=16, Height=16, RealWidth=16, RealHeight=16, HPad=0, VPad=0, Levels=1).items()})
@@ -787,6 +824,8 @@ def between_more(t, A, B, fmt, f, src, kw):
 def test_harsh(t, A, B, fmt):
     """Every filter on the largest contrasts there are, for every block size."""
     src = harsh(fmt, 160, 128, 4)
+    # Here a good vector may be one of a kind, so a miss says little. The SADs must be true all the same.
+    t.field_limit = t.limit = float("inf")
     for (blk, ov), pel in itertools.product(GRIDS + ((128, 0), ([128, 64], [64, 32])), (1, 2)):
         for satd in ((False, True) if blk != [16, 2] else (False,)):
             sup = dict(blksize=blk, overlap=ov, pel=pel, pad=16)
@@ -794,7 +833,7 @@ def test_harsh(t, A, B, fmt):
             v = [[keep(X.Analyse(s[0], delta=d, satd=satd)) for d in (1, -1)] for X in (A, B)]
             name = f"{fmt} harsh {sup} satd={satd}"
             t.case(name + " Super", lambda: s[0], lambda: s[1])
-            t.case(name + " Analyse", lambda: v[0], lambda: v[1], loose=rounded(fmt, satd))
+            t.case(name + " Analyse", lambda: v[0], lambda: v[1], loose=rounded(fmt, satd), yardstick=measured(A, s[0], dict(satd=satd)))
             wide = dict(thsad=10**6, thscd1=16320)
             for f, args in (("Degrain1", (src, s[0], v[0])), ("Compensate", (src, s[0], v[0][0])), ("Recalculate", (s[0], v[0][0])), ("SADMask", (v[0][0],)), ("SCDetection", (src, v[0][0]))):
                 kw = {k: x for k, x in wide.items() if f in ("Degrain1", "Compensate") or (k == "thscd1" and f == "SADMask")}
@@ -808,17 +847,21 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--plugin", required=True)
     ap.add_argument("--only", default=",".join(TESTS)); ap.add_argument("--fmt", default=",".join(FORMATS))
-    ap.add_argument("--tol", type=float, default=0.0); ap.add_argument("--threads", type=int, default=1)
+    ap.add_argument("--near", action="store_true"); ap.add_argument("--tol", type=float, default=0.0); ap.add_argument("--threads", type=int, default=1)
     a = ap.parse_args()
     core.num_threads = a.threads
     core.std.LoadPlugin(a.plugin)
     failed = False
     for name in a.only.split(","):
         for fmt in a.fmt.split(","):
-            t = Report(a.tol if fmt.endswith("S") else 0.0)
+            t = Report(a.tol if fmt.endswith("S") else 0.0, a.near)
             start = time.time()
             TESTS[name](t, core.mvu, core.mvub, fmt)
             note = f", largest relative error {t.worst:.2e}" if fmt.endswith("S") else ""
+            if t.sads[0] and t.limit < float("inf"):
+                share = t.sads[1] / t.sads[0]
+                note += f", SADs {100 * share:.2f} % of the original's"
+                if share > t.limit: t.bad += 1
             print(f"{name:<12}{fmt:<11}{t.cases - t.bad:>5} of {t.cases} cases equal{note} ({time.time() - start:.1f} s)", flush=True)
             failed |= t.bad > 0
     sys.exit(failed)

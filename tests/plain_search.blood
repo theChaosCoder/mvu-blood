@@ -14,6 +14,9 @@ struct Plain {
     kind: mvu.search.Kind
     param: i64
     pnew: i64
+    /// Whether this is the search with shortcuts, and whether chroma counts for now.
+    usual: bool
+    colours: bool
     /// Room for one block.
     room: u64
 
@@ -26,9 +29,12 @@ struct Plain {
     pred: mvu.field.Mv
     best: mvu.field.Mv
     cost: i64
+    /// What the best start pays for its distance, and its penalty.
+    start_price: i64
+    start_penalty: i64
 }
 
-fn Plain.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i32, l: mvu.field.Layout, satd: bool, kind: mvu.search.Kind, param: i32, pnew: i32, room: u64) -> Plain {
+fn Plain.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i32, l: mvu.field.Layout, satd: bool, kind: mvu.search.Kind, param: i32, pnew: i32, usual: bool, room: u64) -> Plain {
     Plain {
         cur: [cur.plane(level, 0), cur.plane(level, 1), cur.plane(level, 2)]
         other: [other.plane(level, 0), other.plane(level, 1), other.plane(level, 2)]
@@ -38,7 +44,9 @@ fn Plain.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i32, l
         satd
         kind
         param: param.to_i64()
-        pnew: pnew.to_i64()
+        pnew: (if usual { pnew * 3 / 4 } else { pnew }).to_i64()
+        usual
+        colours: l.geo.chroma != 0
         room
         bx: 0
         by: 0
@@ -48,6 +56,8 @@ fn Plain.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i32, l
         pred: mvu.field.Mv {}
         best: mvu.field.Mv {}
         cost: 0
+        start_price: 0
+        start_penalty: 0
     }
 }
 
@@ -123,7 +133,7 @@ fn Plain.apart<T: mvu.px.Px + std.Copy>(s: Plain, plane: u64, x: i64, y: i64) ->
     sum
 }
 fn Plain.colour<T: mvu.px.Px + std.Copy>(s: Plain, x: i64, y: i64) -> i64 needs { std.Unsafe } {
-    if s.chroma { s.apart<T>(1, x, y) + s.apart<T>(2, x, y) } else { 0 }
+    if s.colours { s.apart<T>(1, x, y) + s.apart<T>(2, x, y) } else { 0 }
 }
 
 /// The price of a vector's distance from the prediction.
@@ -157,7 +167,11 @@ fn Plain.start<T: mvu.px.Px + std.Copy>(mut s: Plain, m: mvu.field.Mv, penalty: 
     let y = m.y.to_i64()
     let sad = s.apart<T>(0, x, y) + s.colour<T>(x, y)
     let cost = sad + penalty.to_i64() * sad / 256
-    if always || cost < s.cost { s.choose(x, y, sad, cost) }
+    if always || cost < s.cost {
+        s.choose(x, y, sad, cost)
+        s.start_price = 0
+        s.start_penalty = penalty.to_i64()
+    }
 }
 fn Plain.here(s: Plain) -> (i64, i64) { (s.best.x.to_i64(), s.best.y.to_i64()) }
 
@@ -247,9 +261,44 @@ fn Plain.refine<T: mvu.px.Px + std.Copy>(mut s: Plain) needs { std.Unsafe } {
         }
         .Exhaustive => for r in 1..=s.param { s.square<T>(r, 1, at.0, at.1) }
         .Hex2 => s.hexagon<T>(s.param)
+        .Cross => {
+            let moved = false
+            for d in [(0i64, -1i64), (0, 1), (-1, 0), (1, 0)] { if s.visit<T>(at.0 + d.0, at.1 + d.1) { moved = true } }
+            if moved {
+                let to = s.here()
+                s.square<T>(1, 1, to.0, to.1)
+            }
+        }
         .UnevenMultiHexagon => s.rings<T>(s.param, at.0, at.1)
         .Horizontal => for r in 1..=s.param { for e in [-r, r] { let _ = s.visit<T>(at.0 + e, at.1) } }
         .Vertical => for r in 1..=s.param { for e in [-r, r] { let _ = s.visit<T>(at.0, at.1 + e) } }
+    }
+}
+
+/// Refines, with shortcuts by luma alone. The result then has to cost less than the start did, with the chroma of both.
+fn Plain.improve<T: mvu.px.Px + std.Copy>(mut s: Plain) needs { std.Unsafe } {
+    if !s.usual || !s.chroma { return s.refine<T>() }
+    let start = s.best
+    let limit = s.cost
+    let at = s.here()
+    // What the start costs without chroma. A neighbour's vector pays for its distance, the others for being unlikely.
+    let luma = s.apart<T>(0, at.0, at.1)
+    s.cost = s.start_price + luma + s.start_penalty * luma / 256
+    s.colours = false
+    s.refine<T>()
+    s.colours = true
+    let to = s.here()
+    let uv = s.colour<T>(to.0, to.1)
+    let cost = s.cost + uv + s.pnew * uv / 256
+    if to == at || cost >= limit { s.choose(at.0, at.1, start.sad, limit) } else { s.choose(to.0, to.1, s.best.sad + uv, cost) }
+}
+/// `lambda` with shortcuts: less by the share that chroma has in the samples.
+fn lambda_for(usual: bool, lambda: i64, l: mvu.field.Layout) -> i64 {
+    if !usual || l.geo.chroma == 0 { return lambda }
+    match l.geo.xr * l.geo.yr {
+        4 => lambda / 6 * 4
+        2 => lambda / 4 * 2
+        _ => lambda / 3
     }
 }
 
@@ -373,10 +422,12 @@ fn plain_run<T: mvu.px.Px + std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyram
             if r.global { shared = common(found) }
             found = finer(found, n.0, n.1, l.grid, pel)
         }
-        // Coarse levels are searched exhaustively, unless the search has but one dimension.
+        // Coarse levels are searched exhaustively, unless the search has but one dimension or takes shortcuts.
         let straight = r.kind == mvu.search.Kind.Horizontal || r.kind == mvu.search.Kind.Vertical
-        let s = Plain.new(cur, other, level, l, r.satd, if level == 0 || straight { r.kind } else { mvu.search.Kind.Exhaustive }, if level == 0 { r.pelsearch } else { r.param }, r.pnew, room)
-        s.whole_level<T>(mut found, r, level, k == 1, shared)
+        let usual = r.kind == mvu.search.Kind.Hex2 && r.param <= 2 && r.pelsearch <= l.geo.pel && r.trymany == 0 && l.geo.levels > 1
+        let kind = if level == 0 || straight || usual { r.kind } else { mvu.search.Kind.Exhaustive }
+        let s = Plain.new(cur, other, level, l, r.satd, if usual && level == 0 { mvu.search.Kind.Cross } else { kind }, if level == 0 { r.pelsearch } else { r.param }, r.pnew, usual, room)
+        s.whole_level<T>(mut found, mvu.search.Rules { lambda: lambda_for(usual, r.lambda, l), ..r }, level, k == 1, shared)
     }
     found.mv
 }
@@ -405,12 +456,17 @@ fn Plain.whole_block<T: mvu.px.Px + std.Copy>(mut s: Plain, mut l: mvu.search.Le
     s.pred = s.clipped(vector(l, s.bx, s.by))
 
     let zero = mvu.field.Mv {}
-    s.start<T>(zero, r.pzero, true)
+    // With shortcuts the finest level does without.
+    let tried: Vec<mvu.field.Mv> = []
+    if s.kind != mvu.search.Kind.Cross {
+        s.start<T>(zero, r.pzero, true)
+        tried.push(zero)
+    }
     if many { s.refine_apart<T>(mut kept) }
 
     // Clipped for one block it stays so for the next ones.
     global = s.clipped(global)
-    s.start<T>(global, if r.global { r.pglobal } else { r.pzero }, many)
+    s.start<T>(global, if r.global { r.pglobal } else { r.pzero }, many || tried.is_empty())
     if many { s.refine_apart<T>(mut kept) }
 
     let near = s.neighbours(l, dir)
@@ -422,12 +478,16 @@ fn Plain.whole_block<T: mvu.px.Px + std.Copy>(mut s: Plain, mut l: mvu.search.Le
     if many { s.refine_apart<T>(mut kept) }
 
     // A vector that was tried before gets no second chance, although its penalty may have been higher.
-    let tried: Vec<mvu.field.Mv> = [zero, global, s.pred]
+    tried.push(global)
+    tried.push(s.pred)
     for m in near {
         if tried.any({ t => t.x == m.x && t.y == m.y }) { continue }
         tried.push(m)
         if many { s.cost = huge + 1 }
-        let _ = s.attempt<T>(m.x.to_i64(), m.y.to_i64(), 0)
+        if s.attempt<T>(m.x.to_i64(), m.y.to_i64(), 0) {
+            s.start_price = s.far(m.x.to_i64(), m.y.to_i64())
+            s.start_penalty = 0
+        }
         if many { s.refine_apart<T>(mut kept) }
     }
     if many {
@@ -435,7 +495,7 @@ fn Plain.whole_block<T: mvu.px.Px + std.Copy>(mut s: Plain, mut l: mvu.search.Le
         if kept.1 <= huge { s.best = kept.0 }
         s.cost = kept.1
     } else {
-        s.refine<T>()
+        s.improve<T>()
     }
 
     // A bad match, by a measure that rises with their number, is worth a wide search around zero; not in the first two blocks.
@@ -471,7 +531,7 @@ fn in_pel(v: i32, from: i32, to: i32) -> i32 {
 fn plain_redo<T: mvu.px.Px + std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, old: mvu.field.Field, l: mvu.field.Layout, r: mvu.search.Again) -> Vec<mvu.field.Mv> needs { std.Unsafe, mvu.vs.Libc } {
     let room = mvu.vs.Libc.malloc((l.grid.bx * l.grid.by).to_u64() * 4)
     defer mvu.vs.Libc.free(room)
-    let s = Plain.new(cur, other, 0, l, r.satd, r.kind, r.param, r.pnew, room)
+    let s = Plain.new(cur, other, 0, l, r.satd, r.kind, r.param, r.pnew, false, room)
     let pel = s.cur[0].pel
     let out: Vec<mvu.field.Mv> = []
     for by in 0..l.ny {
@@ -481,7 +541,7 @@ fn plain_redo<T: mvu.px.Px + std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyra
             let m = if r.smooth { old.between(old.column(l, bx), old.row(l, by)) } else { old.nearest(old.column(l, bx), old.row(l, by)) }
             s.pred = s.clipped(mvu.field.Mv { x: in_pel(m.x, old.layout.geo.pel, pel), y: in_pel(m.y, old.layout.geo.pel, pel) })
             s.start<T>(s.pred, 0, true)
-            if s.best.sad > r.limit { s.refine<T>() }
+            if s.best.sad > r.limit { s.improve<T>() }
             out.push(s.best)
         }
     }

@@ -1,8 +1,9 @@
 /// The block matching search: a reference block for every block, found level by level from coarse to fine.
 namespace mvu.search
 
+/// `Cross` is not for the user to choose: the usual search takes it instead of `Hex2`.
 @derive(Copy, Eq)
-pub enum Kind { Logarithmic, Exhaustive, Hex2, UnevenMultiHexagon, Horizontal, Vertical }
+pub enum Kind { Logarithmic, Exhaustive, Hex2, UnevenMultiHexagon, Horizontal, Vertical, Cross }
 
 pub fn kind_of(n: i32) -> Kind fails { mvu.vs.Bad } {
     match n {
@@ -43,6 +44,7 @@ pub struct Search {
     cur: [mvu.pyramid.Plane; 3]
     other: [mvu.pyramid.Plane; 3]
     grid: mvu.pyramid.Grid
+    /// Whether chroma counts. The usual search does without while it refines a vector.
     chroma: bool
     satd: bool
     /// Logarithms of pel and of the chroma subsampling.
@@ -53,6 +55,8 @@ pub struct Search {
     param: i32
     /// Penalty for a new candidate, in 1 / 256 of its SAD.
     pnew: i64
+    /// Whether this is the usual search, which takes shortcuts.
+    usual: bool
 
     /// For luma and for the first chroma plane: the size of a block, the top left one with its place in the other frame, and
     /// the way to the next one across and down in both frames, in bytes.
@@ -89,9 +93,12 @@ pub struct Search {
     /// The part of the best vector's SAD that comes from chroma, and the SAD with all penalties.
     tint: i64
     cost: i64
+    /// What the vector to start from costs in luma alone.
+    luma_cost: i64
     /// The luma SADs of the vectors of `AROUND` that `look_around` looked at.
     lumas: [i64; 16]
-    /// If `tinted`, the SADs of the nine chroma vectors, too, that in the middle last.
+    /// If `tinted`, the SADs of the nine chroma vectors, too, that in the middle last. Where chroma does not count they are
+    /// all zero.
     tinted: bool
     tints: [i64; 16]
     /// Vectors that wait to be judged together, and their luma SADs.
@@ -100,7 +107,7 @@ pub struct Search {
 }
 
 @overflow(wrap)
-pub fn Search.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i32, grid: mvu.pyramid.Grid, chroma: bool, satd: bool, kind: Kind, param: i32, pnew: i32) -> Search
+pub fn Search.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i32, grid: mvu.pyramid.Grid, chroma: bool, satd: bool, kind: Kind, param: i32, pnew: i32, usual: bool) -> Search
     requires level >= 0
 {
     let none = mvu.field.Mv {}
@@ -115,7 +122,9 @@ pub fn Search.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i
         lyr: if chroma { mvu.pyramid.log2(cur.geo.yr) } else { 0 }
         kind
         param
-        pnew: pnew.to_i64()
+        // A shorter search finds fewer blocks that only look alike, so it needs less of a penalty against them.
+        pnew: (if usual { 3 * pnew / 4 } else { pnew }).to_i64()
+        usual
         size: [(0, 0); 2]
         first: [NOWHERE; 2]
         across: [0; 2]
@@ -137,6 +146,7 @@ pub fn Search.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i
         best: none
         tint: 0
         cost: 0
+        luma_cost: 0
         lumas: [0; 16]
         tinted: false
         tints: [0; 16]
@@ -324,14 +334,13 @@ fn Search.start<T: std.Copy>(mut s: Search, m: mvu.field.Mv, price: i64) needs {
     s.best = mvu.field.Mv { sad, ..m }
     s.cost = sad + ((price * sad) >> 8)
 }
-/// Makes the cheapest of these vectors the best one: zero, `common` and the prediction, each with a price of its own, and
+/// Makes the cheapest of these vectors the best one: `first`, `common` and the prediction, each with a price of its own, and
 /// those in `near`, for which the distance counts. Among equals the first wins.
 ///
 /// They are too different to tell beforehand which will win, so that it costs less to look at all of each than to guess.
 @inline(never) @overflow(wrap)
-fn Search.open<T: std.Copy>(mut s: Search, common: mvu.field.Mv, near: [mvu.field.Mv; 4], pzero: i64, pglobal: i64) needs { std.Unsafe } {
-    // The zero vector is there already.
-    let t = Tries { v: [0; 8], n: 1 }
+fn Search.open<T: std.Copy>(mut s: Search, first: mvu.field.Mv, pfirst: i64, common: mvu.field.Mv, pglobal: i64, near: [mvu.field.Mv; 4]) needs { std.Unsafe } {
+    let t = Tries { v: [mvu.field.packed(first.x, first.y); 8], n: 1 }
     let second = t.add(common.x, common.y, 1)
     let third = t.add(s.pred.x, s.pred.y, 2)
     let rest = t.n
@@ -351,23 +360,27 @@ fn Search.open<T: std.Copy>(mut s: Search, common: mvu.field.Mv, near: [mvu.fiel
     if s.chroma { s.colours<T>(0, tones, n, mut tints) }
 
     let low = 0u64
+    let price = pfirst
     let sad = sads[0] + tints[0]
-    let cost = sad + ((pzero * sad) >> 8)
+    let cost = sad + ((pfirst * sad) >> 8)
     sad = sads[second & 1] + tints[second & 1]
     let c = sad + ((pglobal * sad) >> 8)
     if c < cost {
         low = second
+        price = pglobal
         cost = c
     }
     c = sads[third & 3] + tints[third & 3]
     if c < cost {
         low = third
+        price = 0
         cost = c
     }
     for i in 0..n {
         c = if i >= rest { s.toll(t.at(i)) + sads[i & 15] + tints[i & 15] } else { std.i64.MAX }
         if c < cost {
             low = i
+            price = 0
             cost = c
         }
     }
@@ -375,6 +388,7 @@ fn Search.open<T: std.Copy>(mut s: Search, common: mvu.field.Mv, near: [mvu.fiel
     s.tint = tints[low & 15]
     s.best = mvu.field.Mv { x, y, sad: sads[low & 15] + s.tint }
     s.cost = cost
+    s.luma_cost = cost - s.tint - ((price * s.best.sad) >> 8) + ((price * sads[low & 15]) >> 8)
 }
 
 /// Has a vector tried if it is allowed, together with the next ones: when there are enough, or by `settle`.
@@ -441,7 +455,7 @@ fn Search.look_around<T: std.Copy>(mut s: Search, set: u64, n: u64, x: i32, y: i
     let least = std.i64.MAX
     for i in 0..n { least = std.num.min(least, s.lumas[i]) }
     if s.beaten(least, s.pnew, 0) { return false }
-    if !s.quarter { return true }
+    if !s.quarter || !s.chroma { return true }
     if !s.tinted { s.tint_around<T>(x, y) }
     let cells = s.cells[side(y)][side(x)][set]
     least = std.i64.MAX
@@ -453,6 +467,8 @@ fn Search.look_around<T: std.Copy>(mut s: Search, set: u64, n: u64, x: i32, y: i
 fn Search.look_wide<T: std.Copy>(mut s: Search, x: i32, y: i32) -> bool needs { std.Unsafe } { s.look_around<T>(WIDE, 14, x, y) }
 @inline(never)
 fn Search.look_near<T: std.Copy>(mut s: Search, x: i32, y: i32) -> bool needs { std.Unsafe } { s.look_around<T>(NEAR, 8, x, y) }
+@inline(never)
+fn Search.look_cross<T: std.Copy>(mut s: Search, x: i32, y: i32) -> bool needs { std.Unsafe } { s.look_around<T>(NEAR, 4, x, y) }
 @inline(never)
 fn Search.look_far<T: std.Copy>(mut s: Search, x: i32, y: i32) -> bool needs { std.Unsafe } { s.look_around<T>(FAR, 16, x, y) }
 /// Finds the SADs of the nine chroma vectors around that of the best one, which `x`, `y` is.
@@ -476,7 +492,8 @@ fn Search.judge_around<T: std.Copy>(mut s: Search, set: u64, from: u64, to: u64,
         if s.tinted {
             let uv = s.tints[(cells[i & 15] & 15).to_u64()]
             let cost = s.toll(at) + sad + ((s.pnew * sad) >> 8) + uv + ((s.pnew * uv) >> 8)
-            if cost < s.cost {
+            // At the border, where chroma counts for nothing, some were not looked at.
+            if cost < s.cost && s.allows(at.0, at.1) {
                 s.best = mvu.field.Mv { x: at.0, y: at.1, sad: sad + uv }
                 s.tint = uv
                 s.cost = cost
@@ -577,7 +594,7 @@ fn Search.square<T: std.Copy>(mut s: Search, r: i32, step: i32, x: i32, y: i32) 
 fn Search.hexagon<T: std.Copy>(mut s: Search, range: i32) needs { std.Unsafe } {
     let x = s.best.x
     let y = s.best.y
-    s.tinted = false
+    s.tinted = !s.chroma
     // Both at once, since the first centre mostly stays the best.
     if !(if range > 1 { s.look_wide<T>(x, y) } else { s.look_near<T>(x, y) }) { return }
     if range > 1 {
@@ -596,7 +613,7 @@ fn Search.hexagon<T: std.Copy>(mut s: Search, range: i32) needs { std.Unsafe } {
         }
         x = s.best.x
         y = s.best.y
-        s.tinted = false
+        s.tinted = !s.chroma
         if !s.look_near<T>(x, y) { return }
     }
     s.judge_around<T>(NEAR, 0, 8, x, y)
@@ -641,12 +658,17 @@ fn Search.refine<T: std.Copy>(mut s: Search) needs { std.Unsafe } {
             }
         }
         .Exhaustive => {
-            s.tinted = false
+            s.tinted = !s.chroma
             if s.look_near<T>(x, y) { s.judge_around<T>(NEAR, 0, 8, x, y) }
             if s.param > 1 && s.look_far<T>(x, y) { s.judge_around<T>(FAR, 0, 16, x, y) }
             for r in 3i32..=s.param { s.square<T>(r, 1, x, y) }
         }
         .Hex2 => s.hexagon<T>(s.param)
+        .Cross => {
+            s.tinted = !s.chroma
+            if s.look_cross<T>(x, y) { s.judge_around<T>(NEAR, 0, 4, x, y) }
+            if s.best.x != x || s.best.y != y { s.hexagon<T>(1) }
+        }
         .UnevenMultiHexagon => s.rings<T>(s.param, x, y)
         .Horizontal => for r in 1i32..=s.param {
             s.visit<T>(x - r, y)
@@ -658,6 +680,30 @@ fn Search.refine<T: std.Copy>(mut s: Search) needs { std.Unsafe } {
         }
     }
     s.settle<T>(s.pnew)
+}
+
+/// Refines by luma alone, which takes half the time: chroma has its say about the start, and about whether the result is
+/// better than that.
+@overflow(wrap)
+fn Search.refine_by_luma<T: std.Copy>(mut s: Search) needs { std.Unsafe } {
+    if !s.chroma { return s.refine<T>() }
+    let start = s.best
+    let tint = s.tint
+    let limit = s.cost
+    s.chroma = false
+    s.tints = [0; 16]
+    s.cost = s.luma_cost
+    s.refine<T>()
+    s.chroma = true
+    if s.best.x != start.x || s.best.y != start.y {
+        s.tint = s.colour<T>(s.best.x, s.best.y)
+        s.best.sad += s.tint
+        s.cost += s.tint + ((s.pnew * s.tint) >> 8)
+        if s.cost < limit { return }
+    }
+    s.best = start
+    s.tint = tint
+    s.cost = limit
 }
 
 /// The arguments of `Analyse`, scaled to block size and bit depth.
@@ -683,6 +729,15 @@ pub struct Rules {
     pub depth: i64
 }
 
+/// Whether nobody asked for more than the usual search, and coarser levels predict the vectors of the finest. All others
+/// find what the original finds.
+fn Rules.usual(r: Rules, g: mvu.pyramid.Geometry) -> bool { r.kind == Kind.Hex2 && r.param <= 2 && r.pelsearch <= g.pel && r.trymany == 0 && g.levels > 1 }
+/// `lambda` for the usual search. It weighs distances against luma alone, so it shrinks by the share of chroma in a SAD.
+fn by_luma(lambda: i64, g: mvu.pyramid.Geometry) -> i64 {
+    let n = (g.xr * g.yr).to_i64()
+    if g.chroma != 0 { lambda / (n + 2) * n } else { lambda }
+}
+
 /// The vectors of one level. Before its search they hold the predictions from the level above.
 struct Level {
     mv: Vec<mvu.field.Mv>
@@ -700,6 +755,8 @@ pub fn run<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, l:
     let zero = mvu.field.Mv {}
     let found = Level { mv: Vec.filled((n.0 * n.1).to_u64(), zero), nx: n.0, ny: n.1 }
     let global = zero
+    let usual = r.usual(l.geo)
+    let rules = Rules { lambda: if usual { by_luma(r.lambda, l.geo) } else { r.lambda }, ..r }
     for k in 0..l.geo.levels {
         let level = top - k
         if k > 0 {
@@ -709,9 +766,9 @@ pub fn run<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, l:
             found = found.predict(m.0, m.1, l.grid, log)
         }
         let straight = r.kind == Kind.Horizontal || r.kind == Kind.Vertical
-        let kind = if level == 0 || straight { r.kind } else { Kind.Exhaustive }
-        let s = Search.new(cur, other, level, l.grid, l.geo.chroma != 0, r.satd, kind, if level == 0 { r.pelsearch } else { r.param }, r.pnew)
-        s.search_level<T>(mut found, r, level, k == 0, global)
+        let kind = if usual { if level == 0 { Kind.Cross } else { Kind.Hex2 } } else { if level == 0 || straight { r.kind } else { Kind.Exhaustive } }
+        let s = Search.new(cur, other, level, l.grid, l.geo.chroma != 0, r.satd, kind, if level == 0 { r.pelsearch } else { r.param }, r.pnew, usual)
+        s.search_level<T>(mut found, rules, level, k == 0, global)
     }
     found.mv
 }
@@ -967,8 +1024,9 @@ fn Search.search_block<T: std.Copy>(mut s: Search, mut l: Level, r: Rules, bx: i
         }
         s.cost = top.cost
     } else {
-        s.open<T>(global, near, pzero, pglobal)
-        s.refine<T>()
+        // The usual search leaves zero to the coarser levels, where it is as good.
+        if s.kind == Kind.Cross { s.open<T>(global, pglobal, global, pglobal, near) } else { s.open<T>(none, pzero, global, pglobal, near) }
+        if s.usual { s.refine_by_luma<T>() } else { s.refine<T>() }
     }
 
     let found = s.best.sad
@@ -1009,7 +1067,7 @@ pub fn redo<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, o
     requires old.mv.len() == (old.layout.nx * old.layout.ny).to_u64()
     ensures { r => r.len() == (l.nx * l.ny).to_u64() }
 {
-    let s = Search.new(cur, other, 0, l.grid, l.geo.chroma != 0, r.satd, r.kind, r.param, r.pnew)
+    let s = Search.new(cur, other, 0, l.grid, l.geo.chroma != 0, r.satd, r.kind, r.param, r.pnew, false)
     s.measure(l.nx, l.ny, l.geo.hpad, l.geo.vpad)
     let from = mvu.pyramid.log2(old.layout.geo.pel)
     let base = r.lambda / (1i64 << (2 * s.log).to_i64())
