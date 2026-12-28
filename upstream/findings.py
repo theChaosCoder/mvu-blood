@@ -125,6 +125,8 @@ def n10():
     print("    a vector clip that fails:", error(lambda: X.SCDetection(c, bad))[:90])
     print("    a plain clip as vectors: ", error(lambda: X.SADMask(c)))
     print("    a plain clip as vectors: ", error(lambda: X.Recalculate(X.Super(c, blksize=8, overlap=0), c)))
+    gray = X.Super(c.resize.Point(format=vs.YUV420P8), blksize=8, overlap=4).std.ShufflePlanes(0, vs.GRAY)
+    print("    gray, overlap 1:         ", error(lambda: X.Analyse(gray, overlap=1)))
     limits()
 
 
@@ -337,6 +339,17 @@ def n31():
     "AnalyseMany multiplies the distance without a check"
     s = X.Super(clip([noise(64, 64)] * 2), blksize=8, overlap=0)
     for delta in (2**29, 2**30): print(f"    radius=4, delta=2^{delta.bit_length() - 1}:", error(lambda: X.AnalyseMany(s, radius=4, delta=delta)))
+
+
+def n32():
+    "Degrain returns a frame that nothing was written to if the vector clip has no blocks"
+    c = core.std.BlankClip(width=96, height=8, format=vs.GRAY8, length=3, color=200)
+    s = X.Super(c, blksize=8, overlap=0)
+    v = [X.Recalculate(s, X.Analyse(s, delta=d), blksize=16, overlap=8) for d in (1, -1)]
+    print("    blocks:", *(v[0].get_frame(1).props[P + "AnalysisNBlk" + k] for k in "XY"))
+    for f, make in (("Compensate", lambda: X.Compensate(c, s, v[0])), ("Degrain1", lambda: X.Degrain1(c, s, v))):
+        e = error(make)
+        print(f"    a picture of value 200 after {f}:", f"{luma(make(), 1).min()} to {luma(make(), 1).max()}" if e == "accepted" else e)
 
 
 if "--alone" in sys.argv: globals()[sys.argv[-1]]()

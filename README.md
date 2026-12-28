@@ -41,15 +41,18 @@ blood build mvutensils_blood --emit cdylib --opt 3 -o build/mvub.so
 For 8 to 16 bits the results are the same bit for bit, and so are the error messages. Exceptions:
 
 - The motion search finds other vectors by default: see [Deviations](#deviations).
-- `Super` replaces the planes of an earlier `Super` instead of storing its own behind them.
+- `Super` replaces the planes of an earlier `Super` instead of storing its own behind them. Chroma levels that shrink to nothing
+  on tiny clips are filled with 0 and not left as the memory was; no filter reads them.
 - The vertical sub-pel filter stays within planes of fewer than 6 rows.
 - `Analyse` stays within the chroma planes also with `pad=2`, where some coarse levels of subsampled clips are smaller than its
   search allows for.
 - Super clips without padding are refused. `Super` makes none.
 - `Degrain` does not copy planes that it does not process.
 - `Degrain`, `Compensate` and the flow filters refuse vector clips whose blocks do not cover the picture. The first two also
-  refuse blocks outside of the super clip, the flow filters blocks of an odd size on a subsampled one. None of `Analyse` or
-  `Recalculate` is like that.
+  refuse blocks outside of the super clip, the flow filters blocks of an odd size on a subsampled one. No clip of `Analyse` or
+  `Recalculate` is like that. But `Recalculate` makes clips without any block of pictures no larger than the overlap. `Degrain`
+  refuses those, where the original returns a picture that it never wrote.
+- `FlowInter` asks for the second frame only if it blends.
 - `FlowFPS` refuses frame rates whose product does not fit in 64 bits. The original crashes there, or counts wrong.
 - `FlowInter` and `FlowFPS` treat a `delta` close to 2^31 like any other that leads beyond the end of the clip.
 - An unreadable vector clip is reported as a vector clip, not as a super clip.
@@ -61,54 +64,66 @@ Oddities of the original are kept. [UPSTREAM-FINDINGS.md](UPSTREAM-FINDINGS.md) 
 
 ## Deviations
 
-With its default arguments the motion search takes shortcuts, and many vectors come out a little different from the original's.
-This concerns `Analyse` and `AnalyseMany` with `search=2`, `searchparam` up to 2, `pelsearch` up to `pel`, without `trymany` and
-with more than one level. Any other search, such as `search=1`, finds the original's vectors bit for bit, and so does
-`Recalculate`. A SAD is always the true one of its vector, chroma included, and what the other filters make of a vector clip
-does not change.
+With its default arguments the motion search takes shortcuts, and about half of the vectors are not the original's, a quarter by
+more than a pixel. They match about as well, as the table below shows.
+
+This concerns `Analyse` and `AnalyseMany` with `search=2`, `searchparam` up to 2, `pelsearch` up to `pel`, blocks of at least 64
+pixels, more than one level, and neither `trymany` nor a negative `lsad`. Any other search, such as `search=1`, finds the
+original's vectors bit for bit, and so does `Recalculate`. A SAD is always the true one of its vector, chroma included, and what
+the other filters make of a vector clip does not change. Within these bounds `pelsearch` makes no difference; more than `pel`
+gives the original's wider search. Blocks of 4x4 and 8x4 would lose 1 to 3 % in SAD.
 
 - Vectors are refined by luma alone. Chroma has its say about the vector to start from, and about whether the refined one is
-  better. `mvlambda` shrinks by the share of chroma, since it is weighed against luma alone.
-- Coarser levels try a hexagon and the 8 vectors around its best one instead of all 24 up to 2 pixels away. The finest level
+  better. `mvlambda` shrinks by the share of chroma, since it is weighed against luma alone; it stays that small for the choice
+  of the start and for the wide search after a bad match, where chroma counts.
+- Coarser levels try a hexagon and the 8 vectors around its best one instead of all up to 2 pixels away. The finest level
   tries the 4 next to the start, and only if one of them is better the 8 around it.
-- The finest level does not try the zero vector again, which the coarser ones did.
+- The finest level does not try the zero vector for its own sake, since the coarser ones did, unless `globalmv` is off.
 - `pnew` counts three quarters: a shorter search finds fewer blocks that only look alike.
 
-The search on six 1080p clips with noise added, `AnalyseMany` with radius 2: mean SAD of all vectors against the original's, and
-after the original's `Degrain` with either the change in PSNR against the clean clip, in dB:
+Measured with `bench/quality.py` on the first 7 frames of six 1080p clips (blue_sky, crowd_run, ducks_take_off, old_town_cross,
+park_joy, pedestrian_area), 4:2:0 with 8 bits, with noise added, `pel=2`: `AnalyseMany` with radius 2, then `Degrain` with
+`thsad=600` and `thscd1=1200`. Mean SAD of all vectors against the original's, and the change in PSNR against the clean clip in
+dB. "Others" is the share of vectors that are not the original's, "far" that of those off by more than a pixel. Other formats,
+SATD and other values of `pel` were not measured this way.
 
-| Grid | Noise | SAD | Y | U | V | Worst clip and plane |
-|---|---|---|---|---|---|---|
-| 16/8 | 1 | -0.51 % | +0.009 | -0.016 | -0.016 | -0.035 |
-| 16/8 | 3 | -0.43 % | +0.014 | -0.005 | +0.001 | -0.030 |
-| 16/8 | 8 | -0.35 % | +0.033 | +0.035 | +0.035 | +0.009 |
-| 8/4 | 1 | -0.03 % | +0.009 | -0.026 | -0.021 | -0.062 |
-| 8/4 | 3 | +0.05 % | +0.009 | -0.004 | +0.004 | -0.022 |
-| 8/4 | 8 | +0.14 % | -0.017 | -0.005 | -0.005 | -0.029 |
+| Grid | Noise | SAD | Y | U | V | Worst clip and plane | Others | Far |
+|---|---|---|---|---|---|---|---|---|
+| 16/8 | 1 | -0.51 % | +0.009 | -0.016 | -0.016 | -0.035 | 40 % | 17 % |
+| 16/8 | 3 | -0.43 % | +0.014 | -0.005 | +0.002 | -0.030 | 44 % | 21 % |
+| 16/8 | 8 | -0.35 % | +0.033 | +0.035 | +0.035 | +0.009 | 51 % | 27 % |
+| 8/4 | 1 | -0.03 % | +0.009 | -0.026 | -0.021 | -0.062 | 46 % | 22 % |
+| 8/4 | 3 | +0.05 % | +0.009 | -0.004 | +0.004 | -0.022 | 50 % | 26 % |
+| 8/4 | 8 | +0.14 % | -0.017 | -0.005 | -0.005 | -0.029 | 59 % | 32 % |
 
 The chroma of clips with hardly any noise is where the search by luma alone loses most.
 
-A frame of `Analyse` with `blksize=16`, `overlap=8` on park_joy, 1080p, 8 bits, takes 50 million cycles where the original
-takes 96 and the exact search of `main` 73: 191 % and 131 % of the original's speed. The machine was busy with other work.
-The table under [Speed](#speed) is that of `main`.
+On a real video, 1080p with 8 bits, the pictures of `Degrain` came out 53 to 54 dB from the original's, at default arguments.
+Those of `Compensate`, `FlowFPS` and `FlowBlur`, which show single blocks as they are, were 40 to 42 dB from it, with samples
+that differ by up to 172.
+
+On two of the clips above `Analyse` runs at 199 % (park_joy) and 194 % (old_town_cross) of the original's speed, that of `main`
+at 146 % and 142 %. More under [Speed](#speed).
 
 ## Tests
 
 ```sh
 blood check && blood lint && blood test --release
-tests/run.sh $PWD/build/mvub.so super,analyse,recalculate,degrain,compensate,masks,scdetection,flow,flowinter,flowfps,flowblur,harsh --near
+PYTHON=path/to/venv/bin/python tests/run.sh $PWD/build/mvub.so super,analyse,recalculate,degrain,compensate,masks,scdetection,flow,flowinter,flowfps,flowblur,harsh --near
 ```
 
-- `tests/compare.py` runs both plugins side by side, about 2700 cases in each of ten formats, and compares every pixel,
+- `tests/compare.py` runs both plugins side by side, about 2800 cases in each of ten formats, and compares every pixel,
   property and error message. It needs Python with VapourSynth, numpy and the original (`pip install vapoursynth-mvutensils`).
   `--near` allows other vectors where the usual search has shortcuts, and nowhere else. The original then measures them: it must
-  come to the same SADs, and these must not be much higher than those of its own vectors.
+  come to the same SADs, and these must not be much higher than those of its own vectors. On the pictures of extreme contrast
+  only the first is asked for.
 - `blood test` does not know the original. It checks the vector kernels against plain formulas on random blocks, and
   properties that must hold in any case: the weights of overlapping blocks add up at every pixel, those of `Degrain` to 256,
   and no vector that passes the validation leads out of the padded planes. The first and the last go through every block size.
   Whatever the kernels read or write there lies between two pages of memory that nobody may touch.
 - Where there are few enough cases, the tests try all of them: all pairs of samples for SAD, every share of a vector, the place
-  every vector leads to, the divisions of `FlowBlur`, and the time of every new frame of three hours at all usual frame rates.
+  every vector leads to, the divisions of `FlowBlur`, and the times of the first 260,000 new frames, three hours of film, at all
+  usual frame rates.
 - Functions that run once a frame, plane or row state what they need and promise (`requires`, `ensures`), also in the finished
   plugin. A broken promise becomes an error of that frame, "internal error, please report it", and not a wrong picture.
 - `tests/search_tests.blood` holds the motion search against `tests/plain_search.blood`, which takes the same decisions one
@@ -118,27 +133,48 @@ tests/run.sh $PWD/build/mvub.so super,analyse,recalculate,degrain,compensate,mas
 
 ## Speed
 
-Frames per second, original / port, 1920x1080, `blksize=16`, `overlap=8` unless stated:
+Frames per second, original / port, 1920x1080, `blksize=16`, `overlap=8` unless stated, on a synthetic picture:
 
 | Filter | 8 bits | 16 bits | float | 8 bits, 4 threads |
 |---|---|---|---|---|
-| `Super`, pel 2 | 112 / 81.2 (73 %) | 93.1 / 76.4 (82 %) | 96.0 / 110 (114 %) | 448 / 264 (59 %) |
-| `Super`, pel 1, one level | 640 / 582 (91 %) | 481 / 546 (114 %) | 423 / 408 (96 %) | 1355 / 1312 (97 %) |
-| `Analyse` | 38.1 / 44.8 (118 %) | 25.7 / 32.2 (125 %) | 18.5 / 23.7 (128 %) | 128 / 166 (129 %) |
-| `Analyse`, 8/4, SATD | 11.0 / 11.3 (103 %) | 10.5 / 9.6 (91 %) | 3.7 / 7.4 (199 %) | 35.5 / 42.0 (118 %) |
-| `Recalculate`, 8/4 | 28.2 / 36.4 (129 %) | 23.5 / 25.8 (110 %) | 16.4 / 24.0 (146 %) | 77.8 / 110 (142 %) |
-| `Degrain1` | 123 / 129 (105 %) | 82.1 / 97.6 (119 %) | 84.9 / 88.2 (104 %) | 407 / 449 (110 %) |
-| `Degrain2` | 77.2 / 92.1 (119 %) | 64.7 / 65.1 (101 %) | 56.4 / 61.0 (108 %) | 228 / 318 (139 %) |
-| `Compensate` | 233 / 213 (92 %) | 184 / 184 (100 %) | 157 / 201 (128 %) | 690 / 656 (95 %) |
-| `SADMask` | 352 / 386 (110 %) | 351 / 411 (117 %) | 333 / 530 (159 %) | 964 / 1064 (110 %) |
-| `SCDetection` | 840 / 928 (110 %) | 887 / 977 (110 %) | 1011 / 1071 (106 %) | 2140 / 1864 (87 %) |
-| `Super` + `AnalyseMany` + `Degrain2` | 8.9 / 12.0 (134 %) | 5.6 / 6.9 (123 %) | 4.2 / 5.7 (135 %) | 28.2 / 33.5 (119 %) |
+| `Super`, pel 2 | 667 / 740 (111 %) | 532 / 464 (87 %) | 316 / 280 (89 %) | 1497 / 1596 (107 %) |
+| `Super`, pel 1, one level | 2777 / 2625 (95 %) | 2076 / 2124 (102 %) | 1185 / 1224 (103 %) | 3966 / 4293 (108 %) |
+| `Analyse` | 133 / 218 (164 %) | 91.5 / 160 (175 %) | 59.0 / 120 (203 %) | 423 / 663 (157 %) |
+| `Analyse`, 8/4, SATD | 39.9 / 69.3 (174 %) | 36.2 / 52.7 (145 %) | 19.5 / 41.6 (214 %) | 129 / 219 (169 %) |
+| `Recalculate`, 8/4 | 86.0 / 164 (191 %) | 72.5 / 124 (170 %) | 65.1 / 98.3 (151 %) | 270 / 483 (179 %) |
+| `Degrain1` | 401 / 469 (117 %) | 324 / 326 (101 %) | 305 / 300 (98 %) | 1317 / 1496 (114 %) |
+| `Degrain2` | 314 / 353 (112 %) | 231 / 245 (106 %) | 187 / 192 (103 %) | 1015 / 1156 (114 %) |
+| `Compensate` | 946 / 910 (96 %) | 701 / 688 (98 %) | 605 / 575 (95 %) | 2106 / 2057 (98 %) |
+| `Flow` | 514 / 851 (166 %) | 343 / 775 (226 %) | 248 / 662 (267 %) | 1315 / 2134 (162 %) |
+| `FlowBlur` | 44.0 / 419 (953 %) | 40.8 / 325 (798 %) | 27.2 / 367 (1347 %) | 117 / 1033 (881 %) |
+| `FlowInter` | 164 / 201 (123 %) | 129 / 181 (141 %) | 97.4 / 169 (174 %) | 436 / 544 (125 %) |
+| `FlowFPS` | 202 / 260 (129 %) | 161 / 238 (148 %) | 126 / 220 (174 %) | 622 / 777 (125 %) |
+| `SADMask` | 1646 / 1985 (121 %) | 1746 / 1979 (113 %) | 1576 / 1978 (126 %) | 4553 / 5911 (130 %) |
+| `SCDetection` | 3503 / 3698 (106 %) | 3628 / 3776 (104 %) | 3576 / 3860 (108 %) | 8859 / 8853 (100 %) |
+| `Super` + `AnalyseMany` + `Degrain2` | 34.5 / 51.8 (150 %) | 22.5 / 37.1 (165 %) | 14.6 / 26.1 (178 %) | 103 / 159 (153 %) |
 
-Measured on 4 virtual cores of an AMD EPYC 7543, one thread unless stated, both plugins in turn, the best of 3 rounds. The
-machine is shared: single values are off by up to 15 %.
+The search, `Recalculate` and the last row are those of this branch. The other filters were measured on `main` and are the same.
 
-`bench/versus.py build/mvub.so` repeats this. It runs on a synthetic picture; `--clip FILE.y4m` takes a real one.
-`bench/quality.py` denoises real clips with both plugins and compares the pictures.
+The same on a real video, 1080p with 8 bits, each row with all it takes from `Super` on:
+
+| Chain | 1 thread | 12 threads |
+|---|---|---|
+| `Degrain`, radius 1 | 46.3 / 71.4 (154 %) | 299 / 405 (135 %) |
+| `Degrain`, radius 2 | 23.5 / 38.1 (162 %) | 167 / 246 (147 %) |
+| `Degrain`, radius 3 | 15.8 / 25.4 (161 %) | 111 / 164 (148 %) |
+| `Degrain`, radius 2, 8/4 | 7.4 / 11.7 (158 %) | 54.0 / 83.6 (155 %) |
+| `Degrain`, radius 2, `Recalculate` to 8/4 | 13.7 / 20.7 (151 %) | 94.2 / 123 (131 %) |
+| `Compensate` | 103 / 143 (139 %) | 489 / 634 (130 %) |
+| `FlowFPS` to twice the rate | 74.1 / 95.7 (129 %) | 469 / 593 (126 %) |
+| `FlowBlur` | 32.6 / 50.7 (156 %) | 205 / 305 (149 %) |
+
+Measured on an AMD Ryzen 5 9600X, 6 cores with 12 threads, one thread unless stated, both plugins in turn, the best of 3 rounds.
+The original was built from source with clang 23 and uses AVX-512 there, the port AVX2.
+
+`bench/versus.py build/mvub.so --rounds 3` repeats the first column, `--fmt` and `--threads` give the others. It runs on a
+synthetic picture; `--clip FILE.y4m` takes a real one.
+`bench/quality.py` denoises real clips with both plugins and compares the pictures. `bench/video.py VIDEO port=build/mvub.so`
+compares the results on any video, and the speed; it needs `pip install vapoursynth-bestsource`.
 
 Blood's `std.simd` has no `vpsadbw`, the instruction for sums of absolute differences. `block.blood` writes them in a form
 that LLVM 19 turns into it. Another version of LLVM may not, which would show only in the speed.

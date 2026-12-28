@@ -9,7 +9,8 @@ Everything marked *shown* can be repeated with the original plugin alone:
 python upstream/findings.py [numbers]
 ```
 
-Number 6 has a program of its own, `upstream/wiener.cpp`. The rest was read in the source and is marked so.
+Number 6 has a program of its own, `upstream/wiener.cpp`. Numbers 16, 18, 28 and 29 are shown by the comparison with the port,
+the last two on a CPU with AVX-512 only. The rest was read in the source and is marked so.
 
 The port reproduces the original's results, oddities included, unless the last line of an entry says otherwise.
 
@@ -78,8 +79,8 @@ take them as valid. `ExportFrameData` should delete `AnalysisVectors` and `Analy
 `SuperPyramid.cpp:373`, `VerticalWiener`, default `sharp=2`
 
 The loops over the first two, the next three and the last row run whatever the height is, so 6 rows are written always. For
-2 rows that is 4 rows too many, and as many are read. Such planes come from tiny clips with little padding, for example the
-chroma of a 4 rows high 4:2:0 clip with `blksize=4` and `pad=0`. In the last sub-pel plane the rows lie past the end of the
+4 rows that is 2 rows too many, and as many are read. Such planes come from tiny clips with little padding, for example the
+chroma of a 4 rows high 4:2:0 clip with `blksize=4` and `pad=2`. In the last sub-pel plane the rows lie past the end of the
 frame. `VerticalBicubic` (`sharp=1`, `:495`) has the same flaw with fewer than 4 rows (read).
 
 *The port stays within the plane.*
@@ -113,9 +114,9 @@ A pixel beyond the outer blocks takes the vector of the nearest one. `ValidateVe
 block out of the padded plane, and that holds for all pixels as long as the blocks cover the picture. Nothing checks that they
 do. A clip whose properties name one row of blocks, all with the longest vector allowed, makes `Flow` read a thousand rows
 behind the plane: in a picture of value 100 everywhere, ten rows came out with something else. Every clip of `Analyse` and
-`Recalculate` covers the picture, so it takes one that is made up. The same goes for blocks of an odd size on a subsampled clip
-(read): in chroma their size is rounded down, so that they drift away from their place in luma, for which the vectors were
-checked.
+`Recalculate` that has blocks covers the picture, so it takes one that is made up. The same goes for blocks of an odd size on a
+subsampled clip (read): in chroma their size is rounded down, so that they drift away from their place in luma, for which the
+vectors were checked.
 
 *The port refuses such clips.*
 
@@ -127,6 +128,23 @@ Here, too, only the place a block is moved to is checked, not the one it comes f
 picture of 64x64, end the process: with 400 blocks in a row and vectors that all lead back into the picture, both filters write
 the blocks behind the memory for the sums. An overlap larger than the block writes behind the windows before any block is
 looked at. With too few blocks a part of the picture is never written (read).
+
+*The port refuses such clips.*
+
+### 32. `Degrain` hands out leftover memory if there are no blocks (shown)
+
+`Degrains.cpp:183`, `:271`
+
+For a picture no larger than the overlap `Recalculate` returns vector clips with 0 blocks across or down. `Compensate` then
+returns its source, and the masks refuse the clip, but `Degrain` returns a new frame that nothing was written to: a picture of
+value 200, 96x8 pixels, comes out as 0 or as whatever the memory held.
+
+*The port refuses such clips.*
+
+### 33. `Analyse` reads one row above a plane without padding (read)
+
+A block that fills such a plane allows no vector but zero, and the limits, 0 and -1, end up at -1. `Super` refuses `pad=0`, so it
+takes a super clip whose properties were altered.
 
 *The port refuses such clips.*
 
@@ -150,16 +168,16 @@ beyond the end, the last frame stands in for the missing one: 100, 125, 150. Wit
 100.
 
 The check that the two vector clips point in opposite directions (`FlowInter.cpp:328`, `FlowFPS.cpp:378`) has the same flaw: it
-negates the delta of the first. For a clip made up by hand with the delta -2^31 that is undefined in C++, and whether both
+negates the delta of the forward clip. For a clip made up by hand with the delta -2^31 that is undefined in C++, and whether both
 filters refuse it depends on the compiler. Builds of clang 23 and GCC let it pass.
 
 *The port treats all deltas that lead beyond the end alike, and refuses -2^31.*
 
 ### 31. `AnalyseMany` multiplies the distance without a check (shown)
 
-`Analyse.cpp:272`. The distances are `delta` times 1 to `radius`, in 32 bits. With `radius=4` and `delta=2^30` the fourth is 0,
-and the message is "delta can't be 0". `Analyse` and `Recalculate` add `delta` to the number of the frame, which overflows near
-2^31 as well (read), but there the frames come without vectors, as they should.
+`Analyse.cpp:287`, `:289`. The distances are `delta` times 1 to `radius`, in 32 bits. With `radius=4` and `delta=2^30` the
+fourth is 0, and the message is "delta can't be 0". `Analyse` and `Recalculate` add `delta` to the number of the frame, which
+overflows near 2^31 as well (read), but there the frames come without vectors, as they should.
 
 ## Missing checks
 
@@ -188,7 +206,8 @@ scene change.
   check is wrong. Limits below 0.5 are accepted for integer clips and become 0.
 - `MotionBlockPyramid.cpp:1579`: a vector clip that fails is reported as "first frame from super clip".
   *The port says "vector clip".*
-- `MotionBlockPyramid.cpp:1606`: an overlap that does not suit the chroma of the super clip fails with "bitdepth must match".
+- `MotionBlockPyramid.cpp:1606`: a gray clip that still has the super data of a subsampled one, and an overlap that does not suit
+  that chroma, fail with "bitdepth must match".
 - The masks on a clip without vectors: "unsupported block grid for mask resizing". `Recalculate` on one, or on another bit
   depth: "wrong source or super clip frame size".
 
@@ -288,7 +307,7 @@ another picture on another computer.
 
 ### 29. Floats of the flow filters depend on the CPU (shown by `tests/compare.py`)
 
-`FlowShared_AVX512.cpp:267`, `:279`
+`FlowShared_AVX512.cpp:269`, `:278`
 
 With AVX-512 `FlowInter` and `FlowFPS` run the plain code for floats, which the compiler contracts to other fused multiplications
 than those written out for AVX2. On a Ryzen 9600X the results were up to 5e-6 apart, relative to the value or to 0.01, whichever

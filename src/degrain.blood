@@ -93,6 +93,8 @@ pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails 
     let limit = changes(m, vi.format)?
 
     let windows = m.windows(vi.format, l, geo)?
+    // `Recalculate` makes such clips of pictures no larger than the overlap.
+    mvu.filter.check(l.blocks() > 0, "the vector clip has no blocks")?
 
     m.uses(clip, mvu.vs.STRICT_SPATIAL)
     m.uses(super, mvu.vs.GENERAL)
