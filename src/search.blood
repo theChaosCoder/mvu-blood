@@ -16,6 +16,20 @@ pub fn kind_of(n: i32) -> Kind fails { mvu.vs.Bad } {
     }
 }
 
+/// Vectors to try, in this order.
+struct Tries { x: [i32; 8], y: [i32; 8], n: u64 }
+/// Adds a vector that is not there yet; tells its place.
+@overflow(wrap)
+fn Tries.add(mut t: Tries, m: mvu.field.Mv) -> u64 {
+    for i in 0..t.n {
+        if t.x[i & 7] == m.x && t.y[i & 7] == m.y { return i }
+    }
+    t.x[t.n & 7] = m.x
+    t.y[t.n & 7] = m.y
+    t.n += 1
+    t.n - 1
+}
+
 /// What stays the same for all blocks of a level, and the state of the search for the current one.
 pub struct Search {
     cur: [mvu.pyramid.Plane; 3]
@@ -32,6 +46,16 @@ pub struct Search {
     /// Penalty for a new candidate, in 1 / 256 of its SAD.
     pnew: i64
 
+    /// For each plane the first pixel of both frames, and the way to the next block down in both and across, in bytes.
+    first: [(u64, u64); 3]
+    down: [(u64, u64); 3]
+    across: [u64; 3]
+    /// The size of a block in each plane, across in bytes.
+    row: [u64; 3]
+    rows: [u64; 3]
+    /// How far the places of `AROUND` are from a vector's whole pixel, for each of its fractions.
+    around: [[u64; 8]; 64]
+
     /// The current block, packed, and its place in the other frame, for each plane.
     here: [u64; 3]
     there: [u64; 3]
@@ -46,15 +70,18 @@ pub struct Search {
     best: mvu.field.Mv
     /// The best vector's SAD with all penalties.
     cost: i64
+    /// Vectors that wait to be judged together.
+    wait: Tries
 }
 
 fn room_for(g: mvu.pyramid.Grid) -> u64 { (g.bx * g.by).to_u64() * 4 * 3 }
 
 /// `room` takes the current block: `room_for(grid)` bytes.
+@overflow(wrap)
 pub fn Search.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i32, grid: mvu.pyramid.Grid, chroma: bool, satd: bool, kind: Kind, param: i32, pnew: i32, room: u64) -> Search {
     let none = mvu.field.Mv {}
     let each = room_for(grid) / 3
-    Search {
+    let s = Search {
         cur: [cur.plane(level, 0), cur.plane(level, 1), cur.plane(level, 2)]
         other: [other.plane(level, 0), other.plane(level, 1), other.plane(level, 2)]
         grid
@@ -66,6 +93,12 @@ pub fn Search.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i
         kind
         param
         pnew: pnew.to_i64()
+        first: [(0, 0); 3]
+        down: [(0, 0); 3]
+        across: [0; 3]
+        row: [0; 3]
+        rows: [0; 3]
+        around: [[0; 8]; 64]
         here: [room, room + each, room + 2 * each]
         there: [0; 3]
         min_x: 0
@@ -76,30 +109,62 @@ pub fn Search.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i
         pred: none
         best: none
         cost: 0
+        wait: Tries { x: [0; 8], y: [0; 8], n: 0 }
     }
+    for p in 0..s.planes() {
+        let a = s.cur[p]
+        let b = s.other[p]
+        let g = if p == 0 { grid } else { grid.over((1i32 << s.lxr, 1i32 << s.lyr)) }
+        s.first[p] = (a.inner(), b.inner())
+        s.down[p] = ((g.by - g.oy).to_u64() * a.pitch, (g.by - g.oy).to_u64() * b.pitch)
+        s.across[p] = ((g.bx - g.ox) * a.bytes).to_u64()
+        s.row[p] = (g.bx * a.bytes).to_u64()
+        s.rows[p] = g.by.to_u64()
+    }
+    let pel = 1i32 << s.log
+    for y in 0..pel {
+        for x in 0..pel {
+            for i in 0u64..32u64 { s.around[((y * pel + x) * 4).to_u64() + i / 8][i % 8] = s.other[0].reach(0, s.log, x + AROUND_X[i], y + AROUND_Y[i]) }
+        }
+    }
+    s
 }
+
+fn Search.planes(s: Search) -> u64 { if s.chroma { 3 } else { 1 } }
 
 /// Moves on to block `bx`, `by`, whose vectors may leave the picture by `hpad` and `vpad` pixels.
 @overflow(wrap)
 fn Search.enter(mut s: Search, bx: i32, by: i32, hpad: i32, vpad: i32) needs { std.Unsafe } {
     let x = bx * (s.grid.bx - s.grid.ox)
     let y = by * (s.grid.by - s.grid.oy)
-    let luma = s.cur[0]
     s.min_x = -((x + hpad) << s.log)
     s.min_y = -((y + vpad) << s.log)
-    s.max_x = (luma.w - x - s.grid.bx + hpad) << s.log
-    s.max_y = (luma.h - y - s.grid.by + vpad) << s.log
-    for p in 0..(if s.chroma { 3u64 } else { 1u64 }) {
-        let px = if p == 0 { x } else { x >> s.lxr }
-        let py = if p == 0 { y } else { y >> s.lyr }
-        let a = s.cur[p]
-        let b = s.other[p]
-        let w = if p == 0 { s.grid.bx } else { s.grid.bx >> s.lxr }
-        let h = if p == 0 { s.grid.by } else { s.grid.by >> s.lyr }
-        let row = (w * a.bytes).to_u64()
-        mvu.px.copy_block(s.here[p], row, a.inner() + py.to_u64() * a.pitch + (px * a.bytes).to_u64(), a.pitch, row, h.to_u64())
-        s.there[p] = b.inner() + py.to_u64() * b.pitch + (px * b.bytes).to_u64()
+    s.max_x = (s.cur[0].w - x - s.grid.bx + hpad) << s.log
+    s.max_y = (s.cur[0].h - y - s.grid.by + vpad) << s.log
+    for p in 0..s.planes() {
+        let over = bx.to_u64() * s.across[p]
+        pack(s.here[p], s.first[p].0 + by.to_u64() * s.down[p].0 + over, s.cur[p].pitch, s.row[p], s.rows[p])
+        s.there[p] = s.first[p].1 + by.to_u64() * s.down[p].1 + over
     }
+}
+
+/// Copies a block without gaps between its rows, in pieces as large as the kernels read: those would have to wait for
+/// smaller ones to arrive in the cache.
+@inline(always) @overflow(wrap)
+fn pack(to: u64, from: u64, pitch: u64, row: u64, rows: u64) needs { std.Unsafe } {
+    match row {
+        16 => if rows > 1 { return pack_rows(to, from, pitch, 16, rows) }
+        8 => if rows > 2 { return pack_rows(to, from, pitch, 8, rows) }
+        _ => {}
+    }
+    mvu.px.copy_block(to, row, from, pitch, row, rows)
+}
+@inline(always) @overflow(wrap)
+fn pack_rows(to0: u64, from0: u64, pitch0: u64, row: u64, rows: u64) needs { std.Unsafe } {
+    let to = mvu.px.solid(to0)
+    let from = mvu.px.solid(from0)
+    let pitch = mvu.px.span(pitch0)
+    for i in 0..mvu.px.few(rows * row / 32) { mvu.px.wr<[u8; 32]>(to + 32 * i, mvu.px.gather32(from + i * (32 / row) * pitch, pitch, row, 32 / row)) }
 }
 
 fn Search.clipped(s: Search, m: mvu.field.Mv) -> mvu.field.Mv {
@@ -110,91 +175,181 @@ fn Search.clipped(s: Search, m: mvu.field.Mv) -> mvu.field.Mv {
 @inline(always)
 fn Search.target(s: Search, p: u64, x: i32, y: i32) -> u64 { s.other[p].reach(s.there[p], s.log, x, y) }
 
+/// The SAD of the current block's luma at a place, and at four places at once.
 @inline(always)
-fn Search.luma<T: std.Copy>(s: Search, x: i32, y: i32) -> i64 needs { std.Unsafe } {
-    let at = s.target(0, x, y)
+fn Search.luma<T: std.Copy>(s: Search, at: u64) -> i64 needs { std.Unsafe } {
     let w = s.grid.bx.to_u64()
     let h = s.grid.by.to_u64()
     if s.satd { mvu.block.satd<T>(s.here[0], at, s.other[0].pitch, w, h) } else { mvu.block.sad<T>(s.here[0], at, s.other[0].pitch, w, h) }
 }
+@inline(always)
+fn Search.luma4<T: std.Copy>(s: Search, at: [u64; 4]) -> [i64; 4] needs { std.Unsafe } {
+    if s.satd { return [s.luma<T>(at[0]), s.luma<T>(at[1]), s.luma<T>(at[2]), s.luma<T>(at[3])] }
+    mvu.block.sad4<T>(s.here[0], at, s.other[0].pitch, s.grid.bx.to_u64(), s.grid.by.to_u64())
+}
+/// Those of the vectors that wait.
+@inline(always)
+fn Search.look<T: std.Copy>(s: Search) -> [i64; 8] needs { std.Unsafe } {
+    let sads = [0i64; 8]
+    for i in 0..s.wait.n { sads[i & 7] = s.luma<T>(s.target(0, s.wait.x[i & 7], s.wait.y[i & 7])) }
+    sads
+}
 
-/// Both chroma planes; vectors are rounded toward zero.
-@inline(always) @overflow(wrap)
-fn Search.colour<T: std.Copy>(s: Search, x: i32, y: i32) -> i64 needs { std.Unsafe } {
+/// The SAD in chroma plane `p`; vectors are rounded toward zero.
+@overflow(wrap)
+fn Search.colour<T: std.Copy>(s: Search, p: u64, x: i32, y: i32) -> i64 needs { std.Unsafe } {
     let cx = (x + (if x < 0 { (1i32 << s.lxr) - 1 } else { 0 })) >> s.lxr
     let cy = (y + (if y < 0 { (1i32 << s.lyr) - 1 } else { 0 })) >> s.lyr
-    let w = (s.grid.bx >> s.lxr).to_u64()
-    let h = (s.grid.by >> s.lyr).to_u64()
-    mvu.block.sad<T>(s.here[1], s.target(1, cx, cy), s.other[1].pitch, w, h)
-        + mvu.block.sad<T>(s.here[2], s.target(2, cx, cy), s.other[2].pitch, w, h)
+    mvu.block.sad<T>(s.here[p], s.target(p, cx, cy), s.other[p].pitch, (s.grid.bx >> s.lxr).to_u64(), (s.grid.by >> s.lyr).to_u64())
 }
 
-fn Search.distance<T: std.Copy>(s: Search, x: i32, y: i32) -> i64 needs { std.Unsafe } {
-    s.luma<T>(x, y) + (if s.chroma { s.colour<T>(x, y) } else { 0 })
-}
-
-/// Tries a vector. If it costs less than the best one its cost and SAD become the best, and with `go` it does itself.
+/// Whether `n` luma SADs are too high by themselves, whatever the distance adds. Mostly they are.
 @inline(always) @overflow(wrap)
-fn Search.attempt<T: std.Copy>(mut s: Search, x: i32, y: i32, pnew: i64, go: bool) -> bool needs { std.Unsafe } {
-    if x < s.min_x || y < s.min_y || x >= s.max_x || y >= s.max_y { return false }
-    let dx = (s.pred.x - x).to_i64()
-    let dy = (s.pred.y - y).to_i64()
-    let cost = (s.lambda * (dx * dx + dy * dy)) >> 8
-    if cost >= s.cost { return false }
-    s.compare<T>(x, y, pnew, go, cost)
+fn Search.beaten(s: Search, sads: [i64; 8], n: u64, price: i64) -> bool {
+    // With an absurd lambda the price of the distance may overflow.
+    let all = s.lambda < 1 << 24
+    for i in 0..n { all = all && sads[i & 7] * (256 + price) >= s.cost << 8 }
+    all
 }
+/// Makes the cheapest of the vectors that wait, from the `from`th on, the best one if it costs less than that; among
+/// equals the first. `sads` are those of luma, `price` the penalty in 1 / 256 of the SAD.
 @inline(never) @overflow(wrap)
-fn Search.compare<T: std.Copy>(mut s: Search, x: i32, y: i32, pnew: i64, go: bool, far: i64) -> bool needs { std.Unsafe } {
-    let sad = s.luma<T>(x, y)
-    let cost = far + sad + ((pnew * sad) >> 8)
-    if cost >= s.cost { return false }
+fn Search.judge<T: std.Copy>(mut s: Search, from: u64, sads: [i64; 8], price: i64) needs { std.Unsafe } {
+    let n = s.wait.n
+    s.wait.n = 0
+    let costs = [std.i64.MAX; 8]
+    let low = from & 7
+    for i in from..n {
+        let dx = (s.pred.x - s.wait.x[i & 7]).to_i64()
+        let dy = (s.pred.y - s.wait.y[i & 7]).to_i64()
+        costs[i & 7] = ((s.lambda * (dx * dx + dy * dy)) >> 8) + sads[i & 7] + ((price * sads[i & 7]) >> 8)
+        if costs[i & 7] < costs[low] { low = i & 7 }
+    }
+    if costs[low] >= s.cost { return }
+    // The one cheapest in luma goes first: after it hardly any other needs a look at its chroma. One before it still
+    // beats it if both cost the same.
+    let won = if s.finish<T>(low, sads[low], costs[low], price, s.cost) { low } else { 0 }
+    for i in from..n {
+        let limit = if i < won { s.cost + 1 } else { s.cost }
+        if i != low && costs[i & 7] < limit && s.finish<T>(i & 7, sads[i & 7], costs[i & 7], price, limit) { won = i }
+    }
+}
+/// Makes vector `i` of those the best one if it costs less than `limit`, and tells whether it does.
+@inline(never) @overflow(wrap)
+fn Search.finish<T: std.Copy>(mut s: Search, i: u64, sad: i64, cost: i64, price: i64, limit: i64) -> bool needs { std.Unsafe } {
+    let x = s.wait.x[i]
+    let y = s.wait.y[i]
+    let uv: i64 = 0
     if s.chroma {
-        let uv = s.colour<T>(x, y)
-        cost += uv + ((pnew * uv) >> 8)
-        if cost >= s.cost { return false }
-        sad += uv
+        uv = s.colour<T>(1, x, y)
+        if cost + uv + ((price * uv) >> 8) >= limit { return false }
+        uv += s.colour<T>(2, x, y)
     }
-    if go {
-        s.best.x = x
-        s.best.y = y
-    }
-    s.best.sad = sad
-    s.cost = cost
+    let whole = cost + uv + ((price * uv) >> 8)
+    if whole >= limit { return false }
+    s.best = mvu.field.Mv { x, y, sad: sad + uv }
+    s.cost = whole
     true
 }
-fn Search.visit<T: std.Copy>(mut s: Search, x: i32, y: i32) needs { std.Unsafe } { let _ = s.attempt<T>(x, y, s.pnew, true) }
+
+/// The same for a vector to start from: no distance counts, and the penalty is rounded once for all planes.
+@overflow(wrap)
+fn Search.open<T: std.Copy>(mut s: Search, m: mvu.field.Mv, luma: i64, price: i64, limit: i64) needs { std.Unsafe } {
+    if luma + ((price * luma) >> 8) >= limit { return }
+    let sad = luma + (if s.chroma { s.colour<T>(1, m.x, m.y) + s.colour<T>(2, m.x, m.y) } else { 0 })
+    let cost = sad + ((price * sad) >> 8)
+    if cost >= limit { return }
+    s.best = mvu.field.Mv { sad, ..m }
+    s.cost = cost
+}
+/// Makes a vector the best whatever it costs.
+fn Search.start<T: std.Copy>(mut s: Search, m: mvu.field.Mv, price: i64) needs { std.Unsafe } {
+    s.open<T>(m, s.luma<T>(s.target(0, m.x, m.y)), price, std.i64.MAX)
+}
+
+/// Has a vector tried if it is allowed, together with the next ones: when there are enough, or by `settle`.
+@inline(always) @overflow(wrap)
+fn Search.visit<T: std.Copy>(mut s: Search, x: i32, y: i32) needs { std.Unsafe } {
+    if x < s.min_x || y < s.min_y || x >= s.max_x || y >= s.max_y { return }
+    s.wait.x[s.wait.n & 7] = x
+    s.wait.y[s.wait.n & 7] = y
+    s.wait.n += 1
+    if s.wait.n == 8 { s.settle<T>(s.pnew) }
+}
+/// Tries the vectors that wait.
+@inline(never)
+fn Search.settle<T: std.Copy>(mut s: Search, price: i64) needs { std.Unsafe } {
+    let sads = s.look<T>()
+    if s.beaten(sads, s.wait.n, price) { s.wait.n = 0 } else { s.judge<T>(0, sads, price) }
+}
+
+/// Vectors around another one in the order they are tried: the corners of a hexagon of radius 2, the first two repeated,
+/// and the squares of radius 1 and 2.
+const AROUND_X: [i32; 32] = [-2, -1, 1, 2, 1, -1, -2, -1, 0, 0, -1, 1, -1, -1, 1, 1, -1, -1, 0, 0, 1, 1, -2, 2, -2, 2, -2, 2, -2, -2, 2, 2]
+const AROUND_Y: [i32; 32] = [0, 2, 2, 0, -2, -2, 0, 2, -1, 1, 0, 0, -1, 1, -1, 1, -2, 2, -2, 2, -2, 2, -1, -1, 0, 0, 1, 1, -2, 2, -2, 2]
+
+/// Tries 6 or 8 vectors of `AROUND` around `x`, `y`, from the `from`th on, which is a multiple of 8.
+@inline(never) @overflow(wrap)
+fn Search.look_around<T: std.Copy>(mut s: Search, from: u64, n: u64, x: i32, y: i32) needs { std.Unsafe } {
+    // At the border some are not allowed.
+    if x - 2 < s.min_x || y - 2 < s.min_y || x + 2 >= s.max_x || y + 2 >= s.max_y {
+        for i in from..from + n { s.visit<T>(x + AROUND_X[i & 31], y + AROUND_Y[i & 31]) }
+        s.settle<T>(s.pnew)
+        return
+    }
+    let part = (1i32 << s.log) - 1
+    let whole = s.target(0, x & ~part, y & ~part)
+    let steps = s.around[((((y & part) << s.log) + (x & part)).to_u64() * 4 + from / 8) & 63]
+    let a = s.luma4<T>([whole + steps[0], whole + steps[1], whole + steps[2], whole + steps[3]])
+    let b = if n == 8 { s.luma4<T>([whole + steps[4], whole + steps[5], whole + steps[6], whole + steps[7]]) } else { [s.luma<T>(whole + steps[4]), s.luma<T>(whole + steps[5]), 0, 0] }
+    let sads = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
+    if s.beaten(sads, n, s.pnew) { return }
+    for i in 0u64..8u64 {
+        s.wait.x[i] = x + AROUND_X[(from + i) & 31]
+        s.wait.y[i] = y + AROUND_Y[(from + i) & 31]
+    }
+    s.wait.n = n
+    s.judge<T>(0, sads, s.pnew)
+}
 
 const RIGHT: i32 = 1
 const LEFT: i32 = 2
 const DOWN: i32 = 4
 const UP: i32 = 8
 
-/// Tries `x`, `y` and notes `way` if it is better.
-fn Search.follow<T: std.Copy>(mut s: Search, x: i32, y: i32, mut way: i32, to: i32) needs { std.Unsafe } { if s.attempt<T>(x, y, s.pnew, true) { way = to } }
+/// The directions in which the best vector lies from `x`, `y`; 0 if it lies there.
+fn Search.way(s: Search, x: i32, y: i32) -> i32 {
+    let across = if s.best.x > x { RIGHT } else { if s.best.x < x { LEFT } else { 0 } }
+    across + (if s.best.y > y { DOWN } else { if s.best.y < y { UP } else { 0 } })
+}
 
 /// Steps of `n` in the four directions as long as one of them helps, trying diagonals in between.
+@overflow(wrap)
 fn Search.diamond<T: std.Copy>(mut s: Search, n: i32) needs { std.Unsafe } {
     let way: i32 = 15
     while way > 0 {
         let last = way
         let x = s.best.x
         let y = s.best.y
-        way = 0
-        if last & RIGHT != 0 { s.follow<T>(x + n, y, mut way, RIGHT) }
-        if last & LEFT != 0 { s.follow<T>(x - n, y, mut way, LEFT) }
-        if last & DOWN != 0 { s.follow<T>(x, y + n, mut way, DOWN) }
-        if last & UP != 0 { s.follow<T>(x, y - n, mut way, UP) }
+        if last & RIGHT != 0 { s.visit<T>(x + n, y) }
+        if last & LEFT != 0 { s.visit<T>(x - n, y) }
+        if last & DOWN != 0 { s.visit<T>(x, y + n) }
+        if last & UP != 0 { s.visit<T>(x, y - n) }
+        s.settle<T>(s.pnew)
+        way = s.way(x, y)
         if way != 0 {
-            let sideways = way & (RIGHT + LEFT) != 0
             x = s.best.x
             y = s.best.y
-            if sideways {
-                s.follow<T>(x, y + n, mut way, DOWN)
-                s.follow<T>(x, y - n, mut way, UP)
+            if way & (RIGHT + LEFT) != 0 {
+                s.visit<T>(x, y + n)
+                s.visit<T>(x, y - n)
             } else {
-                s.follow<T>(x + n, y, mut way, RIGHT)
-                s.follow<T>(x - n, y, mut way, LEFT)
+                s.visit<T>(x + n, y)
+                s.visit<T>(x - n, y)
             }
+            s.settle<T>(s.pnew)
+            let next = s.way(x, y)
+            if next != 0 { way = next }
             continue
         }
         // Nothing helped: the diagonals next to the last direction may still.
@@ -210,12 +365,15 @@ fn Search.diamond<T: std.Copy>(mut s: Search, n: i32) needs { std.Unsafe } {
             _ => [RIGHT + DOWN, LEFT + DOWN, RIGHT + UP, LEFT + UP]
         }
         for d in diagonals {
-            if d != 0 { s.follow<T>(x + (if d & RIGHT != 0 { n } else { -n }), y + (if d & DOWN != 0 { n } else { -n }), mut way, d) }
+            if d != 0 { s.visit<T>(x + (if d & RIGHT != 0 { n } else { -n }), y + (if d & DOWN != 0 { n } else { -n })) }
         }
+        s.settle<T>(s.pnew)
+        way = s.way(x, y)
     }
 }
 
 /// The square of radius `r` around a vector, every `step`th position, corners last.
+@overflow(wrap)
 fn Search.square<T: std.Copy>(mut s: Search, r: i32, step: i32, x: i32, y: i32) needs { std.Unsafe } {
     let i = step - r
     while i < r {
@@ -235,46 +393,33 @@ fn Search.square<T: std.Copy>(mut s: Search, r: i32, step: i32, x: i32, y: i32) 
     s.visit<T>(x + r, y + r)
 }
 
-/// A hexagon of radius 2; the first and last two entries repeat, so three neighbours never wrap around.
-const HEX_X: [i32; 8] = [-1, -2, -1, 1, 2, 1, -1, -2]
-const HEX_Y: [i32; 8] = [-2, 0, 2, 2, 0, -2, -2, 0]
-
 /// Moves a hexagon to its best corner until its centre is best, then looks at the eight neighbours.
+@overflow(wrap)
 fn Search.hexagon<T: std.Copy>(mut s: Search, range: i32) needs { std.Unsafe } {
-    let x = s.best.x
-    let y = s.best.y
     if range > 1 {
-        let dir: i32 = -2
-        for i in 0i32..6i32 {
-            if s.attempt<T>(x + HEX_X[(i + 1).to_u64()], y + HEX_Y[(i + 1).to_u64()], s.pnew, false) { dir = i }
+        let x = s.best.x
+        let y = s.best.y
+        s.look_around<T>(0, 6, x, y)
+        let i: i32 = 1
+        while i < range / 2 && (s.best.x != x || s.best.y != y) {
+            let to = 0u64
+            while to < 5 && (x + AROUND_X[to] != s.best.x || y + AROUND_Y[to] != s.best.y) { to += 1 }
+            x = s.best.x
+            y = s.best.y
+            // The three corners the last move brought into view.
+            for k in 0u64..3u64 { s.visit<T>(x + AROUND_X[(to + 5) % 6 + k], y + AROUND_Y[(to + 5) % 6 + k]) }
+            s.settle<T>(s.pnew)
+            i += 1
         }
-        if dir != -2 {
-            x += HEX_X[(dir + 1).to_u64()]
-            y += HEX_Y[(dir + 1).to_u64()]
-            let i: i32 = 1
-            while i < range / 2 && x >= s.min_x && y >= s.min_y && x < s.max_x && y < s.max_y {
-                // The three corners the last move brought into view.
-                let first = (dir + 6) % 6
-                dir = -2
-                for k in 0i32..3i32 {
-                    if s.attempt<T>(x + HEX_X[(first + k).to_u64()], y + HEX_Y[(first + k).to_u64()], s.pnew, false) { dir = first - 1 + k }
-                }
-                if dir == -2 { break }
-                x += HEX_X[(dir + 1).to_u64()]
-                y += HEX_Y[(dir + 1).to_u64()]
-                i += 1
-            }
-        }
-        s.best.x = x
-        s.best.y = y
     }
-    s.square<T>(1, 1, x, y)
+    s.look_around<T>(8, 8, s.best.x, s.best.y)
 }
 
 const RING_X: [i32; 16] = [-4, -4, -4, -4, -4, 4, 4, 4, 4, 4, 2, 0, -2, -2, 0, 2]
 const RING_Y: [i32; 16] = [2, 1, 0, -1, -2, -2, -1, 0, 1, 2, 3, 4, 3, -3, -4, -3]
 
 /// A cross, rings of 16 points around the same centre, then the hexagon from the best of them.
+@overflow(wrap)
 fn Search.rings<T: std.Copy>(mut s: Search, range: i32, x: i32, y: i32) needs { std.Unsafe } {
     let i: i32 = 1
     while i < range {
@@ -291,10 +436,12 @@ fn Search.rings<T: std.Copy>(mut s: Search, range: i32, x: i32, y: i32) needs { 
     for k in 1i32..=std.num.max(1, range / 4) {
         for j in 0u64..16u64 { s.visit<T>(x + RING_X[j] * k, y + RING_Y[j] * k) }
     }
+    s.settle<T>(s.pnew)
     s.hexagon<T>(range)
 }
 
 /// Searches around the best vector so far, the way the user chose.
+@overflow(wrap)
 fn Search.refine<T: std.Copy>(mut s: Search) needs { std.Unsafe } {
     let x = s.best.x
     let y = s.best.y
@@ -306,7 +453,14 @@ fn Search.refine<T: std.Copy>(mut s: Search) needs { std.Unsafe } {
                 n = n / 2
             }
         }
-        .Exhaustive => for r in 1i32..=s.param { s.square<T>(r, 1, x, y) }
+        .Exhaustive => {
+            s.look_around<T>(8, 8, x, y)
+            if s.param > 1 {
+                s.look_around<T>(16, 8, x, y)
+                s.look_around<T>(24, 8, x, y)
+            }
+            for r in 3i32..=s.param { s.square<T>(r, 1, x, y) }
+        }
         .Hex2 => s.hexagon<T>(s.param)
         .UnevenMultiHexagon => s.rings<T>(s.param, x, y)
         .Horizontal => for r in 1i32..=s.param {
@@ -318,6 +472,7 @@ fn Search.refine<T: std.Copy>(mut s: Search) needs { std.Unsafe } {
             s.visit<T>(x, y + r)
         }
     }
+    s.settle<T>(s.pnew)
 }
 
 /// The arguments of `Analyse`, scaled to block size and bit depth.
@@ -357,7 +512,7 @@ pub fn run<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, l:
     let zero = mvu.field.Mv {}
     let found = Level { mv: Vec.filled((n.0 * n.1).to_u64(), zero), nx: n.0, ny: n.1 }
     let global = zero
-    let room = mvu.vs.Libc.malloc(room_for(l.grid))
+    let room = mvu.vs.Libc.malloc(room_for(l.grid) + 64)
     defer mvu.vs.Libc.free(room)
     for k in 0..l.geo.levels {
         let level = top - k
@@ -369,7 +524,7 @@ pub fn run<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, l:
         }
         let straight = r.kind == Kind.Horizontal || r.kind == Kind.Vertical
         let kind = if level == 0 || straight { r.kind } else { Kind.Exhaustive }
-        let s = Search.new(cur, other, level, l.grid, l.geo.chroma != 0, r.satd, kind, if level == 0 { r.pelsearch } else { r.param }, r.pnew, room)
+        let s = Search.new(cur, other, level, l.grid, l.geo.chroma != 0, r.satd, kind, if level == 0 { r.pelsearch } else { r.param }, r.pnew, (room + 63) & ~63u64)
         s.search_level<T>(mut found, r, level, k == 0, global)
     }
     found.mv
@@ -516,6 +671,7 @@ fn Search.search_level<T: std.Copy>(mut s: Search, mut l: Level, r: Rules, level
     for by in 0..l.ny {
         // Every other row runs backwards, so the previous block is always a neighbour.
         let back = r.meander && by % 2 == 1
+        s.read_ahead(l, by)
         for i in 0..l.nx {
             let bx = if back { l.nx - 1 - i } else { i }
             s.enter(bx, by, hpad, vpad)
@@ -523,6 +679,38 @@ fn Search.search_level<T: std.Copy>(mut s: Search, mut l: Level, r: Rules, level
             s.search_block<T>(mut l, r, bx, by, if back { -1 } else { 1 }, coarsest, many, mut global, mut bad)
         }
     }
+}
+
+/// Brings the pixels that a row of blocks is the first to need into the cache: those of the other frame where the
+/// predictions point, one row further down because the search looks around there. The processor does not foresee the
+/// jumps from row to row within a block, and would wait for each of them.
+@overflow(wrap)
+fn Search.read_ahead(s: Search, l: Level, by: i32) needs { std.Unsafe } {
+    if l.nx < 1 { return }
+    for p in 0..s.planes() {
+        let a = s.cur[p]
+        let b = s.other[p]
+        let rx = if p == 0 { 0 } else { s.lxr }
+        let ry = if p == 0 { 0 } else { s.lyr }
+        let step = (s.grid.by - s.grid.oy) >> ry
+        let end = by * step + (s.grid.by >> ry)
+        let from = if by == 0 { 0 } else { end - step }
+        let wide = ((s.grid.bx - s.grid.ox) >> rx) * a.bytes
+        for i in 0..(a.w * a.bytes + 63) / 64 {
+            let x = 64 * i
+            touch(a.inner() + (from.to_u64() * a.pitch) + x.to_u64(), a.pitch, end - from)
+            let m = l.mv[(by * l.nx + std.num.min(x / wide, l.nx - 1)).to_u64()]
+            let to = std.num.clamp(x + (m.x >> (rx + s.log)) * b.bytes, -b.hpad * b.bytes, (b.w + b.hpad) * b.bytes - 1)
+            let first = std.num.clamp(from + 1 + (m.y >> (ry + s.log)), -b.vpad, b.h + b.vpad)
+            let past = std.num.clamp(end + 1 + (m.y >> (ry + s.log)), -b.vpad, b.h + b.vpad)
+            for k in 0..(b.pel * b.pel).to_u64() { touch(b.inner() + k * b.sub + first.to_i64().to_u64() * b.pitch + to.to_i64().to_u64(), b.pitch, past - first) }
+        }
+    }
+}
+/// Reads a byte in each of `rows` rows.
+@inline(always) @overflow(wrap)
+fn touch(at: u64, pitch: u64, rows: i32) needs { std.Unsafe } {
+    for y in 0..rows { let _ = std.u8.black_box(mvu.px.rd<u8>(at + y.to_u64() * pitch)) }
 }
 
 fn median(a: i32, b: i32, c: i32) -> i32 { std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c)) }
@@ -541,8 +729,6 @@ fn Search.neighbours(s: Search, l: Level, bx: i32, by: i32, dir: i32) -> [mvu.fi
     [mid, a, b, c]
 }
 
-fn same(a: mvu.field.Mv, b: mvu.field.Mv) -> bool { a.x == b.x && a.y == b.y }
-
 /// Starts from the best of the zero vector, the common motion, the prediction and the neighbours, and refines it;
 /// with `many`, refines each of them and takes the best result.
 @overflow(wrap)
@@ -551,50 +737,50 @@ fn Search.search_block<T: std.Copy>(mut s: Search, mut l: Level, r: Rules, bx: i
     let none = mvu.field.Mv {}
     // More than any SAD of one plane; floats count on the 16-bit scale.
     let huge = (s.grid.bx * s.grid.by).to_i64() << r.depth
+    let pzero = r.pzero.to_i64()
+    let pglobal = if r.global { r.pglobal.to_i64() } else { pzero }
     s.pred = s.clipped(l.mv[at])
+    global = s.clipped(global)
+    let near = s.neighbours(l, bx, by, dir)
     let best_of = none
     let best_cost = huge + 1
-
-    let zero_sad = s.distance<T>(0, 0)
-    s.best = mvu.field.Mv { sad: zero_sad }
-    s.cost = zero_sad + ((r.pzero.to_i64() * zero_sad) >> 8)
-    if many { s.refine_and_keep<T>(mut best_of, mut best_cost) }
-
-    global = s.clipped(global)
-    let global_sad = if same(global, none) { zero_sad } else { s.distance<T>(global.x, global.y) }
-    let cost = global_sad + (((if r.global { r.pglobal } else { r.pzero }).to_i64() * global_sad) >> 8)
-    if many || cost < s.cost {
-        s.best = mvu.field.Mv { sad: global_sad, ..global }
-        s.cost = cost
+    if many {
+        s.start<T>(none, pzero)
+        s.refine_and_keep<T>(mut best_of, mut best_cost)
+        s.start<T>(global, pglobal)
+        s.refine_and_keep<T>(mut best_of, mut best_cost)
     }
-    if many { s.refine_and_keep<T>(mut best_of, mut best_cost) }
-
-    let near = s.neighbours(l, bx, by, dir)
     // The coarsest level has no prediction of its own.
     if coarsest { s.pred = near[0] }
     let scale = r.lsad.to_f64() / std.num.max(r.lsad + (s.pred.sad >> 1), 1).to_f64()
     s.lambda = (s.lambda.to_f64() * scale * scale).to_i64()
-    let pred_sad = if same(s.pred, none) { zero_sad } else { if same(s.pred, global) { global_sad } else { s.distance<T>(s.pred.x, s.pred.y) } }
-    if many || pred_sad < s.cost {
-        s.best = mvu.field.Mv { sad: pred_sad, ..s.pred }
-        s.cost = pred_sad
-    }
-    if many { s.refine_and_keep<T>(mut best_of, mut best_cost) }
-
-    for i in 0u64..4u64 {
-        let p = near[i]
-        let seen = same(p, none) || same(p, global) || same(p, s.pred)
-        for j in 0..i { seen = seen || same(p, near[j]) }
-        if seen { continue }
-        if many { s.cost = huge + 1 }
-        let _ = s.attempt<T>(p.x, p.y, 0, true)
-        if many { s.refine_and_keep<T>(mut best_of, mut best_cost) }
-    }
+    let first = s.wait.add(s.pred)
+    let second = s.wait.add(global)
+    let third = s.wait.add(none)
+    let start = s.wait.n
+    for m in near { let _ = s.wait.add(m) }
     if many {
+        let t = s.wait.clone()
+        s.wait.n = 0
+        s.start<T>(s.pred, 0)
+        s.refine_and_keep<T>(mut best_of, mut best_cost)
+        for i in start..t.n {
+            let _ = s.wait.add(mvu.field.Mv { x: t.x[i], y: t.y[i] })
+            s.cost = huge + 1
+            s.settle<T>(0)
+            s.refine_and_keep<T>(mut best_of, mut best_cost)
+        }
         // Unless every cost was out of range, in which case the last vector stays.
         if best_cost <= huge { s.best = best_of }
         s.cost = best_cost
     } else {
+        // The zero vector and the common motion come before the prediction and win a tie. But mostly the prediction wins,
+        // and with its cost known the others need no look at their chroma.
+        let sads = s.look<T>()
+        s.open<T>(s.pred, sads[first], 0, std.i64.MAX)
+        s.open<T>(global, sads[second], pglobal, s.cost + 1)
+        s.open<T>(none, sads[third], pzero, s.cost + 1)
+        s.judge<T>(start, sads, 0)
         s.refine<T>()
     }
 
@@ -609,13 +795,16 @@ fn Search.search_block<T: std.Copy>(mut s: Search, mut l: Level, r: Rules, bx: i
             let i: i32 = 1
             while i < -r.badrange * pel {
                 s.square<T>(i, pel, 0, 0)
+                s.settle<T>(s.pnew)
                 if s.best.sad < found / 4 { break }
                 i += pel
             }
         }
+        s.settle<T>(s.pnew)
         let x = s.best.x
         let y = s.best.y
         for i in 1..pel { s.square<T>(i, 1, x, y) }
+        s.settle<T>(s.pnew)
     }
     l.mv[at] = s.best
 }
@@ -631,25 +820,29 @@ fn Search.refine_and_keep<T: std.Copy>(mut s: Search, mut best: mvu.field.Mv, mu
 /// Turns the vectors of another grid, or another pel, into those of `l`: each block starts from the old vectors around
 /// it, and searches on only if the match is worse than `limit`.
 pub fn redo<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, old: mvu.field.Field, l: mvu.field.Layout, r: Again) -> Vec<mvu.field.Mv> needs { std.Unsafe, mvu.vs.Libc } {
-    let room = mvu.vs.Libc.malloc(room_for(l.grid))
+    let room = mvu.vs.Libc.malloc(room_for(l.grid) + 64)
     defer mvu.vs.Libc.free(room)
-    let s = Search.new(cur, other, 0, l.grid, l.geo.chroma != 0, r.satd, r.kind, r.param, r.pnew, room)
+    let s = Search.new(cur, other, 0, l.grid, l.geo.chroma != 0, r.satd, r.kind, r.param, r.pnew, (room + 63) & ~63u64)
     let from = mvu.pyramid.log2(old.layout.geo.pel)
     let base = r.lambda / (1i64 << (2 * s.log).to_i64())
-    let out: Vec<mvu.field.Mv> = Vec.filled(l.blocks(), mvu.field.Mv {})
+    let out = Level { mv: Vec.filled(l.blocks(), mvu.field.Mv {}), nx: l.nx, ny: l.ny }
     for by in 0..l.ny {
         for bx in 0..l.nx {
-            s.enter(bx, by, l.geo.hpad, l.geo.vpad)
-            s.lambda = if by == 0 { 0 } else { base }
             let p = if r.smooth { old.between(l, bx, by) } else { old.nearest(l, bx, by) }
-            s.pred = s.clipped(mvu.field.Mv { x: rescale(p.x, from, s.log), y: rescale(p.y, from, s.log) })
-            s.best = mvu.field.Mv { sad: s.distance<T>(s.pred.x, s.pred.y), ..s.pred }
-            s.cost = s.best.sad
+            out.mv[(by * l.nx + bx).to_u64()] = mvu.field.Mv { x: rescale(p.x, from, s.log), y: rescale(p.y, from, s.log) }
+        }
+        s.read_ahead(out, by)
+        s.lambda = if by == 0 { 0 } else { base }
+        for bx in 0..l.nx {
+            let at = (by * l.nx + bx).to_u64()
+            s.enter(bx, by, l.geo.hpad, l.geo.vpad)
+            s.pred = s.clipped(out.mv[at])
+            s.start<T>(s.pred, 0)
             if s.best.sad > r.limit { s.refine<T>() }
-            out[(by * l.nx + bx).to_u64()] = s.best
+            out.mv[at] = s.best
         }
     }
-    out
+    out.mv
 }
 
 /// The arguments of `Recalculate`, scaled to block size and bit depth.

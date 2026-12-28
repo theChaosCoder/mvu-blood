@@ -258,6 +258,40 @@ pub fn sad<T: std.Copy>(s: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { 
     }
 }
 
+@inline(always)
+fn gap(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<i16, 16> {
+    let o = [0u8; 32]
+    std.simd.u8x32.store(std.simd.u8x32.sat_sub(a, b) | std.simd.u8x32.sat_sub(b, a), mut o, 0)
+    std.simd.i16x16.load(o, 0)
+}
+/// sums of bytes from the sums of 16-bit words and those of their upper halves
+@inline(always) @overflow(wrap)
+fn total(all: simd<i16, 16>, upper: simd<i16, 16>) -> i64 {
+    std.simd.i16x16.reduce_add(std.simd.i16x16.wrapping_add(std.simd.i16x16.wrapping_sub(all, upper << std.simd.i16x16.splat(8)), upper)).to_i64() & 65535
+}
+@inline(never) @overflow(wrap)
+fn four_16(s0: u64, r0: [u64; 4], rp0: u64, h: u64) -> [i64; 4] needs { std.Unsafe } {
+    let s = mvu.px.solid(s0)
+    let r = [mvu.px.solid(r0[0]), mvu.px.solid(r0[1]), mvu.px.solid(r0[2]), mvu.px.solid(r0[3])]
+    let rp = mvu.px.span(rp0)
+    let all = [std.simd.i16x16.splat(0); 4]
+    let upper = [std.simd.i16x16.splat(0); 4]
+    for y in 0u64..8u64 {
+        let a = std.simd.u8x32.from_array(mvu.px.rd<[u8; 32]>(s + 32 * y))
+        for k in 0u64..4u64 {
+            let d = gap(a, std.simd.u8x32.from_array(mvu.px.gather32(r[k] + 2 * y * rp, rp, 16, 2)))
+            all[k] = std.simd.i16x16.wrapping_add(all[k], d)
+            upper[k] = std.simd.i16x16.wrapping_add(upper[k], (d >> std.simd.i16x16.splat(8)) & std.simd.i16x16.splat(255))
+        }
+    }
+    [total(all[0], upper[0]), total(all[1], upper[1]), total(all[2], upper[2]), total(all[3], upper[3])]
+}
+@inline(always)
+pub fn sad4<T: std.Copy>(s: u64, r: [u64; 4], rp: u64, w: u64, h: u64) -> [i64; 4] needs { std.Unsafe } {
+    if std.mem.size_of<T>() == 1 && w == 16 && h == 16 { return four_16(s, r, rp, 16) }
+    [sad<T>(s, r[0], rp, w, h), sad<T>(s, r[1], rp, w, h), sad<T>(s, r[2], rp, w, h), sad<T>(s, r[3], rp, w, h)]
+}
+
 /// Row `y` of 4x4 blocks as 16 lanes: 16 bytes across, or rows `y` and `y + 4` of 8, or fewer filled up with zeros.
 @inline(always) @overflow(wrap)
 fn lanes_u8(a: u64, pitch: u64, w: u64, h: u64) -> simd<i16, 16> needs { std.Unsafe } {

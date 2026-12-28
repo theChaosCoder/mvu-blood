@@ -12,31 +12,18 @@ core = vs.core
 FORMATS = ["GRAY8", "YUV420P8", "YUV422P8", "YUV440P8", "YUV444P8", "YUV420P10", "YUV444P16", "GRAY16", "YUV420PS", "YUV444PS"]
 
 
-def source(fmt, w, h, n, seed=3):
-    """A textured background and a foreground object, moving differently, with some noise."""
+def drawn(fmt, w, h, n, draw):
+    """Frames whose planes `draw(frame, plane, height, width)` makes, for 8-bit samples."""
     f = core.get_video_format(getattr(vs, fmt))
-    rng = np.random.default_rng(seed)
     blank = core.std.BlankClip(width=w, height=h, format=f.id, length=1, keep=True)
     peak = (1 << f.bits_per_sample) - 1
     dtype = {1: np.uint8, 2: np.uint16, 4: np.float32}[f.bytes_per_sample]
-    tex = []
-    for p in range(f.num_planes):
-        img = np.zeros((h + 8 * n + 64, w + 12 * n + 64), np.float32)
-        for step, amp in ((32, 45), (8, 30), (2, 14)):
-            g = rng.standard_normal((img.shape[0] // step + 2, img.shape[1] // step + 2)).astype(np.float32)
-            img += amp * np.kron(g, np.ones((step, step), np.float32))[:img.shape[0], :img.shape[1]]
-        tex.append(img)
     clips = []
     for i in range(n):
         frame = blank.get_frame(0).copy()
         for p in range(f.num_planes):
             a = np.asarray(frame[p])
-            sx, sy = (f.subsampling_w, f.subsampling_h) if p else (0, 0)
-            ph, pw = a.shape
-            img = tex[p][(4 * i) >> sy:, (7 * i) >> sx:][:ph, :pw].copy()
-            y, x = (20 + 3 * i) >> sy, (30 + 11 * i) >> sx
-            img[y:y + ph // 3, x:x + pw // 4] = tex[p][-(ph // 3):, -(pw // 4):][:max(0, ph - y), :max(0, pw - x)][:ph // 3, :pw // 4]
-            img = np.clip(img + rng.standard_normal(img.shape, np.float32) * 2 + 128, 0, 255)
+            img = np.clip(draw(i, p, *a.shape), 0, 255)
             if f.sample_type == vs.FLOAT:
                 img = img / 255 - (0.5 if p else 0)
             else:
@@ -44,6 +31,33 @@ def source(fmt, w, h, n, seed=3):
             np.copyto(a, img.astype(dtype))
         clips.append(core.std.ModifyFrame(blank, blank, lambda n, f, fr=frame: fr))
     return keep(core.std.Splice(clips))
+
+
+def source(fmt, w, h, n, seed=3):
+    """A textured background and a foreground object, moving differently, with some noise."""
+    f = core.get_video_format(getattr(vs, fmt))
+    rng = np.random.default_rng(seed)
+    tex = []
+    for p in range(f.num_planes):
+        img = np.zeros((h + 8 * n + 64, w + 12 * n + 64), np.float32)
+        for step, amp in ((32, 45), (8, 30), (2, 14)):
+            g = rng.standard_normal((img.shape[0] // step + 2, img.shape[1] // step + 2)).astype(np.float32)
+            img += amp * np.kron(g, np.ones((step, step), np.float32))[:img.shape[0], :img.shape[1]]
+        tex.append(img)
+    def draw(i, p, ph, pw):
+        sx, sy = (f.subsampling_w, f.subsampling_h) if p else (0, 0)
+        img = tex[p][(4 * i) >> sy:, (7 * i) >> sx:][:ph, :pw].copy()
+        y, x = (20 + 3 * i) >> sy, (30 + 11 * i) >> sx
+        img[y:y + ph // 3, x:x + pw // 4] = tex[p][-(ph // 3):, -(pw // 4):][:max(0, ph - y), :max(0, pw - x)][:ph // 3, :pw // 4]
+        return img + rng.standard_normal(img.shape, np.float32) * 2 + 128
+    return drawn(fmt, w, h, n, draw)
+
+
+def tiled(fmt, w, h, n):
+    """Small tiles of a few values, others in each plane, that move: many vectors cost the same in luma, and some in all planes."""
+    rng = np.random.default_rng(5)
+    tiles = [rng.integers(0, 3, size).astype(np.float32) * 60 + 60 for size in ((4, 6), (3, 4), (2, 3))]
+    return drawn(fmt, w, h, n, lambda i, p, ph, pw: np.tile(np.roll(tiles[p], (-i, -2 * i), (0, 1)), (ph // 2 + 1, pw // 2 + 1))[:ph, :pw])
 
 
 def harsh(fmt, w, h, n):
@@ -197,8 +211,8 @@ SEARCHES = [dict(search=s, searchparam=p, pelsearch=q) for s in range(6) for p, 
 
 def test_analyse(t, A, B, fmt):
     src = source(fmt, *even(fmt), 3)
-    def both(name, sup={}, many=False, **kw):
-        s = keep(A.Super(src, **{"blksize": 8, "overlap": 4, "pad": 16, **sup}))
+    def both(name, sup={}, many=False, clip=src, **kw):
+        s = keep(A.Super(clip, **{"blksize": 8, "overlap": 4, "pad": 16, **sup}))
         f = "AnalyseMany" if many else "Analyse"
         t.case(f"{fmt} {f} {name} {sup} {kw}", lambda: getattr(A, f)(s, **kw), lambda: getattr(B, f)(s, **kw),
                loose=fmt.endswith("S") and "satd" in kw)
@@ -215,6 +229,18 @@ def test_analyse(t, A, B, fmt):
                dict(badsad=100, badrange=6), dict(badsad=50, badrange=0), dict(meander=False), dict(levels=1), dict(levels=2), dict(levels=-1),
                dict(blksize=16, overlap=[4, 8]), dict(blksize=[8, 4])):
         both("option", **kw)
+    # What is tried first wins a tie.
+    ties = tiled(fmt, *even(fmt), 3)
+    for search, mvlambda, more in itertools.product(range(6), (0, 300), (dict(), dict(trymany=2), dict(pnew=0, pzero=0, badsad=0, badrange=-4), dict(satd=True, pelsearch=3))):
+        both("ties", dict(pel=1 + (search + mvlambda) % 2), clip=ties, search=search, mvlambda=mvlambda, searchparam=3, **more)
+    # In noise the best match may lie anywhere, right at the border of what is allowed too.
+    rng = np.random.default_rng(7)
+    noise = drawn(fmt, *even(fmt), 3, lambda i, p, ph, pw: rng.integers(0, 256, (ph, pw)).astype(np.float32))
+    for search, delta in itertools.product(range(6), (1, -1)):
+        both("noise", dict(blksize=4, overlap=2, pad=4, pel=1), clip=noise, search=search, delta=delta, searchparam=3, pelsearch=3, trymany=2, mvlambda=0, pnew=0)
+    # The distance alone is worth more than any difference.
+    for kw in (dict(), dict(search=1, trymany=1), dict(search=3, badsad=0), dict(plevel=0, lsad=10**6)):
+        both("far", mvlambda=2**31 - 1, **kw)
     both("option", dict(onelevel=True))
     both("prefix", dict(prefix="Other"), prefix="Other")
     both("many", many=True, radius=2)
@@ -230,14 +256,18 @@ def test_analyse(t, A, B, fmt):
 
 def test_recalculate(t, A, B, fmt):
     src = source(fmt, *even(fmt), 3)
-    def both(name, sup={}, new={}, first={}, clips=1, **kw):
-        s = keep(A.Super(src, **{"blksize": 8, "overlap": 4, "pad": 16, **sup}))
+    def both(name, sup={}, new={}, first={}, clips=1, clip=src, **kw):
+        s = keep(A.Super(clip, **{"blksize": 8, "overlap": 4, "pad": 16, **sup}))
         v = keep(A.Analyse(s, **first))
-        r = keep(A.Super(src, **{"blksize": 8, "overlap": 4, "pad": 16, **sup, **new})) if new else s
+        r = keep(A.Super(clip, **{"blksize": 8, "overlap": 4, "pad": 16, **sup, **new})) if new else s
         t.case(f"{fmt} Recalculate {name} {sup} {new} {first} {kw}", *(lambda X=X: X.Recalculate(r, [v] * clips, **kw) for X in (A, B)),
                loose=fmt.endswith("S") and bool(kw.get("satd")))
     for kw in SEARCHES:
         both("search", thsad=30, search=kw["search"], searchparam=kw["searchparam"])
+    ties = tiled(fmt, *even(fmt), 3)
+    for search, mvlambda in itertools.product(range(6), (0, 300)):
+        both("ties", clip=ties, search=search, mvlambda=mvlambda, searchparam=3, thsad=0)
+    both("far", mvlambda=2**31 - 1, thsad=0)
     for a, b, smooth in itertools.product((1, 2, 4), (1, 2, 4), (0, 1)):
         both("pel", dict(pel=a), dict(pel=b), smooth=smooth, thsad=100)
     for blk, ov in ((4, 0), (4, 2), ([8, 4], 2), (16, 8), (16, 0), ([16, 2], 0), (32, 16)):
