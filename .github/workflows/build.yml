@@ -1,0 +1,166 @@
+# Builds the plugin for each system, holds it against the original there, and makes a release of a tag.
+name: build
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  BLOOD: 0.0.25
+  # For Windows alone. Blood leaves out LTO there. LLVM finds the pattern for vpsadbw only with it, and before version 22 it did
+  # not vectorize behind LTO on Windows (lld/COFF/LTO.cpp, "SLPVectorization").
+  LLVM: 23.1.7
+  LLVM_SHA256: 525654af41500b4ead89a02f1657d23fc1351ffb3950a936155fd19bf77c5322
+  # What tests/compare.py is given besides the plugin.
+  COMPARE: --near
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # An old system, since the plugin needs the glibc it was built with, but with a Clang that Blood takes.
+          - {on: ubuntu-24.04, container: "debian:12", blood: linux-x86_64.tar.gz, sha256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84}
+          - {on: windows-2025, blood: windows-x86_64.zip, sha256: 5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914}
+          - {on: macos-26, blood: macos-arm64.tar.gz, sha256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566}
+    name: build on ${{ matrix.on }}
+    runs-on: ${{ matrix.on }}
+    container: ${{ matrix.container }}
+    env:
+      # Without it Blood packs relocations in a way that glibc knows from 2.36 on, if the building system does.
+      BLOOD_NO_RELR: "1"
+    steps:
+      - name: Get Clang for Linux
+        if: runner.os == 'Linux'
+        run: apt-get update -q && apt-get install -qy --no-install-recommends ca-certificates clang-19 curl gcc git libc6-dev lld-19 openssl
+      - name: Get Clang for Windows
+        if: runner.os == 'Windows'
+        run: |
+          mkdir ../llvm && cd ../llvm
+          curl -fsSL --retry 3 -o archive.tar.zst "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM/clang+llvm-$LLVM-x86_64-pc-windows-msvc.tar.zst"
+          [ "$(openssl dgst -sha256 -r archive.tar.zst | cut -c1-64)" = "$LLVM_SHA256" ]
+          zstd -dc --long=31 archive.tar.zst | tar -x --strip-components 1 --wildcards "*/bin/clang.exe" "*/bin/lld-link.exe" "*/bin/llvm-objdump.exe" "*/lib/clang/*"
+          bin/clang.exe --version
+          rm archive.tar.zst
+          bin=$(cd bin && pwd -W)
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=$bin/clang.exe" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v7
+      - name: Get Blood
+        run: |
+          mkdir ../blood && cd ../blood
+          curl -fsSL --retry 3 -o archive "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-${{ matrix.blood }}"
+          [ "$(openssl dgst -sha256 -r archive | cut -c1-64)" = ${{ matrix.sha256 }} ]
+          if [ "$RUNNER_OS" = Windows ]; then "$SYSTEMROOT/System32/tar.exe" -xf archive; else tar -xzf archive; fi
+          bin=$(dirname "$(find . -maxdepth 2 -type f \( -name blood -o -name blood.exe \) | head -1)")
+          (cd "$bin" && if [ "$RUNNER_OS" = Windows ]; then pwd -W; else pwd; fi) >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          blood --version
+          blood pkg fetch
+          dump=$(command -v llvm-objdump || command -v objdump)
+          # plugin SYSTEM FILE INSTRUCTION [options]: without many of that instruction the search would be slow.
+          plugin() {
+            system=$1 file=$2 instruction=$3; shift 3
+            blood build mvutensils_blood --emit cdylib --opt 3 "$@" -o "build/$system/$file"
+            cp "$(find ../blood -maxdepth 3 -name LICENSE | head -1)" "build/$system/LICENSE-Blood.txt"
+            "$dump" -d "build/$system/$file" > ../listing
+            n=$(grep -c "$instruction" ../listing) || true
+            echo "$system: $n times $instruction"
+            [ "$n" -gt 1000 ]
+          }
+          case $RUNNER_OS in
+            Linux)
+              plugin linux-x64 mvub.so vpsadbw
+              objdump -p build/linux-x64/mvub.so | grep -o "GLIBC_.*" | sort -Vu | tee ../needs
+              if grep "GLIBC_ABI\|GLIBC_2\.3[5-9]\|GLIBC_2\.[4-9][0-9]" ../needs; then exit 1; fi ;;
+            Windows)
+              plugin windows-x64 mvub.dll vpsadbw --lto thin
+              rm build/windows-x64/mvub.lib ;;
+            macOS)
+              plugin macos-arm64 mvub.dylib udot
+              # Blood does not run on Intel Macs, but builds for them.
+              sed -i '' 's/^const ARM_MAC: bool = true$/const ARM_MAC: bool = false/' src/block.blood
+              plugin macos-x64 mvub.dylib vpsadbw --target macos-x64
+              git checkout src/block.blood ;;
+          esac
+      - uses: actions/upload-artifact@v7
+        with:
+          name: plugins-${{ matrix.on }}
+          path: build/
+          if-no-files-found: error
+      - name: Test
+        # The tests fence memory with mmap, which Windows does not have.
+        if: runner.os != 'Windows'
+        run: blood check && blood test --release
+      # Here and not below, since ARM Macs are scarce at GitHub.
+      - if: runner.os == 'macOS'
+        uses: ./.github/actions/compare
+        with:
+          system: macos-arm64
+          plugin: build/macos-arm64/mvub.dylib
+          options: ${{ env.COMPARE }}
+
+  compare:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest that GitHub has, until April 2027.
+          - {system: linux-x64, on: ubuntu-22.04, built: ubuntu-24.04, file: mvub.so}
+          - {system: windows-x64, on: windows-2025, built: windows-2025, file: mvub.dll}
+          - {system: macos-x64, on: macos-15-intel, built: macos-26, file: mvub.dylib}
+    name: compare on ${{ matrix.on }}
+    runs-on: ${{ matrix.on }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: plugins-${{ matrix.built }}
+          path: build
+      - uses: ./.github/actions/compare
+        with:
+          system: ${{ matrix.system }}
+          plugin: build/${{ matrix.system }}/${{ matrix.file }}
+          options: ${{ env.COMPARE }}
+
+  release:
+    needs: compare
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: parts
+          merge-multiple: true
+      - name: The results are the same on every system
+        run: for s in windows-x64 macos-arm64 macos-x64; do cmp parts/linux-x64.txt parts/$s.txt; done
+      - name: Pack
+        run: |
+          mkdir out
+          for s in linux-x64 windows-x64 macos-arm64 macos-x64; do
+            cp LICENSE README.md UPSTREAM-FINDINGS.md parts/$s/
+            (cd parts/$s && zip -q "$GITHUB_WORKSPACE/out/mvub-${GITHUB_REF_NAME//\//-}-$s.zip" ./*)
+            unzip -l "out/mvub-${GITHUB_REF_NAME//\//-}-$s.zip"
+          done
+          sha256sum out/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: out/
+      - name: Publish
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Only the exact port is "latest".
+          case $GITHUB_REF_NAME in *-*) latest=false ;; *) latest=true ;; esac
+          gh release create "$GITHUB_REF_NAME" out/* --verify-tag --latest=$latest --title "$GITHUB_REF_NAME" --notes-file .github/release-notes.md

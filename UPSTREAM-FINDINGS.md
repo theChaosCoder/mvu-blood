@@ -9,8 +9,8 @@ Everything marked *shown* can be repeated with the original plugin alone:
 python upstream/findings.py [numbers]
 ```
 
-Number 6 has a program of its own, `upstream/wiener.cpp`. Numbers 16, 18, 28 and 29 are shown by the comparison with the port,
-the last two on a CPU with AVX-512 only. The rest was read in the source and is marked so.
+Number 6 has a program of its own, `upstream/wiener.cpp`. Numbers 16, 18, 28, 29, 34 and 35 are shown by the comparison with the port,
+28 and 29 on a CPU with AVX-512 or an ARM Mac only, 34 on a Mac and 35 on Linux. The rest was read in the source and is marked so.
 
 The port reproduces the original's results, oddities included, unless the last line of an entry says otherwise.
 
@@ -255,7 +255,8 @@ converts that to an integer, which is undefined in C++. It came out as 0 here.
 64 bits. With a negative `lsad` the divisor is 1 where the match is good, and the result may not fit, which is undefined in C++.
 Both arguments are scaled by the size of a block and the bit depth: with `mvlambda=1000` and `pel=1` it takes `lsad=-96100000`
 for 8x8 blocks of 8 bits, but only `lsad=-46` for 64x64 blocks of 16 bits. On x86 the result is then -2^63, and the search
-prefers vectors an odd distance away from the prediction. The argument should be refused below 0.
+prefers vectors an odd distance away from the prediction; on ARM it is 2^63 - 1, and other vectors win. The argument should be
+refused below 0.
 
 ### 21. The share of a vector is rounded in three ways (shown)
 
@@ -315,4 +316,29 @@ is larger. With samples of extreme size there is no such bound: what is left whe
 and where they overflow one result may be infinite and the other not a number. `FlowBlur` adds the samples up in another order;
 that showed only with floats of extreme size, by 7e-8.
 
+On ARM there is only the plain code, for these and for the SADs of floats in finding 28. On an Apple M4 the filters stayed within
+the same bound. Of a million SADs 1 in 400 differed, mostly by 1, those of blocks of 128x128 by up to 782, which is 3e-6 of the
+value, and so did one vector.
+
 *The port rounds like the code for AVX2 everywhere.*
+
+### 34. Masks with a `gamma` depend on the C++ library (shown by `tests/compare.py`)
+
+`MotionBlockPyramid.cpp:1864`, `:1912`
+
+`SADMask` and `OcclusionMask` call `pow` with two floats. With libstdc++ that is the function for doubles, with libc++ on a Mac the
+one for floats, whose last digit is less certain. With `gamma=0.5`, up to 1 in 100 pixels of a mask with 8 bits were a step apart
+between Linux and a Mac. A cast to `double`, as `VectorLengthMask` has it in line 1836, would make them the same.
+
+*The port calculates in doubles everywhere, as the original does on Linux.*
+
+### 35. Floats of `Super` and `Degrain` depend on the compiler (shown by `tests/compare.py`)
+
+`SuperPyramid.cpp:373`, `:427`, `Degrains.h:90`
+
+GCC makes one operation of a multiplication and an addition, which rounds once instead of twice, also where they stand in two
+statements. Clang does so only within one. The wheel for Linux on PyPI comes from GCC 14, and those for Windows and macOS round
+like Clang. So `Super` with `sharp=2` or `rfilter=2` and `Degrain` give floats whose last digits depend on the system, up to 4e-6
+apart, relative to the value or to 0.01, whichever is larger. `-ffp-contract=off` for these two files would make them the same.
+
+*The port rounds like the original built with Clang everywhere.*

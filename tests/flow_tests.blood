@@ -285,8 +285,7 @@ test "every pixel comes from where its vector leads, and nothing is read outside
 fn Dice.vast(mut d: Dice) -> (mvu.field.Layout, mvu.pyramid.Plane) needs { std.Unsafe, Pages } {
     let l = mvu.field.Layout { geo: mvu.pyramid.Geometry { w: 32, h: 24, real_w: 32, real_h: 24, hpad: 8, vpad: 8, pel: 4, levels: 1, xr: 1, yr: 1, bits: 16 }, grid: mvu.pyramid.Grid { bx: 8, by: 8 }, nx: 4, ny: 3, delta: 1 }
     let p = mvu.pyramid.Plane { pitch: 1 << 23, sub: 40 << 23, w: 32, h: 24, hpad: 8, vpad: 8, pel: 4, bytes: 2 }
-    p.at = Pages.mmap(0, 16 * p.sub, 0, 34 | 0x4000, -1, 0)
-    assert p.at % PAGE == 0
+    p.at = blank(16 * p.sub, 0)
     d.mapped.push((p.at, 16 * p.sub))
     for row in 0u64..640u64 {
         assert Pages.mprotect(p.at + row * p.pitch, PAGE, 3) == 0

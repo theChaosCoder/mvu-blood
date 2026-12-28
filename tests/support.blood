@@ -24,7 +24,16 @@ extern service Pages {
     fn mprotect(at: u64, n: u64, access: i32) -> i32 = "mprotect";
     fn munmap(at: u64, n: u64) -> i32 = "munmap";
 }
-const PAGE: u64 = 4096
+/// As large as the pages of ARM Macs, four of those elsewhere.
+const PAGE: u64 = 16384
+/// Maps `n` bytes, private and backed by no file. `access` is 0 for none, 3 for reading and writing.
+fn blank(n: u64, access: i32) -> u64 needs { Pages } {
+    // 1 is macOS, which has another number for "backed by no file".
+    let at = Pages.mmap(0, n, access, if std.os.target_os() == 1u8 { 0x1002 } else { 0x22 }, -1, 0)
+    // It is -1 on failure.
+    assert at % 4096 == 0
+    at
+}
 
 /// A small random number generator, so that a tape needs to hold only its seed. It hands out the memory of a test, too.
 struct Dice {
@@ -82,9 +91,7 @@ fn Dice.room(mut d: Dice, n: u64) -> u64 needs { Pages } { d.rooms(n, 1).0 }
 fn Dice.rooms(mut d: Dice, n: u64, count: u64) -> (u64, u64) needs { Pages } {
     let inside = (n + PAGE - 1) / PAGE * PAGE
     let step = inside + PAGE
-    // To be read and written; private, and backed by no file.
-    let at = Pages.mmap(0, count * step + PAGE, 3, 34, -1, 0)
-    assert at % PAGE == 0
+    let at = blank(count * step + PAGE, 3)
     for i in 0..=count { assert Pages.mprotect(at + i * step, PAGE, 0) == 0 }
     d.mapped.push((at, count * step + PAGE))
     (at + PAGE + (if d.below(2) == 0 { inside - n } else { 0 }), step)
