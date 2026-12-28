@@ -27,14 +27,36 @@ vectors = core.mvub.AnalyseMany(sup, radius=2)
 clean = core.mvub.Degrain(clip, sup, vectors, thsad=300)
 ```
 
+## Download
+
+The [releases](https://github.com/theChaosCoder/mvu-blood/releases) have the finished plugin for 64-bit systems. Those named `-fast` are made from this
+branch, the others from [`main`](https://github.com/theChaosCoder/mvu-blood/tree/main).
+
+| File | Needs |
+|---|---|
+| `linux-x64` | AVX2 and glibc 2.34, as in Debian 12 and Ubuntu 22.04 |
+| `windows-x64` | AVX2, Windows 10 or 11, and the Visual C++ runtime, as VapourSynth does |
+| `macos-arm64` | macOS 15 |
+| `macos-x64` | AVX2 and macOS 15 |
+
+macOS refuses to load what a browser has downloaded, until `xattr -d com.apple.quarantine mvub.dylib` allows it.
+
 ## Building
 
-Needs Blood 0.0.25 and an x86-64 CPU with AVX2 (x86-64-v3).
+Needs Blood 0.0.25 and its tools: Clang and LLD 16 or newer on Linux, Xcode's command line tools on a Mac, and on Windows Clang
+and LLD 22 or newer, Visual Studio's C++ build tools and a Windows SDK.
 
 ```sh
 blood pkg fetch    # once, for the tests' library
 blood build mvutensils_blood --emit cdylib --opt 3 -o build/mvub.so
 ```
+
+- Windows: the name ends in `.dll`. Add `--lto thin`, or the search is slow. An older Clang makes it slow in any case.
+- Mac: the name ends in `.dylib`. For Intel Macs, set `ARM_MAC` in `src/block.blood` to false and add `--target macos-x64`; this
+  works on ARM Macs only.
+- Linux: on a system with glibc 2.36 or newer the plugin needs that, too, unless the variable `BLOOD_NO_RELR=1` is set.
+
+`.github/workflows/build.yml` does all of it, and makes a release of each tag.
 
 ## Differences from the original
 
@@ -57,8 +79,18 @@ For 8 to 16 bits the results are the same bit for bit, and so are the error mess
 - `FlowInter` and `FlowFPS` treat a `delta` close to 2^31 like any other that leads beyond the end of the clip.
 - An unreadable vector clip is reported as a vector clip, not as a super clip.
 - Float SATD adds its coefficients in another order. The last digits differ, and a few blocks may settle on another vector.
-- On CPUs with AVX-512 the original rounds floats in two more places in another way: in the SADs, and in `FlowInter`, `FlowFPS`
-  and `FlowBlur`. The port gives what the original gives without AVX-512. All other float results were equal in the tests.
+- On CPUs with AVX-512 and on ARM the original rounds floats in two more places in another way: in the SADs, which may rarely lead
+  to another vector, and in `FlowInter`, `FlowFPS` and `FlowBlur`. The port gives what the original gives with AVX2.
+- The original on PyPI for Linux is built with GCC, which rounds floats otherwise than Clang in `Super` and `Degrain`: the last
+  digits differ, by 4e-6 of the value at most, or of 0.01 where it is smaller. The port gives what the original built with Clang
+  gives. All other float results were equal in the tests.
+- `SADMask` and `OcclusionMask` with a `gamma` other than 1 may be a step off on Windows and Macs, also with 8 to 16 bits, where
+  the original calculates less exactly than on Linux.
+- The plugin stays in memory until the process ends, also when VapourSynth unloads it: Blood's runtime could not be removed
+  without a crash.
+- With a negative `lsad` of great size the original's penalties are undefined. The port does on ARM, too, what x86 makes of them.
+
+The port gives the same bits on every system, floats included.
 
 Oddities of the original are kept. [UPSTREAM-FINDINGS.md](UPSTREAM-FINDINGS.md) lists them, with programs that show them.
 
@@ -110,7 +142,7 @@ at 146 % and 142 %. More under [Speed](#speed).
 
 ```sh
 blood check && blood lint && blood test --release
-PYTHON=path/to/venv/bin/python tests/run.sh $PWD/build/mvub.so super,analyse,recalculate,degrain,compensate,masks,scdetection,flow,flowinter,flowfps,flowblur,harsh --near
+PYTHON=path/to/venv/bin/python tests/run.sh build/mvub.so --near
 ```
 
 - `tests/compare.py` runs both plugins side by side, about 2800 cases in each of ten formats, and compares every pixel,
@@ -118,6 +150,9 @@ PYTHON=path/to/venv/bin/python tests/run.sh $PWD/build/mvub.so super,analyse,rec
   `--near` allows other vectors where the usual search has shortcuts, and nowhere else. The original then measures them: it must
   come to the same SADs, and these must not be much higher than those of its own vectors. On the pictures of extreme contrast
   only the first is asked for.
+  With `--digest DIR` it writes checksums of the port's results instead, which must be the same on every system. Each release
+  has passed both on all four.
+- `tests/unload.py` lets VapourSynth unload the plugin while threads that used it live on.
 - `blood test` does not know the original. It checks the vector kernels against plain formulas on random blocks, and
   properties that must hold in any case: the weights of overlapping blocks add up at every pixel, those of `Degrain` to 256,
   and no vector that passes the validation leads out of the padded planes. The first and the last go through every block size.
@@ -156,7 +191,20 @@ Frames per second, original / port, 1920x1080, `blksize=16`, `overlap=8` unless 
 
 The search, `Recalculate` and the last row are those of this branch. The other filters were measured on `main` and are the same.
 
-The same on a real video, 1080p with 8 bits, each row with all it takes from `Super` on:
+The synthetic picture suits the flow filters of the port. Where 8 neighbours have the same vector it loads them at once, and
+there nearly all have. Real motion is less even, which shows most in `FlowBlur`. The filters alone, port against original, 1080p
+with 8 bits, one thread:
+
+| Filter | Ryzen 9600X, synthetic | the same, three places of a real video | EPYC 7543, synthetic | the same, six real clips |
+|---|---|---|---|---|
+| `Flow` | 175 % | 142 to 166 % | 207 % | 143 to 208 % |
+| `FlowBlur` | 956 % | 170 to 193 % | 718 % | 229 to 390 % |
+| `FlowInter` | 126 % | 102 to 116 % | 189 % | 128 to 175 % |
+| `FlowFPS` | 129 % | 102 to 114 % | 170 % | 121 to 172 % |
+
+On the EPYC, which has no AVX-512, the original was that from PyPI.
+
+Whole chains on a real video, 1080p with 8 bits, each row with all it takes from `Super` on:
 
 | Chain | 1 thread | 12 threads |
 |---|---|---|
@@ -173,13 +221,34 @@ Measured on an AMD Ryzen 5 9600X, 6 cores with 12 threads, one thread unless sta
 The original was built from source with clang 23 and uses AVX-512 there, the port AVX2. On an EPYC 7543, which has no AVX-512,
 `main` ran the last row of the first table at 133 % of the original's speed, with 8 bits and one thread.
 
+On an Apple M4 with macOS 27, 8 bits, one thread, against the original from PyPI:
+
+| Filter | original / port |
+|---|---|
+| `Super`, pel 2 | 469 / 641 (137 %) |
+| `Super`, pel 1, one level | 5232 / 5220 (100 %) |
+| `Analyse` | 151 / 238 (158 %) |
+| `Analyse`, 8/4, SATD | 30.2 / 66.4 (220 %) |
+| `Recalculate`, 8/4 | 104 / 157 (152 %) |
+| `Degrain1` | 106 / 339 (321 %) |
+| `Degrain2` | 72.6 / 264 (363 %) |
+| `Compensate` | 287 / 482 (168 %) |
+| `Flow` | 202 / 650 (322 %) |
+| `FlowBlur` | 39.2 / 245 (626 %) |
+| `FlowInter` | 66.9 / 138 (206 %) |
+| `FlowFPS` | 83.5 / 172 (206 %) |
+| `SADMask` | 2254 / 2615 (116 %) |
+| `SCDetection` | 7265 / 7970 (110 %) |
+| `Super` + `AnalyseMany` + `Degrain2` | 24.9 / 48.6 (195 %) |
+
 `bench/versus.py build/mvub.so --rounds 3` repeats the first column, `--fmt` and `--threads` give the others. It runs on a
 synthetic picture; `--clip FILE.y4m` takes a real one.
 `bench/quality.py` denoises real clips with both plugins and compares the pictures. `bench/video.py VIDEO port=build/mvub.so`
 compares the results on any video, and the speed; it needs `pip install vapoursynth-bestsource`.
 
 Blood's `std.simd` has no `vpsadbw`, the instruction for sums of absolute differences. `block.blood` writes them in a form
-that LLVM 19 turns into it. Another version of LLVM may not, which would show only in the speed.
+that LLVM 19 turns into it. Another version of LLVM may not, which would show only in the speed. For ARM Macs they are written
+with `udot`.
 
 ## Source
 

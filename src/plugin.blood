@@ -21,6 +21,25 @@ pub extern service Guarded {
     fn trap_text() -> u64 = "blood_last_trap_msg";
 }
 
+/// What the systems offer to find a loaded library by an address inside it, and to keep it.
+@target(os: "windows")
+pub extern service Modules {
+    fn find(flags: u32, inside: u64, mut out: u64) -> i32 = "GetModuleHandleExW";
+}
+@target(os: "linux")
+pub extern service Libraries {
+    fn find(inside: u64, mut out: Library) -> i32 = "dladdr";
+    fn open(path: u64, flags: i32) -> u64 = "dlopen";
+}
+/// `Dl_info`
+@repr(C) @derive(Copy)
+pub struct Library {
+    pub path: u64
+    pub base: u64
+    pub symbol: u64
+    pub at: u64
+}
+
 pub bundle Env = { mvu.vs.Host, mvu.vs.Libc, Callbacks, Guarded }
 
 pub const SUPER: u64 = 0
@@ -158,9 +177,28 @@ pub fn on_free(inst: u64, core: u64, api: u64) {
     provide { std.Unsafe } { provide { Env } { mvu.filter.release_instance(mvu.vs.Vs { api, core }, inst) } }
 }
 
+/// Keeps the plugin in memory until the process ends. Blood's runtime gives the system a function to call when a thread ends, and
+/// does not take it back when VapourSynth unloads the plugin: the next thread to end would crash. macOS does this by itself.
+fn stay_loaded() needs { Callbacks, Modules, Libraries } {
+    let inside = Callbacks.create().raw()
+    if std.os.target_os() == 2u8 {
+        let out = 0u64
+        let _ = Modules.find(MODULE_PIN | MODULE_FROM_ADDRESS, inside, mut out)
+    } else if std.os.target_os() == 0u8 {
+        let out = Library { path: 0, base: 0, symbol: 0, at: 0 }
+        if Libraries.find(inside, mut out) != 0 { let _ = Libraries.open(out.path, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE) }
+    }
+}
+const MODULE_PIN: u32 = 1
+const MODULE_FROM_ADDRESS: u32 = 4
+const RTLD_LAZY: i32 = 1
+const RTLD_NOLOAD: i32 = 4
+const RTLD_NODELETE: i32 = 4096
+
 @export("VapourSynthPluginInit2")
 pub fn plugin_init(plugin: u64, vspapi: u64) {
     provide { std.Unsafe } { provide { Env } {
+        provide { Modules, Libraries } { stay_loaded() }
         let _ = mvu.vs.Host.config(mvu.vs.slot(vspapi, 1), PLUGIN_ID, b"mvub\0", b"MVUtensils in Blood\0", 11 << 16, 262146, 0, plugin)
         let add = mvu.vs.slot(vspapi, 2)
         for id in 0..FILTERS {

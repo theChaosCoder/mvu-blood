@@ -65,6 +65,26 @@ fn wide(x: [u8; 32]) -> simd<i32, 16> {
     std.simd.i32x16.from_array(o)
 }
 
+/// Whether a build for macOS is one for ARM, which Blood has no constant for. For Intel Macs, set this to false.
+const ARM_MAC: bool = true
+
+/// Bytes on ARM, which has `udot`. The compiler does not find it in `SumU8`.
+@derive(Copy) struct DotU8 { v: simd<u32, 4> }
+impl Sum for DotU8 {
+    @inline(always) fn none() -> DotU8 { DotU8 { v: std.simd.u32x4.splat(0) } }
+    @inline(always) @overflow(wrap)
+    fn more(sum: DotU8, a: [u8; 32], b: [u8; 32]) -> DotU8 {
+        let x = std.simd.u8x16.load(a, 0)
+        let y = std.simd.u8x16.load(b, 0)
+        // This becomes `uabd`.
+        let d = std.simd.u8x16.max(x, y) - std.simd.u8x16.min(x, y)
+        DotU8 { v: std.simd.u8x16.udot(sum.v, d, std.simd.u8x16.splat(1)) }
+    }
+    @inline(always) fn turn(sum: DotU8) -> DotU8 { sum }
+    @inline(always) fn total(sum: DotU8) -> i64 { std.simd.u32x4.reduce_add(sum.v).to_i64() }
+    @inline(always) @overflow(wrap) fn both(a: DotU8, b: DotU8) -> i64 { std.simd.u32x4.reduce_add(a.v + b.v).to_i64() }
+}
+
 /// 16-bit samples. `vpmaddwd` adds signed numbers, so each difference goes in 32768 too low, and `low` makes up for it.
 @derive(Copy) struct SumU16 { v: simd<i32, 8>, low: i64 }
 impl Sum for SumU16 {
@@ -178,7 +198,11 @@ fn narrow(a: u64, w: u64) -> simd<f32, 4> needs { std.Unsafe } { std.simd.f32x4.
 fn sads_of<T: std.Copy>(p: Pair, r: [u64; 4], n: u64, twins: bool, w: u64, h: u64) -> [i64; 4] needs { std.Unsafe } {
     let step = std.num.min(h, 4)
     match std.mem.size_of<T>() {
-        1 => totals<SumU8>(p, r, n, twins, w, h, std.num.min(step, std.num.max(64 / w, 1)), 16)
+        1 => {
+            let rows = std.num.min(step, std.num.max(64 / w, 1))
+            // 1 is macOS.
+            if std.os.target_os() == 1u8 && ARM_MAC { totals<DotU8>(p, r, n, twins, w, h, rows, 16) } else { totals<SumU8>(p, r, n, twins, w, h, rows, 16) }
+        }
         2 => totals<SumU16>(p, r, n, twins, 2 * w, h, step, 32)
         _ => if w >= 8 { totals<SumF32>(p, r, n, twins, 4 * w, h, step, 32) } else {
             [slim(p, r[0], w, h) + (if twins { slim(Pair { s: p.s + p.ds, ..p }, r[0] + p.dr, w, h) } else { 0 }), 0, 0, 0]

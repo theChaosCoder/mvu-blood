@@ -5,8 +5,12 @@ in another order than the original, so there a few blocks may even settle on ano
 With --near the usual motion search may find other vectors (README, "Deviations"). All else must still be equal, the original
 must measure the same SADs for them, and together these must not be much higher than those of its own vectors.
 Usage: compare.py --plugin build/mvub.so [--near] [--only super,analyse] [--fmt YUV420P8,...]
+
+With --digest DIR it runs the port alone, also on the super and vector clips that the others get, and writes a checksum
+for each case, one file per format. The files must be the same on every system; the original's results depend on processor
+and compiler.
 """
-import argparse, itertools, sys, time
+import argparse, hashlib, itertools, os, platform, sys, time
 import numpy as np
 import vapoursynth as vs
 
@@ -180,18 +184,49 @@ def any_bits(node, seed=6):
     return keep(node.std.ModifyFrame(node, fill))
 
 
-# With AVX-512 the original adds up the SADs of floats in another order than without: finding 28.
-WIDE = "avx512f" in open("/proc/cpuinfo").read()
+ARM = platform.machine().lower() in ("arm64", "aarch64")
+# With AVX-512 the original adds up the SADs of floats in another order than without, finding 28, and on ARM it runs other code.
+OTHER = ARM or np._core._multiarray_umath.__cpu_features__["AVX512F"]
+# With libstdc++ the original raises to the power of `gamma` in doubles, elsewhere in floats: finding 34.
+SINGLE = sys.platform != "linux"
+# GCC, which builds the original on PyPI for Linux, makes one operation of a multiplication and an addition also where the source
+# has them in two statements, Clang does not. It shows in the filters named here: finding 35.
+FUSED = ("super", "degrain")
+
+
+def fuses():
+    """Whether the original comes from GCC. Clang leaves its name in the file."""
+    if sys.platform != "linux": return False
+    with open(core.mvu.plugin_path, "rb") as f: return b"clang version" not in f.read()
 
 
 def rounded(fmt, satd):
     """Whether the last digits of the SADs may differ."""
-    return fmt.endswith("S") and (WIDE or bool(satd))
+    return fmt.endswith("S") and (OTHER or bool(satd))
 
 
 def fused(fmt):
-    """How far floats that a flow filter has mixed may lie apart: with AVX-512 the original rounds at other places, finding 29."""
-    return 1e-5 if WIDE and fmt.endswith("S") else 0.0
+    """How far floats that a flow filter has mixed may lie apart: with AVX-512 and on ARM the original rounds at other places, finding 29."""
+    return 1e-5 if OTHER and fmt.endswith("S") else 0.0
+
+
+def checksum(x):
+    """Of a frame with its properties, or of a value of these."""
+    if isinstance(x, vs.VideoFrame):
+        x = [x.format.name, *(np.asarray(p) for p in x), *(y for k in sorted(x.props.keys()) for y in (k, spared(k, x.props[k])))]
+    if isinstance(x, (list, tuple)):
+        data = "".join(checksum(y) for y in x).encode()
+    elif isinstance(x, np.ndarray):
+        # Whether something is a number is the same everywhere, but not the bits of what is none.
+        data = repr((x.shape, x.dtype.str)).encode() + (np.where(np.isnan(x), x.dtype.type("nan"), x) if x.dtype.kind == "f" else x).tobytes()
+    else:
+        data = x if isinstance(x, bytes) else repr(x).encode()
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+def spared(name, value):
+    """The value of a property, without the line below level 0 that is never written."""
+    return [np.asarray(x[0])[:-1] for x in (value if isinstance(value, (list, tuple)) else [value])] if name.endswith("SuperLevel0") else value
 
 
 FIELD = ("AnalysisVectors", "AnalysisSAD")
@@ -220,13 +255,17 @@ def measured(A, sup, kw):
 
 
 class Report:
-    def __init__(self, tol, near=False):
+    def __init__(self, tol, near=False, digest=None):
         self.tol, self.cases, self.bad, self.worst = tol, 0, 0, 0.0
-        self.loose, self.apart, self.near, self.yardstick = False, 0.0, near, None
+        self.loose, self.apart, self.steps, self.near, self.yardstick, self.digest = False, 0.0, 0, near, None, digest
         # How much higher the SADs of one field may be with --near, and those of all fields together. Real pictures, larger
         # and less wild than these, come out much closer: README, "Deviations".
         self.field_limit, self.limit = 1.4, 1.03
         self.sads = [0.0, 0.0]
+        # How many values differed and were let through.
+        self.passed = 0
+        # How far floats may lie apart in all cases.
+        self.least = 0.0
 
     def values(self, what, a, b):
         """Differences between two arrays, as text, or None."""
@@ -234,10 +273,16 @@ class Report:
         if a.shape != b.shape or a.dtype != b.dtype:
             return f"{what}: {a.shape} {a.dtype} against {b.shape} {b.dtype}"
         if self.loose:
-            wrong = np.abs(a.astype(np.float64) - b) > 1e-5 * np.abs(a)
-            if wrong.mean() <= 0.02: return None
+            # A vector is two numbers in one, so there is no "nearly" for it.
+            wrong = a != b if "AnalysisVectors" in what else np.abs(a.astype(np.float64) - b) > 1e-5 * np.abs(a)
+            if wrong.mean() <= 0.02:
+                self.passed += int((a != b).sum())
+                return None
         elif a.dtype != np.float32 and a.dtype != np.float64:
             wrong = a != b
+            if self.steps and wrong.mean() <= 0.02:
+                self.passed += int(wrong.sum())
+                wrong = np.abs(a.astype(np.int64) - b.astype(np.int64)) > self.steps
         else:
             with np.errstate(invalid="ignore"): err = np.abs(a.astype(np.float64) - b) / np.maximum(1e-2 if self.apart else 1e-3, np.abs(a))
             # What overflows is infinite in one order of the operations and no number in the other.
@@ -286,10 +331,10 @@ class Report:
             r = self.values(f"{what} {k}, as the original measures it,", true.props[k], b.props[k]) if k.endswith(FIELD) else None
             if r: return r
 
-    def case(self, name, make_a, make_b, frames=None, loose=False, apart=0.0, yardstick=None):
-        """Both plugins must give the same frames, or the same error. Clips of vectors that may be others come with a `yardstick`."""
+    def case(self, name, make_a, make_b, frames=None, loose=False, apart=0.0, steps=0, yardstick=None):
+        """Both plugins must give the same frames, or the same error. A few integers may lie `steps` apart. Clips of vectors that may be others come with a `yardstick`."""
         self.cases += 1
-        self.loose, self.apart, self.yardstick = loose, apart, yardstick if self.near else None
+        self.loose, self.apart, self.steps = loose, max(apart, self.least), steps
         def run(make):
             try:
                 c = make()
@@ -298,6 +343,9 @@ class Report:
                 return infos + [c.get_frame(i) for c in clips for i in (frames if frames is not None else range(c.num_frames)) if i < c.num_frames]
             except vs.Error as e:
                 return str(e)
+        if self.digest:
+            print(checksum(run(make_b)), name, file=self.digest)
+            return
         a, b = run(make_a), run(make_b)
         if isinstance(a, str) or isinstance(b, str):
             r = None if a == b else f"{a if isinstance(a, str) else 'works'} | {b if isinstance(b, str) else 'works'}"
@@ -319,6 +367,7 @@ class Report:
     def refused(self, name, make, why):
         """The port alone must refuse this. The original would read whatever lies behind its planes."""
         self.cases += 1
+        if self.digest: return
         try:
             make().get_frame(0)
             got = "works"
@@ -380,7 +429,7 @@ def test_analyse(t, A, B, fmt):
                          ([32, 16], 8, 16), (32, 16, 32), ([64, 32], 16, 32), (64, 32, 16), ([128, 64], 0, 32), (128, 64, 16)):
         for satd in ((False, True) if blk != [16, 2] else (False,)):
             both("grid", dict(blksize=blk, overlap=ov, pad=pad), satd=satd)
-    for kw in (dict(mvlambda=0), dict(mvlambda=20000), dict(lsad=0), dict(lsad=5000), dict(lsad=-300), dict(lsad=-10**9), dict(plevel=0), dict(plevel=2), dict(globalmv=False), dict(pnew=0),
+    for kw in (dict(mvlambda=0), dict(mvlambda=20000), dict(lsad=0), dict(lsad=5000), dict(lsad=-300), *(() if ARM and not t.digest else (dict(lsad=-10**9),)), dict(plevel=0), dict(plevel=2), dict(globalmv=False), dict(pnew=0),
                dict(pnew=256, pzero=0), dict(pglobal=100), dict(globalmv=False, pzero=9, pglobal=100), dict(badsad=0), dict(badsad=100, badrange=-6),
                dict(badsad=100, badrange=6), dict(badsad=50, badrange=0), dict(meander=False), dict(levels=1), dict(levels=2), dict(levels=-1),
                dict(blksize=16, overlap=[4, 8]), dict(blksize=[8, 4])):
@@ -406,7 +455,7 @@ def test_analyse(t, A, B, fmt):
     # Chroma that is only left in the super data takes no part, but still has to suit the grid.
     gray = keep(A.Super(src, blksize=8, overlap=4, pad=16).std.ShufflePlanes(0, vs.GRAY))
     for kw in (dict(), dict(overlap=1), dict(satd=True)):
-        t.case(f"{fmt} Analyse gray {kw}", *(lambda X=X: X.Analyse(gray, **kw) for X in (A, B)), loose=rounded(fmt, kw.get("satd")), yardstick=measured(A, gray, kw))
+        t.case(f"{fmt} Analyse gray {kw}", *(lambda X=X: X.Analyse(gray, **kw) for X in (A, B)), loose=rounded(fmt, "satd" in kw), yardstick=measured(A, gray, kw))
     # Without padding the original looks one row above the plane, where a block fills it.
     s = keep(A.Super(core.std.BlankClip(src, width=8, height=8), blksize=4, overlap=0, pad=4))
     bare = s.std.SetFrameProps(**{"MVUtensilsSuper" + k: v for k, v in dict(Width=16, Height=16, RealWidth=16, RealHeight=16, HPad=0, VPad=0, Levels=1).items()})
@@ -455,7 +504,7 @@ def test_recalculate(t, A, B, fmt):
     s = keep(A.Super(src, blksize=8, overlap=4, pad=32))
     v = keep(A.Analyse(s))
     for what, vec in (("no vectors", s), ("short", v[:2]), ("no first", v[1:] + v[:1]), ("spliced", v[:2] + s[2]), ("mixed", v[:1] + keep(A.Analyse(s, overlap=0))[1:])):
-        t.case(f"{fmt} Recalculate {what}", *(lambda X=X, z=z: X.Recalculate(s, vec) for X, z in ((A, 0), (B, 0))))
+        t.case(f"{fmt} Recalculate {what}", *(lambda X=X: X.Recalculate(s, vec) for X in (A, B)), loose=rounded(fmt, False))
 
 
 GRIDS = ((4, 0), (4, 2), ([8, 4], [2, 2]), (8, 0), (8, 4), ([16, 2], [4, 0]), ([16, 8], [0, 4]), (16, 0), (16, 8), ([32, 16], 8), (32, 16), ([64, 32], [16, 0]), (64, 32),
@@ -576,7 +625,8 @@ def test_masks(t, A, B, fmt):
         s = keep(A.Super(src, **{"blksize": 8, "overlap": 4, "pad": 16, **sup}))
         v = change(s, keep(A.Analyse(s, **first)))
         for f in only:
-            t.case(f"{fmt} {f} {name} {sup} {first} {kw}", *(lambda X=X: getattr(X, f)(v, **{"thscd1": 9000, **kw}) for X in (A, B)))
+            power = SINGLE and kw.get("gamma", 1) != 1 and f != "VectorLengthMask"
+            t.case(f"{fmt} {f} {name} {sup} {first} {kw}", *(lambda X=X: getattr(X, f)(v, **{"thscd1": 9000, **kw}) for X in (A, B)), apart=1e-6 * power, steps=int(power))
     for blk, ov in GRIDS:
         both("grid", dict(blksize=blk, overlap=ov), ml=20)
     for pel, delta, time in itertools.product((1, 2, 4), (-1, 1, 2), (0, 40, 100)):
@@ -835,7 +885,7 @@ def between_more(t, A, B, fmt, f, src, kw):
     if fmt.endswith("S"):
         rough = lambda pel: lambda s, v: dict(clip=any_bits(src, 7), super=keep(A.Super(any_bits(src), blksize=8, overlap=4, pad=16, pel=pel)))
         # Where numbers of any size cancel out, the rounding decides what is left. With AVX-512 the original rounds in its own way.
-        for pel in () if WIDE else (1, 2): both("wild", dict(pel=pel), over=lambda s, v: {**rough(pel)(s, v), **far(s, v)}, **kw)
+        for pel in () if OTHER and not t.digest else (1, 2): both("wild", dict(pel=pel), over=lambda s, v: {**rough(pel)(s, v), **far(s, v)}, **kw)
         both("wild blend", over=rough(2), **{**kw, "thscd1": 0})
     both("errors clip", clip=src.resize.Point(64, 64), **kw)
     both("errors format", clip=src.std.ShufflePlanes(0, vs.GRAY) if "GRAY" not in fmt else src.resize.Point(format=vs.GRAY12), **kw)
@@ -897,21 +947,29 @@ def main():
     ap.add_argument("--plugin", required=True)
     ap.add_argument("--only", default=",".join(TESTS)); ap.add_argument("--fmt", default=",".join(FORMATS))
     ap.add_argument("--near", action="store_true"); ap.add_argument("--tol", type=float, default=0.0); ap.add_argument("--threads", type=int, default=1)
+    ap.add_argument("--digest", default="")
     a = ap.parse_args()
     core.num_threads = a.threads
-    core.std.LoadPlugin(a.plugin)
-    failed = False
+    core.std.LoadPlugin(os.path.abspath(a.plugin))
+    failed, sums, gcc = False, {}, fuses()
+    if a.digest:
+        os.makedirs(a.digest, exist_ok=True)
+        sums = {fmt: open(os.path.join(a.digest, fmt + ".txt"), "w", encoding="utf-8", newline="\n") for fmt in a.fmt.split(",")}
+    else:
+        print(f"Tolerance for floats: {OTHER}. For masks with a gamma: {SINGLE}. For {' and '.join(FUSED)}: {gcc}.", flush=True)
     for name in a.only.split(","):
         for fmt in a.fmt.split(","):
-            t = Report(a.tol if fmt.endswith("S") else 0.0, a.near)
+            t = Report(a.tol if fmt.endswith("S") else 0.0, a.near, sums.get(fmt))
+            if gcc and name in FUSED and fmt.endswith("S"): t.least = 1e-5
             start = time.time()
-            TESTS[name](t, core.mvu, core.mvub, fmt)
+            TESTS[name](t, core.mvub if a.digest else core.mvu, core.mvub, fmt)
             note = f", largest relative error {t.worst:.2e}" if fmt.endswith("S") else ""
+            if t.passed: note += f", {t.passed} values within the tolerance"
             if t.sads[0] and t.limit < float("inf"):
                 share = t.sads[1] / t.sads[0]
                 note += f", SADs {100 * share:.2f} % of the original's"
                 if share > t.limit: t.bad += 1
-            print(f"{name:<12}{fmt:<11}{t.cases - t.bad:>5} of {t.cases} cases equal{note} ({time.time() - start:.1f} s)", flush=True)
+            if not a.digest: print(f"{name:<12}{fmt:<11}{t.cases - t.bad:>5} of {t.cases} cases equal{note} ({time.time() - start:.1f} s)", flush=True)
             failed |= t.bad > 0
     sys.exit(failed)
 
