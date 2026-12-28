@@ -334,7 +334,7 @@ class Report:
     def case(self, name, make_a, make_b, frames=None, loose=False, apart=0.0, steps=0, yardstick=None):
         """Both plugins must give the same frames, or the same error. A few integers may lie `steps` apart. Clips of vectors that may be others come with a `yardstick`."""
         self.cases += 1
-        self.loose, self.apart, self.steps = loose, max(apart, self.least), steps
+        self.loose, self.apart, self.steps, self.yardstick = loose, max(apart, self.least), steps, yardstick if self.near else None
         def run(make):
             try:
                 c = make()
@@ -951,7 +951,7 @@ def main():
     a = ap.parse_args()
     core.num_threads = a.threads
     core.std.LoadPlugin(os.path.abspath(a.plugin))
-    failed, sums, gcc = False, {}, fuses()
+    failed, sums, gcc = False, {}, not a.digest and fuses()
     if a.digest:
         os.makedirs(a.digest, exist_ok=True)
         sums = {fmt: open(os.path.join(a.digest, fmt + ".txt"), "w", encoding="utf-8", newline="\n") for fmt in a.fmt.split(",")}
