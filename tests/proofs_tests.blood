@@ -194,9 +194,8 @@ fn rows<T: mvu.px.Px + std.Copy>(mut d: Dice, n: u64) -> bool needs { std.Unsafe
         let mean = (get(z, a, i) + get(z, b, i)) / 2.0
         ok = ok && near(get(z, to, i), if z == 4 { mean } else { std.f64.floor(mean + 0.5) }, 1e-6)
     }
-    let wide = d.plane(z, 2 * n - 1, 0)
-    mvu.px.every2<T>(to, n, wide)
-    for i in 0..n { ok = ok && get(z, to, i) == get(z, wide, 2 * i) }
+    let wide = d.plane(z, 2 * n, 0)
+    mvu.px.halve_row<T>(.Mean2, to, n, wide, wide, wide)
     mvu.px.row32(z, to, n, d.room(32 * z)) { place, first => for i in 0u64..32u64 { put(z, place, i, first + i) } }
     for i in 0..n { ok = ok && near(get(z, to, i) * (if z == 4 { 65535.0 } else { 1.0 }), i.to_f64(), 1e-3) }
     ok
@@ -210,6 +209,50 @@ test "rows of any length are written up to their last pixel, and no further" {
                 defer d.release()
                 assert rows<u8>(mut d, n) && rows<u16>(mut d, n) && rows<f32>(mut d, n)
             }
+        }
+    } }
+}
+
+/// Whether every formula gives the same for 32 pixels at once as for each by itself, on samples up to `most`.
+fn alike<T: mvu.px.Px + std.Copy>(mut d: Dice, most: u64, small: bool, max: i32) -> bool needs { std.Unsafe, Pages } {
+    let z = std.mem.size_of<T>()
+    let n = 32 + d.below(40)
+    let how = d.below(3)
+    let s = [0u64; 6]
+    for i in 0u64..6u64 {
+        s[i] = d.room(2 * n * z)
+        // Rows at either end of the range make the largest sums and the smallest.
+        let same = d.below(2) * most
+        for x in 0..2 * n { put(z, s[i], x, if how == 2 { same } else { d.sample(how, most) }) }
+    }
+    let to = d.room(n * z)
+    let one = d.room(z)
+    let ok = true
+    for k in [mvu.px.Tap.Mean2, .Mean4, .HalveLinear, .HalveCubic, .HalfCubic, .HalfWiener] {
+        mvu.px.row<T>(k, max, small, to, n, s)
+        for x in 0..n {
+            mvu.px.row<T>(k, max, small, one, 1, [s[0] + x * z, s[1] + x * z, s[2] + x * z, s[3] + x * z, s[4] + x * z, s[5] + x * z])
+            ok = ok && get(z, to, x) == get(z, one, 0)
+        }
+        if k is .HalfCubic | .HalfWiener { continue }
+        mvu.px.halve_row<T>(k, to, n, s[0], s[1], s[2])
+        for x in 0..n {
+            mvu.px.halve_row<T>(k, one, 1, s[0] + 2 * x * z, s[1] + 2 * x * z, s[2] + 2 * x * z)
+            ok = ok && get(z, to, x) == get(z, one, 0)
+        }
+    }
+    ok
+}
+test "formulas for many pixels at once agree with those for one" {
+    provide { std.Unsafe } { provide { Pages } {
+        for turn in 1u64..=400u64 {
+            let d = Dice { state: turn }
+            defer d.release()
+            assert alike<u8>(mut d, 255, true, 255)
+            assert alike<u16>(mut d, 1023, true, 1023)
+            assert alike<u16>(mut d, mvu.px.SMALL.to_u64(), true, 511)
+            assert alike<u16>(mut d, 65535, false, 65535)
+            assert alike<f32>(mut d, 65535, false, 0)
         }
     } }
 }
@@ -283,12 +326,12 @@ fn Dice.pyramid<T: mvu.px.Px + std.Copy>(mut d: Dice, g: mvu.pyramid.Geometry, g
                     let w = g.real_w / r.0
                     let h = g.real_h / r.1
                     mvu.supers.extend<T>(p, 0, w, h)
-                    if d.below(3) > 0 { mvu.supers.refine<T>(p, d.below(3).to_i32(), g.bits) } else {
+                    if d.below(3) > 0 { mvu.supers.refine<T>(p, d.below(3).to_i32(), g.bits, z == 1) } else {
                         let pitch = (w * p.pel).to_u64() + d.below(40)
                         mvu.supers.split<T>(p, d.block(z, pitch, (w * p.pel).to_u64(), (h * p.pel).to_u64(), how), pitch * z, w, h)
                     }
                 } else {
-                    mvu.supers.reduce<T>(p, below, d.below(3).to_i32(), rows)
+                    mvu.supers.reduce<T>(p, below, d.below(3).to_i32(), z == 1, rows)
                     mvu.supers.extend<T>(p, 0, p.w, p.h)
                 }
             }

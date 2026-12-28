@@ -66,15 +66,6 @@ pub fn area(v: mvu.vs.Vs, frame: u64, plane: i32) -> Area needs { mvu.vs.Sys } {
     Area { at: v.write_ptr(frame, plane), pitch: v.stride(frame, plane), w: v.width(frame, plane), h: v.height(frame, plane) }
 }
 
-@inline(always)
-fn words(b: [u8; 32]) -> simd<i16, 16> { std.simd.i16x16.load(b, 0) }
-@inline(always)
-fn bytes(v: simd<i16, 16>) -> [u8; 32] {
-    let o = [0u8; 32]
-    std.simd.i16x16.store(v, mut o, 0)
-    o
-}
-
 /// Bounds an offset, so that an address moved by it is visibly not null.
 const FAR: u64 = 0xFFFFFFFFFF
 
@@ -87,49 +78,61 @@ fn halves(from: [u64; 51], by: [u16; 51], n: u64, at: u64, pitch: u64, row: u64,
     let lower = std.simd.i16x16.splat(128)
     let upper = std.simd.i16x16.splat(half)
     for k in 0..n {
-        let p = words(mvu.px.gather(from[k] + at, pitch, row, rows))
+        let p = mvu.px.words(mvu.px.gather(from[k] + at, pitch, row, rows))
         let f = std.simd.i16x16.splat(by[k].to_i16())
         lower = lower + (p & low) * f
         upper = upper + ((p >> std.simd.i16x16.splat(8)) & low) * f
     }
     ((lower >> std.simd.i16x16.splat(8)) & low, upper)
 }
+
+/// The most bits of samples whose weighted sums fit 16 bits.
+const SMALL: i32 = 10
+
 /// Mixes one row, or `rows` rows of `w` samples of `z` bytes. The means go to `to`, 32 bytes of them; or, multiplied by the
 /// window at `win`, 32 bytes of products are added to the sums there. Sums of 16-bit samples have their upper parts in the
-/// first half of a row of `step` bytes and their lower 10 bits in the second. A block alone is not mixed.
+/// first half of a row of `step` bytes and their lower 10 bits in the second. `small` samples have whole sums in the
+/// first, and their means come back. A block alone is not mixed.
 @inline(always) @overflow(wrap)
-fn blend32(z: u64, plain: bool, to: u64, step: u64, from: [u64; 51], by: [u16; 51], n: u64, at: u64, pitch: u64, win: u64, w: u64, rows: u64) needs { std.Unsafe } {
+fn blend32(z: u64, plain: bool, small: bool, to: u64, step: u64, from: [u64; 51], by: [u16; 51], n: u64, at: u64, pitch: u64, win: u64, w: u64, rows: u64) -> simd<i16, 16> needs { std.Unsafe } {
     let row = w * z
+    let none = std.simd.i16x16.splat(0)
     match z {
         1 => {
             if plain {
                 let v = halves(from, by, n, at, pitch, row, rows, 128)
-                mvu.px.scatter32(to, step, row, rows, bytes(v.0 | (v.1 & std.simd.i16x16.splat(-256))))
-                return
+                mvu.px.scatter32(to, step, row, rows, mvu.px.bytes(v.0 | (v.1 & std.simd.i16x16.splat(-256))))
+                return none
             }
             let m = std.simd.i16x16.splat(128)
             for k in 0..n { m = m + std.simd.i16x16.widen_u8(std.simd.u8x16.from_array(mvu.px.gather16(from[k] + at, pitch, w, rows))) * std.simd.i16x16.splat(by[k].to_i16()) }
             // The mean is the upper byte, and (p * k) >> 6 the upper half of (p << 8) * (k << 2).
-            let v = mvu.px.high(m & std.simd.i16x16.splat(-256), words(mvu.px.rd<[u8; 32]>(win)))
-            mvu.px.scatter32(to, step, 2 * w, rows, bytes(words(mvu.px.gather(to, step, 2 * w, rows)) + v))
+            let v = mvu.px.high(m & std.simd.i16x16.splat(-256), mvu.px.words(mvu.px.rd<[u8; 32]>(win)))
+            mvu.px.scatter32(to, step, 2 * w, rows, mvu.px.bytes(mvu.px.words(mvu.px.gather(to, step, 2 * w, rows)) + v))
         }
         2 => {
-            // A single row may be read past its end, for the spare line of the super clip. That compiles better.
-            let m = words(if rows == 1 { mvu.px.rd<[u8; 32]>(from[0] + at) } else { mvu.px.gather(from[0] + at, pitch, row, rows) })
+            // A single row may be read past its end, for the spare line of the super clip. That compiles better, but what lies
+            // there must not come back.
+            let m = mvu.px.words(if rows == 1 && !small { mvu.px.rd<[u8; 32]>(from[0] + at) } else { mvu.px.gather(from[0] + at, pitch, row, rows) })
             if n > 1 {
                 let v = halves(from, by, n, at, pitch, row, rows, 0)
                 m = v.0 + v.1
             }
             if plain {
-                mvu.px.scatter32(to, step, row, rows, bytes(m))
-                return
+                mvu.px.scatter32(to, step, row, rows, mvu.px.bytes(m))
+                return none
             }
-            let k = words(mvu.px.rd<[u8; 32]>(win))
+            let k = mvu.px.words(mvu.px.rd<[u8; 32]>(win))
+            if small {
+                let v = mvu.px.high(m << std.simd.i16x16.splat(6), k << std.simd.i16x16.splat(4))
+                mvu.px.scatter32(to, step, row, rows, mvu.px.bytes(mvu.px.words(mvu.px.gather(to, step, row, rows)) + v))
+                return m
+            }
             let there = to + step / 2
-            let a = words(mvu.px.gather(to, step, row, rows)) + mvu.px.high(m, k)
-            let b = words(mvu.px.gather(there, step, row, rows)) + (((m * k) >> std.simd.i16x16.splat(6)) & std.simd.i16x16.splat(1023))
-            mvu.px.scatter32(to, step, row, rows, bytes(a))
-            mvu.px.scatter32(there, step, row, rows, bytes(b))
+            let a = mvu.px.words(mvu.px.gather(to, step, row, rows)) + mvu.px.high(m, k)
+            let b = mvu.px.words(mvu.px.gather(there, step, row, rows)) + (((m * k) >> std.simd.i16x16.splat(6)) & std.simd.i16x16.splat(1023))
+            mvu.px.scatter32(to, step, row, rows, mvu.px.bytes(a))
+            mvu.px.scatter32(there, step, row, rows, mvu.px.bytes(b))
         }
         _ => {
             let m = std.simd.f32x8.load(mvu.px.gather(from[0] + at, pitch, row, rows), 0)
@@ -147,6 +150,7 @@ fn blend32(z: u64, plain: bool, to: u64, step: u64, from: [u64; 51], by: [u16; 5
             mvu.px.scatter32(to, step, row, rows, o)
         }
     }
+    none
 }
 /// A row of `count` blocks of `w` x `h` samples, each to be mixed out of `n`, whose rows are `pitch` bytes apart. They go
 /// to `to`, `hop` bytes apart in rows of `step` bytes; to sums through the three windows at `windows`.
@@ -165,7 +169,7 @@ struct Strip {
 
 /// Mixes `some` rows of one block from row `first` on, 32 bytes at a time.
 @inline(always) @overflow(wrap)
-fn blend_block(z: u64, plain: bool, s: Strip, to0: u64, blocks: [u64], weights: [u16], win0: u64, n: u64, w: u64, rows: u64, first: u64, some: u64) needs { std.Unsafe } {
+fn blend_block(z: u64, plain: bool, small: bool, s: Strip, to0: u64, blocks: [u64], weights: [u16], win0: u64, n: u64, w: u64, rows: u64, first: u64, some: u64) -> simd<i16, 16> needs { std.Unsafe } {
     let to = mvu.px.solid(to0)
     let win = mvu.px.solid(win0)
     let step = mvu.px.span(s.step)
@@ -179,16 +183,19 @@ fn blend_block(z: u64, plain: bool, s: Strip, to0: u64, blocks: [u64], weights: 
     }
     let size = if plain { z } else { weight_size(z) }
     let lanes = 32 / size
+    let all = std.simd.i16x16.splat(0)
     for i in 0..some / rows {
         let y = first + i * rows
         for x in 0..(w + lanes - 1) / lanes {
             let there = to + ((y * step + x * 32) & FAR)
-            blend32(z, plain, there, step, from, by, n, (y * pitch + x * lanes * z) & FAR, pitch, win + ((y * w * size + x * 32) & FAR), w, rows)
+            all = all | blend32(z, plain, small, there, step, from, by, n, (y * pitch + x * lanes * z) & FAR, pitch, win + ((y * w * size + x * 32) & FAR), w, rows)
         }
     }
+    all
 }
 @inline(always) @overflow(wrap)
-fn blend_strip(z: u64, plain: bool, s: Strip, blocks: [u64], weights: [u16], n: u64, w: u64, h0: u64) needs { std.Unsafe } {
+fn blend_strip(z: u64, plain: bool, small: bool, s: Strip, blocks: [u64], weights: [u16], n: u64, w: u64, h0: u64) -> u16 needs { std.Unsafe } {
+    let all = std.simd.i16x16.splat(0)
     let h = mvu.px.few(h0)
     let size = if plain { z } else { weight_size(z) }
     let lanes = 32 / size
@@ -209,54 +216,60 @@ fn blend_strip(z: u64, plain: bool, s: Strip, blocks: [u64], weights: [u16], n: 
                 let from = blocks[i..i + n]
                 let by = if n > 1 { weights[i..i + n] } else { weights }
                 let win = if plain { 1 } else { s.windows + place(x.to_i32(), s.count.to_i32()).to_u64() * w * h * size }
-                if h >= rows { blend_block(z, plain, s, to, from, by, win, n, w, rows, y, some) } else {
+                all = all | (if h >= rows { blend_block(z, plain, small, s, to, from, by, win, n, w, rows, y, some) } else {
                     match h {
-                        1 => blend_block(z, plain, s, to, from, by, win, n, w, 1, 0, 1)
-                        2 => blend_block(z, plain, s, to, from, by, win, n, w, 2, 0, 2)
-                        _ => blend_block(z, plain, s, to, from, by, win, n, w, 4, 0, 4)
+                        1 => blend_block(z, plain, small, s, to, from, by, win, n, w, 1, 0, 1)
+                        2 => blend_block(z, plain, small, s, to, from, by, win, n, w, 2, 0, 2)
+                        _ => blend_block(z, plain, small, s, to, from, by, win, n, w, 4, 0, 4)
                     }
-                }
+                })
             }
         }
         y += some
     }
+    let v = std.simd.i16x16.to_array(all)
+    let any = 0u16
+    for i in 0u64..16u64 { any |= v[i].to_u16() }
+    any
 }
 // What follows makes the usual sizes and numbers known to the compiler.
 @inline(always)
-fn blend_wide(z: u64, plain: bool, s: Strip, blocks: [u64], weights: [u16], n: u64) needs { std.Unsafe } {
+fn blend_wide(z: u64, plain: bool, small: bool, s: Strip, blocks: [u64], weights: [u16], n: u64) -> u16 needs { std.Unsafe } {
     match s.w {
-        2 => blend_strip(z, plain, s, blocks, weights, n, 2, s.h)
-        4 => if s.h == 4 { blend_strip(z, plain, s, blocks, weights, n, 4, 4) } else { blend_strip(z, plain, s, blocks, weights, n, 4, s.h) }
-        8 => blend_strip(z, plain, s, blocks, weights, n, 8, s.h)
-        16 => blend_strip(z, plain, s, blocks, weights, n, 16, s.h)
-        32 => blend_strip(z, plain, s, blocks, weights, n, 32, s.h)
-        64 => blend_strip(z, plain, s, blocks, weights, n, 64, s.h)
-        _ => blend_strip(z, plain, s, blocks, weights, n, s.w & 0xE0, s.h)
+        2 => blend_strip(z, plain, small, s, blocks, weights, n, 2, s.h)
+        4 => if s.h == 4 { blend_strip(z, plain, small, s, blocks, weights, n, 4, 4) } else { blend_strip(z, plain, small, s, blocks, weights, n, 4, s.h) }
+        8 => blend_strip(z, plain, small, s, blocks, weights, n, 8, s.h)
+        16 => blend_strip(z, plain, small, s, blocks, weights, n, 16, s.h)
+        32 => blend_strip(z, plain, small, s, blocks, weights, n, 32, s.h)
+        64 => blend_strip(z, plain, small, s, blocks, weights, n, 64, s.h)
+        _ => blend_strip(z, plain, small, s, blocks, weights, n, s.w & 0xE0, s.h)
     }
 }
 @inline(always)
-fn blend(z: u64, plain: bool, s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } {
+fn blend(z: u64, plain: bool, small: bool, s: Strip, blocks: [u64], weights: [u16]) -> u16 needs { std.Unsafe } {
     match s.n {
-        1 => blend_wide(z, plain, s, blocks, weights, 1)
-        3 => blend_wide(z, plain, s, blocks, weights, 3)
-        5 => blend_wide(z, plain, s, blocks, weights, 5)
-        7 => blend_wide(z, plain, s, blocks, weights, 7)
-        _ => blend_wide(z, plain, s, blocks, weights, std.num.min(s.n, 51u64))
+        1 => blend_wide(z, plain, small, s, blocks, weights, 1)
+        3 => blend_wide(z, plain, small, s, blocks, weights, 3)
+        5 => blend_wide(z, plain, small, s, blocks, weights, 5)
+        7 => blend_wide(z, plain, small, s, blocks, weights, 7)
+        _ => blend_wide(z, plain, small, s, blocks, weights, std.num.min(s.n, 51u64))
     }
 }
 // Functions of their own, as the compiler no longer inlines reads and writes in a single one for all.
 @inline(never)
-fn put1(s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } { blend(1, true, s, blocks, weights) }
+fn put1(s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } { let _ = blend(1, true, false, s, blocks, weights) }
 @inline(never)
-fn put2(s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } { blend(2, true, s, blocks, weights) }
+fn put2(s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } { let _ = blend(2, true, false, s, blocks, weights) }
 @inline(never)
-fn put4(s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } { blend(4, true, s, blocks, weights) }
+fn put4(s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } { let _ = blend(4, true, false, s, blocks, weights) }
 @inline(never)
-fn add1(s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } { blend(1, false, s, blocks, weights) }
+fn add1(s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } { let _ = blend(1, false, false, s, blocks, weights) }
 @inline(never)
-fn add2(s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } { blend(2, false, s, blocks, weights) }
+fn add2(s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } { let _ = blend(2, false, false, s, blocks, weights) }
 @inline(never)
-fn add4(s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } { blend(4, false, s, blocks, weights) }
+fn add_small(s: Strip, blocks: [u64], weights: [u16]) -> u16 needs { std.Unsafe } { blend(2, false, true, s, blocks, weights) }
+@inline(never)
+fn add4(s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } { let _ = blend(4, false, false, s, blocks, weights) }
 
 /// Writes the means of a row of blocks of samples of `z` bytes. `blocks` has the addresses of all to mix, `weights` theirs.
 fn put(z: u64, s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } {
@@ -270,18 +283,20 @@ fn put(z: u64, s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } {
         _ => put4(s, blocks, weights)
     }
 }
-/// Adds them to sums through the windows.
-fn add(z: u64, s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } {
+/// Adds them to sums through the windows. The means of `small` ones come back ored together.
+fn add(z: u64, small: bool, s: Strip, blocks: [u64], weights: [u16]) -> u16 needs { std.Unsafe } {
+    if small { return add_small(s, blocks, weights) }
     match z {
         1 => add1(s, blocks, weights)
         2 => add2(s, blocks, weights)
         _ => add4(s, blocks, weights)
     }
+    0
 }
 
 /// Writes 32 finished sums as samples.
 @inline(always) @overflow(wrap)
-fn done32(z: u64, to: u64, sum: u64, half: u64, max: u16) needs { std.Unsafe } {
+fn done32(z: u64, small: bool, to: u64, sum: u64, half: u64, max: u16) needs { std.Unsafe } {
     match z {
         1 => {
             let t = mvu.px.rd<[u16; 32]>(sum)
@@ -290,10 +305,11 @@ fn done32(z: u64, to: u64, sum: u64, half: u64, max: u16) needs { std.Unsafe } {
             mvu.px.wr<[u8; 32]>(to, o)
         }
         2 => for i in 0u64..2u64 {
-            // 32 times the upper part cannot overflow, but its sum with the rest can.
-            let a = std.simd.u16x16.load(mvu.px.rd<[u8; 32]>(sum + 32 * i), 0) << std.simd.u16x16.splat(5)
-            let b = (std.simd.u16x16.load(mvu.px.rd<[u8; 32]>(sum + half + 32 * i), 0) + std.simd.u16x16.splat(16)) >> std.simd.u16x16.splat(5)
-            let v = std.simd.u16x16.sat_add(a, b)
+            // Without `small`, 32 times the upper part cannot overflow, but its sum with the rest can.
+            let a = std.simd.u16x16.load(mvu.px.rd<[u8; 32]>(sum + 32 * i), 0)
+            let b = if small { a } else { std.simd.u16x16.load(mvu.px.rd<[u8; 32]>(sum + half + 32 * i), 0) }
+            let c = (b + std.simd.u16x16.splat(16)) >> std.simd.u16x16.splat(5)
+            let v = if small { c } else { std.simd.u16x16.sat_add(a << std.simd.u16x16.splat(5), c) }
             let o = [0u8; 32]
             std.simd.u16x16.store(v - std.simd.u16x16.sat_sub(v, std.simd.u16x16.splat(max)), mut o, 0)
             mvu.px.wr<[u8; 32]>(to + 32 * i, o)
@@ -306,11 +322,11 @@ fn done32(z: u64, to: u64, sum: u64, half: u64, max: u16) needs { std.Unsafe } {
     }
 }
 /// Turns a row of sums, `step` bytes long, into `n` samples of `z` bytes; `spare` has room for 32.
-fn finish(z: u64, to: u64, sum: u64, step: u64, n: u64, max: u16, spare: u64) needs { std.Unsafe, mvu.vs.Libc } {
+fn finish(z: u64, small: bool, to: u64, sum: u64, step: u64, n: u64, max: u16, spare: u64) needs { std.Unsafe, mvu.vs.Libc } {
     match z {
-        1 => mvu.px.row32(1, to, n, spare) { d, at => done32(1, d, sum + 2 * at, 0, max) }
-        2 => mvu.px.row32(2, to, n, spare) { d, at => done32(2, d, sum + 2 * at, step / 2, max) }
-        _ => mvu.px.row32(4, to, n, spare) { d, at => done32(4, d, sum + 4 * at, 0, max) }
+        1 => mvu.px.row32(1, to, n, spare) { d, at => done32(1, false, d, sum + 2 * at, 0, max) }
+        2 => if small { mvu.px.row32(2, to, n, spare) { d, at => done32(2, true, d, sum + 2 * at, 0, max) } } else { mvu.px.row32(2, to, n, spare) { d, at => done32(2, false, d, sum + 2 * at, step / 2, max) } }
+        _ => mvu.px.row32(4, to, n, spare) { d, at => done32(4, false, d, sum + 4 * at, 0, max) }
     }
 }
 
@@ -369,18 +385,28 @@ pub fn lay(z: u64, to: Area, g: mvu.pyramid.Grid, nx: i32, ny: i32, windows: u64
     let sums = mvu.vs.Libc.malloc(step * by)
     defer mvu.vs.Libc.free(sums)
     let kept = 0u64
-    for y in 0..ny {
+    let small = z == 2 && bits <= SMALL
+    let y = 0i32
+    while y < ny {
         let _ = mvu.vs.Libc.memset(sums + kept * step, 0, (by - kept) * step)
         find(y, mut blocks)
         let i = y.to_u64() * some
         let row = windows + (if y == 0 { FIRST } else { place(y, ny) }).to_u64() * 3 * bx * by * size
-        add(z, Strip { to: sums, step, hop: step_x * size, count, w: bx, h: by, n, pitch, windows: row }, blocks[..], weights[i..i + some])
+        let all = add(z, small, Strip { to: sums, step, hop: step_x * size, count, w: bx, h: by, n, pitch, windows: row }, blocks[..], weights[i..i + some])
+        if all > max {
+            // Samples outside of their range: once more from the start, with sums that hold them.
+            small = false
+            y = 0
+            kept = 0
+            continue
+        }
         let top = y.to_u64() * step_y
         let done = if y == ny - 1 { by } else { step_y }
         for r in 0..done {
-            if top + r < to.h.to_u64() { finish(z, to.at + (top + r) * to.pitch, sums + r * step, step, to.w.to_u64(), max, own) }
+            if top + r < to.h.to_u64() { finish(z, small, to.at + (top + r) * to.pitch, sums + r * step, step, to.w.to_u64(), max, own) }
         }
         kept = by - step_y
         let _ = mvu.vs.Libc.memmove(sums, sums + step_y * step, kept * step)
+        y += 1
     }
 }

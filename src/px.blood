@@ -8,6 +8,9 @@ pub trait Px {
     fn real(v: Self) -> f32
     fn of_int(v: i32) -> Self
     fn of_real(v: f32) -> Self
+    /// An integer clamped to `0..=max`: first to what the type can hold, written so that the compiler sees it can pack
+    /// samples with one instruction that does the same.
+    fn capped(v: i32, max: i32) -> Self
     /// `x`, but not further than `by` from `a`. It stays as it is where that is NaN.
     fn near(x: Self, a: Self, by: Self) -> Self
 }
@@ -17,6 +20,7 @@ impl Px for u8 {
     @inline(always) fn real(v: u8) -> f32 { v.to_f32() }
     @inline(always) fn of_int(v: i32) -> u8 { v.to_u8() }
     @inline(always) fn of_real(v: f32) -> u8 { v.to_u8() }
+    @inline(always) fn capped(v: i32, max: i32) -> u8 { std.num.min(std.num.max(std.num.min(v, 255), 0).to_u8(), max.to_u8()) }
     @inline(always) fn near(x: u8, a: u8, by: u8) -> u8 { std.num.min(std.num.max(x, a - std.num.min(a, by)), a + std.num.min(255 - a, by)) }
 }
 impl Px for u16 {
@@ -25,6 +29,7 @@ impl Px for u16 {
     @inline(always) fn real(v: u16) -> f32 { v.to_f32() }
     @inline(always) fn of_int(v: i32) -> u16 { v.to_u16() }
     @inline(always) fn of_real(v: f32) -> u16 { v.to_u16() }
+    @inline(always) fn capped(v: i32, max: i32) -> u16 { std.num.min(std.num.max(std.num.min(v, 65535), 0).to_u16(), max.to_u16()) }
     @inline(always) fn near(x: u16, a: u16, by: u16) -> u16 { std.num.min(std.num.max(x, a - std.num.min(a, by)), a + std.num.min(65535 - a, by)) }
 }
 impl Px for f32 {
@@ -33,6 +38,7 @@ impl Px for f32 {
     @inline(always) fn real(v: f32) -> f32 { v }
     @inline(always) fn of_int(v: i32) -> f32 { v.to_f32() }
     @inline(always) fn of_real(v: f32) -> f32 { v }
+    @inline(always) fn capped(v: i32, max: i32) -> f32 { std.num.clamp(v, 0, max).to_f32() }
     @inline(always) fn near(x: f32, a: f32, by: f32) -> f32 {
         let y = if a - by > x { a - by } else { x }
         if a + by < y { a + by } else { y }
@@ -55,7 +61,7 @@ priv fn scaled<T: Px>(whole: i32, real: f32, shift: i32) -> T {
 @inline(always) @overflow(wrap)
 priv fn scaled_to<T: Px>(whole: i32, real: f32, shift: i32, max: i32) -> T {
     if Px.is_float<T>() { return Px.of_real<T>(real / (1i32 << shift).to_f32()) }
-    Px.of_int<T>(std.num.clamp((whole + ((1i32 << shift) >> 1)) >> shift, 0, max))
+    Px.capped<T>((whole + ((1i32 << shift) >> 1)) >> shift, max)
 }
 
 /// How a pixel follows from the six samples a .. f at -2 .. +3 around its position (or from any six rows).
@@ -63,7 +69,7 @@ priv fn scaled_to<T: Px>(whole: i32, real: f32, shift: i32, max: i32) -> T {
 pub enum Tap {
     /// the mean of c and d
     Mean2
-    /// the mean of b, c, d and e
+    /// the mean of c, d, f and e, added in this order
     Mean4
     /// (1, 3, 3, 1) / 8 on b .. e
     HalveLinear
@@ -91,7 +97,7 @@ priv fn tap<T: Px>(k: Tap, max: i32, a: T, b: T, c: T, d: T, e: T, f: T) -> T {
     let rg = Px.real(f)
     match k {
         .Mean2 => scaled<T>(ic + id, rc + rd, 1)
-        .Mean4 => scaled<T>(ib + ic + id + ie, rb + rc + rd + re, 2)
+        .Mean4 => scaled<T>(ic + id + ig + ie, rc + rd + rg + re, 2)
         .HalveLinear => scaled<T>(ib + (ic + id) * 3 + ie, std.f32.fma(rc + rd, 3.0, rb) + re, 3)
         .HalveCubic => scaled<T>(ia + ig + (ic + id) * 10 + (ib + ie) * 5, ra + (rg + (rc + rd) * 10.0 + (rb + re) * 5.0), 5)
         .HalfCubic => scaled_to<T>((ic + id) * 9 - ib - ie, std.f32.fma(rc + rd, 9.0, -(rb + re)), 4, max)
@@ -99,8 +105,118 @@ priv fn tap<T: Px>(k: Tap, max: i32, a: T, b: T, c: T, d: T, e: T, f: T) -> T {
     }
 }
 
+/// The largest samples whose sums `tap16` can hold.
+pub const SMALL: i32 = 1559
+
+@inline(always)
+priv fn all16(x: u16) -> simd<u16, 16> { std.simd.u16x16.splat(x) }
+/// The same for 16 samples that are not above `SMALL`. What would be negative ends up as 0.
 @inline(always) @overflow(wrap)
-priv fn chunk<T: Px + std.Copy>(k: Tap, max: i32, d: u64, s: [u64; 6], at: u64) needs { std.Unsafe } {
+priv fn tap16(k: Tap, max: u16, s: [simd<u16, 16>; 6]) -> simd<u16, 16> {
+    let outer = s[0] + s[5]
+    let near = s[1] + s[4]
+    let mid = s[2] + s[3]
+    match k {
+        .Mean2 => (mid + all16(1)) >> all16(1)
+        .Mean4 => (mid + s[4] + s[5] + all16(2)) >> all16(2)
+        .HalveLinear => (mid * all16(3) + near + all16(4)) >> all16(3)
+        .HalveCubic => (mid * all16(10) + near * all16(5) + outer + all16(16)) >> all16(5)
+        .HalfCubic => least(std.simd.u16x16.sat_sub(mid * all16(9) + all16(8), near) >> all16(4), max)
+        .HalfWiener => least(std.simd.u16x16.sat_sub(mid * all16(20) + outer + all16(16), near * all16(5)) >> all16(5), max)
+    }
+}
+@inline(always) @overflow(wrap)
+priv fn least(a: simd<u16, 16>, max: u16) -> simd<u16, 16> { a - std.simd.u16x16.sat_sub(a, all16(max)) }
+
+/// 16 lanes made of 32 bytes, and the other way round.
+@inline(always)
+pub fn words(b: [u8; 32]) -> simd<i16, 16> { std.simd.i16x16.load(b, 0) }
+@inline(always)
+pub fn bytes(v: simd<i16, 16>) -> [u8; 32] {
+    let o = [0u8; 32]
+    std.simd.i16x16.store(v, mut o, 0)
+    o
+}
+/// Four lanes of `a` and of `b` in turn, those from `first` on, and in the upper half those 8 further. `first` is 0 or 4,
+/// for which the compiler finds one instruction.
+@inline(always) @overflow(wrap)
+pub fn zipped(a: simd<i16, 16>, b: simd<i16, 16>, first: u64) -> simd<i16, 16> {
+    // Which byte goes where, with 255 for none.
+    let x = [255u8; 32]
+    let y = x
+    for i in 0u64..32u64 {
+        let k = i % 16
+        let at = (2 * (first + k / 4) + k % 2).to_u8()
+        if k % 4 < 2 { x[i] = at } else { y[i] = at }
+    }
+    let v = std.simd.u8x32.swizzle(std.simd.u8x32.load(bytes(a), 0), std.simd.u8x32.from_array(x))
+    let w = std.simd.u8x32.swizzle(std.simd.u8x32.load(bytes(b), 0), std.simd.u8x32.from_array(y))
+    words(std.simd.u8x32.to_array(v | w))
+}
+/// 16 lanes made of the sums whose addends `zipped` with 0 and with 4 has given, clamped to what they can hold.
+@inline(always)
+pub fn packed(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i16, 16> {
+    let x = std.simd.i32x8.to_array(a)
+    let y = std.simd.i32x8.to_array(b)
+    let v = [x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3], x[4], x[5], x[6], x[7], y[4], y[5], y[6], y[7]]
+    let o = [0i16; 16]
+    for i in 0u64..16u64 { o[i] = std.num.max(std.num.min(v[i], 32767), -32768).to_i16() }
+    std.simd.i16x16.from_array(o)
+}
+/// The two sharp taps for 16 samples of any size. Less 32768 they fit the signed lanes that sums of products want; as the
+/// weights add up to 1, that is also what the result has too little.
+@inline(always) @overflow(wrap)
+priv fn sharp16(k: Tap, max: u16, s: [[u8; 32]; 6]) -> [u8; 32] {
+    let wiener = k is .HalfWiener
+    let less = std.simd.i16x16.splat(-32768)
+    let v = [less; 6]
+    for i in 0u64..6u64 { v[i] = words(s[i]) + less }
+    let sums = [std.simd.i32x8.splat(if wiener { 16 } else { 8 }); 2]
+    for i in 0u64..2u64 {
+        let mids = std.simd.i16x16.madd(zipped(v[2], v[3], 4 * i), std.simd.i16x16.splat(if wiener { 20 } else { 9 }))
+        let sides = if wiener {
+            std.simd.i16x16.madd(zipped(v[0], v[1], 4 * i), pairs(1, -5)) + std.simd.i16x16.madd(zipped(v[5], v[4], 4 * i), pairs(1, -5))
+        } else { std.simd.i16x16.madd(zipped(v[1], v[4], 4 * i), std.simd.i16x16.splat(-1)) }
+        sums[i] = (sums[i] + mids + sides) >> std.simd.i32x8.splat(if wiener { 5 } else { 4 })
+    }
+    let o = [0u8; 32]
+    std.simd.u16x16.store(least(std.simd.u16x16.load(bytes(packed(sums[0], sums[1]) + less), 0), max), mut o, 0)
+    o
+}
+
+/// 32 pixels of `row`.
+@inline(always) @overflow(wrap)
+priv fn chunk<T: Px + std.Copy>(k: Tap, max: i32, small: bool, d: u64, s: [u64; 6], at: u64) needs { std.Unsafe } {
+    let z = std.mem.size_of<T>()
+    // A mean of two bytes is an instruction of its own, which the compiler finds in the plain loop.
+    if z == 1 && !(k is .Mean2) {
+        // Even and odd pixels apart, each in a lane of 16 bits.
+        let even = [all16(0); 6]
+        let odd = even
+        for i in 0u64..6u64 {
+            let v = std.simd.u16x16.load(rd<[u8; 32]>(s[i] + at), 0)
+            even[i] = v & all16(255)
+            odd[i] = v >> all16(8)
+        }
+        let o = [0u8; 32]
+        std.simd.u16x16.store(tap16(k, 255, even) | (tap16(k, 255, odd) << all16(8)), mut o, 0)
+        wr<[u8; 32]>(d + at, o)
+        return
+    }
+    if z == 2 && (small || k is .HalfCubic || k is .HalfWiener) {
+        for half in 0u64..2u64 {
+            let from = at + 32 * half
+            let v = [[0u8; 32]; 6]
+            for i in 0u64..6u64 { v[i] = rd<[u8; 32]>(s[i] + from) }
+            if small {
+                let w = [all16(0); 6]
+                for i in 0u64..6u64 { w[i] = std.simd.u16x16.load(v[i], 0) }
+                std.simd.u16x16.store(tap16(k, max.to_u16(), w), mut v[0], 0)
+            } else { v[0] = sharp16(k, max.to_u16(), v) }
+            wr<[u8; 32]>(d + from, v[0])
+        }
+        return
+    }
     let a = rd<[T; 32]>(s[0] + at)
     let b = rd<[T; 32]>(s[1] + at)
     let c = rd<[T; 32]>(s[2] + at)
@@ -113,18 +229,25 @@ priv fn chunk<T: Px + std.Copy>(k: Tap, max: i32, d: u64, s: [u64; 6], at: u64) 
 }
 
 /// Writes `n` pixels at `d`, clamped to `max` where `k` can overshoot. Pixel `x` is `k` of the pixels `x` at the six
-/// addresses in `s`; the sources must not overlap the destination.
+/// addresses in `s`; the sources must not overlap the destination. `small` promises that none of them is above `SMALL`.
 @inline(always) @overflow(wrap)
-pub fn row<T: Px + std.Copy>(k: Tap, max: i32, d: u64, n: u64, s: [u64; 6]) needs { std.Unsafe } {
+pub fn row<T: Px + std.Copy>(k: Tap, max: i32, small: bool, d0: u64, n: u64, s0: [u64; 6]) needs { std.Unsafe } {
     let z = std.mem.size_of<T>()
+    let d = solid(d0)
+    let s = [solid(s0[0]), solid(s0[1]), solid(s0[2]), solid(s0[3]), solid(s0[4]), solid(s0[5])]
+    if k is .HalveLinear || k is .HalfCubic {
+        // These leave out the outer two, which may lie outside of the plane.
+        s[0] = s[1]
+        s[5] = s[4]
+    }
     let x = 0u64
     while x + 32 <= n {
-        chunk<T>(k, max, d, s, x * z)
+        chunk<T>(k, max, small, d, s, x * z)
         x += 32
     }
     // The end is covered by one more, overlapping step.
     if x < n && n >= 32 {
-        chunk<T>(k, max, d, s, (n - 32) * z)
+        chunk<T>(k, max, small, d, s, (n - 32) * z)
         return
     }
     while x < n {
@@ -134,23 +257,76 @@ pub fn row<T: Px + std.Copy>(k: Tap, max: i32, d: u64, n: u64, s: [u64; 6]) need
     }
 }
 
-/// Gathers every second pixel of `s`: `n` pixels.
-@inline(never) @overflow(wrap)
-pub fn every2<T: Px + std.Copy>(d: u64, n: u64, s: u64) needs { std.Unsafe } {
+/// 32 pixels of `halve_row`.
+@inline(always) @overflow(wrap)
+priv fn halve_chunk<T: Px + std.Copy>(k: Tap, d: u64, p: u64, q: u64, r: u64) needs { std.Unsafe } {
+    match std.mem.size_of<T>() {
+        // Both samples of a pair in one lane are taken apart faster than any other way.
+        1 => {
+            let a = rd<[u16; 32]>(p)
+            let b = rd<[u16; 32]>(q)
+            let c = rd<[u16; 32]>(r)
+            let o = [0u8; 32]
+            for i in 0u64..32u64 { o[i] = tap<u8>(k, 0, a[i].to_u8(), (a[i] >> 8).to_u8(), b[i].to_u8(), (b[i] >> 8).to_u8(), c[i].to_u8(), (c[i] >> 8).to_u8()) }
+            wr<[u8; 32]>(d, o)
+        }
+        2 => {
+            let a = rd<[u32; 32]>(p)
+            let b = rd<[u32; 32]>(q)
+            let c = rd<[u32; 32]>(r)
+            let o = [0u16; 32]
+            for i in 0u64..32u64 { o[i] = tap<u16>(k, 0, a[i].to_u16(), (a[i] >> 16).to_u16(), b[i].to_u16(), (b[i] >> 16).to_u16(), c[i].to_u16(), (c[i] >> 16).to_u16()) }
+            wr<[u16; 32]>(d, o)
+        }
+        _ => {
+            let a = rd<[T; 64]>(p)
+            let b = rd<[T; 64]>(q)
+            let c = rd<[T; 64]>(r)
+            let o = [Px.of_int<T>(0); 32]
+            for i in 0u64..32u64 { o[i] = tap<T>(k, 0, a[2 * i], a[2 * i + 1], b[2 * i], b[2 * i + 1], c[2 * i], c[2 * i + 1]) }
+            wr<[T; 32]>(d, o)
+        }
+    }
+}
+/// Writes `n` pixels at `d`, each from three pairs of neighbours: `k` of a and b at `p`, c and d at `q`, e and f at `r`.
+/// The pairs of the next pixel follow behind them.
+@inline(always) @overflow(wrap)
+pub fn halve_row<T: Px + std.Copy>(k: Tap, d0: u64, n: u64, p0: u64, q0: u64, r0: u64) needs { std.Unsafe } {
     let z = std.mem.size_of<T>()
+    let d = solid(d0)
+    let p = solid(p0)
+    let q = solid(q0)
+    let r = solid(r0)
     let x = 0u64
-    // The wide read ends one pixel behind the last one used, so the last pixels go one by one.
-    while x + 16 < n {
-        let w = rd<[T; 32]>(s + 2 * x * z)
-        let o = [Px.of_int<T>(0); 16]
-        for i in 0u64..16u64 { o[i] = w[i * 2] }
-        wr<[T; 16]>(d + x * z, o)
-        x += 16
+    while x < n && n >= 32 {
+        // The last step may repeat some.
+        let at = std.num.min(x, n - 32) * z
+        halve_chunk<T>(k, d + at, p + 2 * at, q + 2 * at, r + 2 * at)
+        x += 32
     }
     while x < n {
-        wr<T>(d + x * z, rd<T>(s + 2 * x * z))
+        let at = 2 * x * z
+        wr<T>(d + x * z, tap<T>(k, 0, rd<T>(p + at), rd<T>(p + at + z), rd<T>(q + at), rd<T>(q + at + z), rd<T>(r + at), rd<T>(r + at + z)))
         x += 1
     }
+}
+
+/// Whether none of `n` samples at `s` is above `max`, a number of ones in binary.
+@overflow(wrap)
+pub fn within(s: u64, n: u64, max: u16) -> bool needs { std.Unsafe } {
+    let all = std.simd.u16x16.splat(0)
+    let x = 0u64
+    while x + 16 <= n {
+        all = all | std.simd.u16x16.load(rd<[u8; 32]>(solid(s) + 2 * x), 0)
+        x += 16
+    }
+    let last = 0u16
+    while x < n {
+        last = last | rd<u16>(s + 2 * x)
+        x += 1
+    }
+    for v in std.simd.u16x16.to_array(all) { last = last | v }
+    last & ~max == 0
 }
 
 /// The addresses at -2 .. +3 times `by` bytes around `a`.
@@ -160,7 +336,7 @@ pub fn around(a: u64, by: u64) -> [u64; 6] { [a - 2 * by, a - by, a, a + by, a +
 /// `d[x]` = the mean of `a[x]` and `b[x]`
 @inline(always)
 pub fn mean_row<T: Px + std.Copy>(d: u64, a: u64, b: u64, n: u64) needs { std.Unsafe } {
-    row<T>(.Mean2, 0, d, n, [a, a, a, b, a, a])
+    row<T>(.Mean2, 0, false, d, n, [a, a, a, b, a, a])
 }
 
 @inline(always) @overflow(wrap)

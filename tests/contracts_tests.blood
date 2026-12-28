@@ -21,7 +21,7 @@ test "wrong calls run into the contracts" {
         refused(|| { let _ = mvu.field.Layout { geo: mvu.pyramid.Geometry {}, grid: g, nx: 1, ny: 1, delta: 1 }.blocks_at(-one) })
         provide { std.Unsafe } { provide { mvu.vs.Libc } {
             refused(|| { mvu.supers.extend<u8>(p, 0, 9 * one, 8) })
-            refused(|| { mvu.supers.reduce<u8>(p, p, 0, 0) })
+            refused(|| { mvu.supers.reduce<u8>(p, p, 0, true, 0) })
             refused(|| { mvu.px.copy_rows(0, 8, 0, 8, 9 * one.to_u64(), 0) })
         } }
     }

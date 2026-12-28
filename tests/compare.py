@@ -75,9 +75,10 @@ def harsh(fmt, w, h, n):
 
 
 def wild(src):
-    """A float clip with a few infinities, NaNs, huge and tiny samples among the others; an integer clip as it is."""
-    if src.format.sample_type != vs.FLOAT: return src
-    values = np.array([np.inf, -np.inf, np.nan, 3e38, -2e36, 1e-44, -0.0], np.float32)
+    """A few samples no picture has among the others: infinities, NaNs, huge and tiny ones, or integers above their range."""
+    bits = src.format.bits_per_sample
+    if bits in (8, 16): return src
+    values = np.array([np.inf, -np.inf, np.nan, 3e38, -2e36, 1e-44, -0.0], np.float32) if bits == 32 else np.array([65535, 1 << bits, 40000], np.uint16)
     def strew(n, f):
         g = f.copy()
         for p in range(f.format.num_planes):

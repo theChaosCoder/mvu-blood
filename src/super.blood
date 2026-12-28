@@ -114,13 +114,15 @@ fn build<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, s: Spec, src: u64, pel: u64, key
         bits: f.bits
     }
     let gray = v.gray(f.sample, f.bits)
-    let tmp = mvu.vs.Libc.malloc((g.w * f.bytes).to_u64() * 4)
+    // Twice the width of level 1, which may be larger than half of level 0 by its padding.
+    let tmp = mvu.vs.Libc.malloc(((g.w + g.hpad) * f.bytes).to_u64())
     defer mvu.vs.Libc.free(tmp)
     // Planes of a clip that already is a super clip would otherwise stay in front of the new ones.
     for level in 0..s.levels { keys.delete("Level$level") }
 
     for plane in 0..g.planes() {
         let p = g.base(plane)
+        let small = f.bytes == 1 || small_samples(v, src, plane, f.bits)
         for level in 0..s.levels {
             let below = p
             if level > 0 { p = p.above(g) }
@@ -131,10 +133,10 @@ fn build<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, s: Spec, src: u64, pel: u64, key
                 let h = v.height(src, plane)
                 mvu.px.copy_rows(p.inner(), p.pitch, v.read_ptr(src, plane), v.stride(src, plane), (w * f.bytes).to_u64(), h.to_u64())
                 extend<T>(p, 0, w, h)
-                if pel != 0 { split<T>(p, v.read_ptr(pel, plane), v.stride(pel, plane), w, h) } else { refine<T>(p, s.sharp, f.bits) }
+                if pel != 0 { split<T>(p, v.read_ptr(pel, plane), v.stride(pel, plane), w, h) } else { refine<T>(p, s.sharp, f.bits, small) }
             } else {
                 if p.w > 0 && p.h > 0 {
-                    reduce<T>(p, below, s.rfilter, tmp)
+                    reduce<T>(p, below, s.rfilter, small, tmp)
                     extend<T>(p, 0, p.w, p.h)
                 } else {
                     // Chroma with 1 pixel of padding shrinks to nothing on tiny clips. No block lies there.
@@ -147,6 +149,17 @@ fn build<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, s: Spec, src: u64, pel: u64, key
     g.each { key, mut x => keys.set_int(key, x.to_i64()) }
     let grid = s.grid
     grid.each { key, mut x => keys.set_int(key, x.to_i64()) }
+}
+
+/// Whether the samples of a plane are few enough for sums in 16 bits: 10 bits at most, and none above their range, which
+/// VapourSynth does not rule out.
+fn small_samples(v: mvu.vs.Vs, src: u64, plane: i32, bits: i32) -> bool needs { mvu.vs.Sys } {
+    let max = (1i32 << std.num.min(bits, 16i32)) - 1
+    if max > mvu.px.SMALL { return false }
+    let at = v.read_ptr(src, plane)
+    let pitch = v.stride(src, plane)
+    for y in 0..v.height(src, plane).to_u64() { if !mvu.px.within(at + y * pitch, v.width(src, plane).to_u64(), max.to_u16()) { return false } }
+    true
 }
 
 /// Repeats the edges of the `w` x `h` picture inside sub-pel plane `i` out to the padded size.
@@ -171,62 +184,61 @@ fn extend<T: mvu.px.Px + std.Copy>(p: mvu.pyramid.Plane, i: u64, w: i32, h: i32)
     mvu.px.copy_rows(last + p.pitch, p.pitch, last, 0, full * z, p.full_h().to_u64() - bottom)
 }
 
-/// Halves `s` into `d`, both ways with the same filter: down first, then across the result's even and odd pixels.
-/// `tmp` holds four rows of `s`.
+/// Halves `s` into `d`, both ways with the same filter: down first, then across the pairs of the result. `tmp` holds a
+/// row of twice the width of `d`.
 @overflow(wrap)
-fn reduce<T: mvu.px.Px + std.Copy>(d: mvu.pyramid.Plane, s: mvu.pyramid.Plane, rfilter: i32, tmp: u64) needs { std.Unsafe }
+fn reduce<T: mvu.px.Px + std.Copy>(d: mvu.pyramid.Plane, s: mvu.pyramid.Plane, rfilter: i32, small: bool, tmp: u64) needs { std.Unsafe }
     requires d.w > 0 && 2 * d.w <= s.w + s.hpad && d.h > 0 && 2 * d.h <= s.h + s.vpad
 {
     let z = std.mem.size_of<T>()
     let w = d.w.to_u64()
     let h = d.h.to_u64()
-    let even = tmp + 2 * w * z
-    let odd = even + w * z
     let end = (w - 1) * z
     for y in 0..h {
         let to = d.inner() + y * d.pitch
         let from = s.inner() + 2 * y * s.pitch
         let next = from + s.pitch
         if rfilter == 0 {
-            mvu.px.every2<T>(even, w, from)
-            mvu.px.every2<T>(odd, w, from + z)
-            mvu.px.every2<T>(tmp, w, next + z)
-            mvu.px.every2<T>(tmp + w * z, w, next)
-            mvu.px.row<T>(.Mean4, 0, to, w, [even, even, odd, tmp, tmp + w * z, even])
+            mvu.px.halve_row<T>(.Mean4, to, w, from, from, next)
             continue
         }
-        if y == 0 || y == h - 1 { mvu.px.mean_row<T>(tmp, from, next, 2 * w) } else { halve<T>(tmp, 2 * w, mvu.px.around(from, s.pitch), rfilter) }
-        mvu.px.every2<T>(even, w, tmp)
-        mvu.px.every2<T>(odd, w, tmp + z)
-        mvu.px.mean_row<T>(to, even, odd, 1)
-        if w > 2 { halve<T>(to + z, w - 2, [even, odd, even + z, odd + z, even + 2 * z, odd + 2 * z], rfilter) }
-        mvu.px.mean_row<T>(to + end, even + end, odd + end, 1)
+        let around = mvu.px.around(from, s.pitch)
+        if y == 0 || y == h - 1 { mvu.px.mean_row<T>(tmp, from, next, 2 * w) } else {
+            if rfilter == 1 { mvu.px.row<T>(.HalveLinear, 0, small, tmp, 2 * w, around) } else { mvu.px.row<T>(.HalveCubic, 0, small, tmp, 2 * w, around) }
+        }
+        mvu.px.mean_row<T>(to, tmp, tmp + z, 1)
+        if w > 2 {
+            let one = tmp + 2 * z
+            if rfilter == 1 { mvu.px.halve_row<T>(.HalveLinear, to + z, w - 2, tmp, one, one + 2 * z) } else { mvu.px.halve_row<T>(.HalveCubic, to + z, w - 2, tmp, one, one + 2 * z) }
+        }
+        mvu.px.mean_row<T>(to + end, tmp + 2 * end, tmp + 2 * end + z, 1)
     }
 }
 
-@inline(always)
-fn halve<T: mvu.px.Px + std.Copy>(d: u64, n: u64, s: [u64; 6], rfilter: i32) needs { std.Unsafe } {
-    if rfilter == 1 { mvu.px.row<T>(.HalveLinear, 0, d, n, s) } else { mvu.px.row<T>(.HalveCubic, 0, d, n, s) }
-}
-
-/// Fills the sub-pel planes from plane 0.
-fn refine<T: mvu.px.Px + std.Copy>(p: mvu.pyramid.Plane, sharp: i32, bits: i32) needs { std.Unsafe, mvu.vs.Libc } {
+/// Fills the sub-pel planes from plane 0. `small` promises that no sample is above `mvu.px.SMALL`.
+fn refine<T: mvu.px.Px + std.Copy>(p: mvu.pyramid.Plane, sharp: i32, bits: i32, small: bool) needs { std.Unsafe, mvu.vs.Libc } {
     if p.pel == 1 { return }
     // Half-pel positions: right, down and both, numbered as in a plane of `pel` x `pel` samples.
     let right = p.pel.to_u64() / 2
     let down = right * p.pel.to_u64()
     let full = p.at
     let max = if bits == 32 { 1 } else { (1i32 << bits) - 1 }
-    half<T>(p, full + right * p.sub, full, false, sharp, max)
-    half<T>(p, full + down * p.sub, full, true, sharp, max)
-    if sharp == 0 { diagonal<T>(p, full + (right + down) * p.sub, full) } else { half<T>(p, full + (right + down) * p.sub, full + down * p.sub, false, sharp, max) }
+    let beside = full + right * p.sub
+    let below = full + down * p.sub
+    let both = below + right * p.sub
+    // All three in one go down the plane, as long as their sources are at hand.
+    for y in 0..p.full_h().to_u64() {
+        half<T>(p, y, beside, full, false, sharp, max, small)
+        half<T>(p, y, below, full, true, sharp, max, small)
+        if sharp == 0 { diagonal<T>(p, y, both, full, small) } else { half<T>(p, y, both, below, false, sharp, max, small) }
+    }
     if p.pel == 4 { quarters<T>(p) }
 }
 
-/// Interpolates half a pixel to the right of or below every pixel of `s`.
+/// Interpolates half a pixel to the right of or below every pixel of row `y` of `s`.
 /// Near the edges the filter falls back to the mean of two, and the last pixel is repeated.
 @overflow(wrap)
-fn half<T: mvu.px.Px + std.Copy>(p: mvu.pyramid.Plane, d: u64, s: u64, vertical: bool, sharp: i32, max: i32) needs { std.Unsafe, mvu.vs.Libc } {
+priv fn half<T: mvu.px.Px + std.Copy>(p: mvu.pyramid.Plane, y: u64, d: u64, s: u64, vertical: bool, sharp: i32, max: i32, small: bool) needs { std.Unsafe, mvu.vs.Libc } {
     let z = std.mem.size_of<T>()
     let w = p.full_w().to_u64()
     let h = p.full_h().to_u64()
@@ -234,52 +246,47 @@ fn half<T: mvu.px.Px + std.Copy>(p: mvu.pyramid.Plane, d: u64, s: u64, vertical:
     let lead: u64 = if sharp == 0 { n - 1 } else { if n - 1 < sharp.to_u64() { n - 1 } else { sharp.to_u64() } }
     let tail: u64 = sharp.to_u64() + 2
     let end = if n > lead + tail { n - tail } else { lead }
-    for y in 0..h {
-        let to = d + y * p.pitch
-        let from = s + y * p.pitch
-        if vertical {
-            if y == h - 1 {
-                let _ = mvu.vs.Libc.memcpy(to, from, w * z)
-            } else {
-                if y < lead || y >= end { mvu.px.mean_row<T>(to, from, from + p.pitch, w) } else { interpolate<T>(to, from, p.pitch, w, sharp, max) }
-            }
+    let to = d + y * p.pitch
+    let from = s + y * p.pitch
+    if vertical {
+        if y == h - 1 {
+            let _ = mvu.vs.Libc.memcpy(to, from, w * z)
         } else {
-            mvu.px.mean_row<T>(to, from, from + z, lead)
-            if end > lead { interpolate<T>(to + lead * z, from + lead * z, z, end - lead, sharp, max) }
-            mvu.px.mean_row<T>(to + end * z, from + end * z, from + end * z + z, w - 1 - end)
-            mvu.px.wr<T>(to + (w - 1) * z, mvu.px.rd<T>(from + (w - 1) * z))
+            if y < lead || y >= end { mvu.px.mean_row<T>(to, from, from + p.pitch, w) } else { interpolate<T>(to, from, p.pitch, w, sharp, max, small) }
         }
+        return
     }
+    mvu.px.mean_row<T>(to, from, from + z, lead)
+    if end > lead { interpolate<T>(to + lead * z, from + lead * z, z, end - lead, sharp, max, small) }
+    mvu.px.mean_row<T>(to + end * z, from + end * z, from + end * z + z, w - 1 - end)
+    mvu.px.wr<T>(to + (w - 1) * z, mvu.px.rd<T>(from + (w - 1) * z))
 }
 
 @inline(always)
-fn interpolate<T: mvu.px.Px + std.Copy>(d: u64, s: u64, by: u64, n: u64, sharp: i32, max: i32) needs { std.Unsafe } {
+fn interpolate<T: mvu.px.Px + std.Copy>(d: u64, s: u64, by: u64, n: u64, sharp: i32, max: i32, small: bool) needs { std.Unsafe } {
     let at = mvu.px.around(s, by)
     if sharp == 1 {
-        mvu.px.row<T>(.HalfCubic, max, d, n, at)
+        mvu.px.row<T>(.HalfCubic, max, small, d, n, at)
     } else {
-        mvu.px.row<T>(.HalfWiener, max, d, n, at)
+        mvu.px.row<T>(.HalfWiener, max, small, d, n, at)
     }
 }
 
-/// The bilinear sample half a pixel right of and below every pixel.
+/// The bilinear samples half a pixel right of and below every pixel of row `y`.
 @overflow(wrap)
-fn diagonal<T: mvu.px.Px + std.Copy>(p: mvu.pyramid.Plane, d: u64, s: u64) needs { std.Unsafe } {
+priv fn diagonal<T: mvu.px.Px + std.Copy>(p: mvu.pyramid.Plane, y: u64, d: u64, s: u64, small: bool) needs { std.Unsafe } {
     let z = std.mem.size_of<T>()
     let w = p.full_w().to_u64()
-    let h = p.full_h().to_u64()
     let e = (w - 1) * z
-    for y in 0..h {
-        let to = d + y * p.pitch
-        let a = s + y * p.pitch
-        let b = a + p.pitch
-        if y < h - 1 {
-            mvu.px.row<T>(.Mean4, 0, to, w - 1, [a, a, a + z, b, b + z, a])
-            mvu.px.mean_row<T>(to + e, a + e, b + e, 1)
-        } else {
-            mvu.px.mean_row<T>(to, a, a + z, w - 1)
-            mvu.px.wr<T>(to + e, mvu.px.rd<T>(a + e))
-        }
+    let to = d + y * p.pitch
+    let a = s + y * p.pitch
+    let b = a + p.pitch
+    if y < p.full_h().to_u64() - 1 {
+        mvu.px.row<T>(.Mean4, 0, small, to, w - 1, [a, a, a, a + z, b + z, b])
+        mvu.px.mean_row<T>(to + e, a + e, b + e, 1)
+    } else {
+        mvu.px.mean_row<T>(to, a, a + z, w - 1)
+        mvu.px.wr<T>(to + e, mvu.px.rd<T>(a + e))
     }
 }
 
