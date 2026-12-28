@@ -6,7 +6,7 @@ Speed of `Super` + `AnalyseMany` + `Degrain` with radius 2 against the original,
 
 | File | Needs |
 |---|---|
-| `linux-x64` | AVX2 and glibc 2.34, as in Debian 12 and Ubuntu 22.04 |
+| `linux-x64` | AVX2 and glibc 2.34 or newer, for example Debian 12 or Ubuntu 22.04 |
 | `windows-x64` | AVX2, Windows 10 or 11, and the Visual C++ runtime, as VapourSynth does |
 | `macos-arm64` | macOS 15 |
 | `macos-x64` | AVX2 and macOS 15 |

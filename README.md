@@ -32,7 +32,7 @@ branch [`fast`](https://github.com/theChaosCoder/mvu-blood/tree/fast), whose sea
 
 | File | Needs |
 |---|---|
-| `linux-x64` | AVX2 and glibc 2.34, as in Debian 12 and Ubuntu 22.04 |
+| `linux-x64` | AVX2 and glibc 2.34 or newer, for example Debian 12 or Ubuntu 22.04 |
 | `windows-x64` | AVX2, Windows 10 or 11, and the Visual C++ runtime, as VapourSynth does |
 | `macos-arm64` | macOS 15 |
 | `macos-x64` | AVX2 and macOS 15 |
@@ -187,6 +187,9 @@ On an Apple M4 with macOS 27, 8 bits, one thread, against the original from PyPI
 | `SADMask` | 2254 / 2615 (116 %) |
 | `SCDetection` | 7265 / 7970 (110 %) |
 | `Super` + `AnalyseMany` + `Degrain2` | 25.2 / 40.2 (160 %) |
+
+On Intel processors: GitHub's Xeons 8370C and 8573C gave much the same picture as AMD's. On its Mac with a Core i7-8700B of 2018
+the last row of the first table ran at 129 to 145 % of the original's speed, but `Compensate` with 8 bits at half of it.
 
 `bench/versus.py build/mvub.so --rounds 3` repeats the first column, `--fmt` and `--threads` give the others. It runs on a
 synthetic picture; `--clip FILE.y4m` takes a real one.

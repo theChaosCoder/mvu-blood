@@ -97,7 +97,7 @@ jobs:
       - name: Test
         # The tests fence memory with mmap, which Windows does not have.
         if: runner.os != 'Windows'
-        run: blood check && blood test --release
+        run: blood check && blood test --release --timeout 120
       # Here and not below, since ARM Macs are scarce at GitHub.
       - if: runner.os == 'macOS'
         uses: ./.github/actions/compare

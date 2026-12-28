@@ -901,7 +901,7 @@ def main():
     a = ap.parse_args()
     core.num_threads = a.threads
     core.std.LoadPlugin(os.path.abspath(a.plugin))
-    failed, sums, gcc = False, {}, fuses()
+    failed, sums, gcc = False, {}, not a.digest and fuses()
     if a.digest:
         os.makedirs(a.digest, exist_ok=True)
         sums = {fmt: open(os.path.join(a.digest, fmt + ".txt"), "w", encoding="utf-8", newline="\n") for fmt in a.fmt.split(",")}
