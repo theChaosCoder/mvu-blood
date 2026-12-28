@@ -204,12 +204,13 @@ def usual(kw, pel=2):
 
 def shortcuts(make, levels=2):
     """Whether the usual search has shortcuts for a clip of vectors: on at least so many levels, for blocks of 64 pixels or more."""
-    try: c = make()
-    except vs.Error: return False
     def fits(p):
         name = next((k for k in p if k.endswith("AnalysisLevels")), "")[:-len("Levels")]
         return name != "" and p[name + "Levels"] >= levels and p[name + "BlkSizeX"] * p[name + "BlkSizeY"] >= 64
-    return any(fits(f.props) for f in (c[0] if isinstance(c, list) else c).frames(close=True))
+    try:
+        c = make()
+        return any(fits(f.props) for f in (c[0] if isinstance(c, list) else c).frames(close=True))
+    except vs.Error: return False
 
 
 def measured(A, sup, kw):

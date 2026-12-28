@@ -75,7 +75,8 @@ gives the original's wider search. Blocks of 4x4 and 8x4 would lose 1 to 3 % in 
 
 - Vectors are refined by luma alone. Chroma has its say about the vector to start from, and about whether the refined one is
   better. `mvlambda` shrinks by the share of chroma, since it is weighed against luma alone; it stays that small for the choice
-  of the start and for the wide search after a bad match, where chroma counts.
+  of the start and for the wide search after a bad match, where chroma counts. Where luma cannot tell two vectors apart, chroma no
+  longer decides: on a made-up clip that moves by exactly half a step of a vector the SADs rose by up to half.
 - Coarser levels try a hexagon and the 8 vectors around its best one instead of all up to 2 pixels away. The finest level
   tries the 4 next to the start, and only if one of them is better the 8 around it.
 - The finest level does not try the zero vector for its own sake, since the coarser ones did, unless `globalmv` is off.
