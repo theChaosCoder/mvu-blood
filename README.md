@@ -98,8 +98,8 @@ Frames per second, original / port, 1920x1080, `blksize=16`, `overlap=8` unless 
 Measured on 4 virtual cores of an AMD EPYC 7543, one thread unless stated, both plugins in turn, the best of 3 rounds. The
 machine is shared: single values are off by up to 15 %.
 
-`bench/versus.py build/mvub.so` repeats this. It runs on a synthetic picture. On real clips `Analyse` is about level with the
-original, and `Degrain` 25 to 50 % faster.
+`bench/versus.py build/mvub.so` repeats this. It runs on a synthetic picture; `--clip FILE.y4m` takes a real one.
+`bench/quality.py` denoises real clips with both plugins and compares the pictures.
 
 Blood's `std.simd` has no `vpsadbw`, the instruction for sums of absolute differences. `block.blood` writes them in a form
 that LLVM 19 turns into it. Another version of LLVM may not, which would show only in the speed.

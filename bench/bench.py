@@ -75,12 +75,15 @@ def main():
     ap.add_argument("--threads", type=int, default=1); ap.add_argument("--frames", type=int, default=16)
     ap.add_argument("--fmt", default="YUV420P8"); ap.add_argument("--size", default="1920x1080")
     ap.add_argument("--repeats", type=int, default=2); ap.add_argument("--cases", default=""); ap.add_argument("--json")
+    ap.add_argument("--clip", help="y4m file to take the pictures from, 4:2:0 with 8 bits")
     a = ap.parse_args()
     core.num_threads = a.threads
     if a.plugin: core.std.LoadPlugin(a.plugin)
     m = getattr(core, a.ns)
-    w, h = map(int, a.size.split("x"))
-    src = make_source(w, h, a.frames, getattr(vs, a.fmt))
+    if a.clip:
+        import quality
+        src = pin(quality.clip(quality.read(a.clip, a.frames), getattr(vs, a.fmt)))
+    else: src = make_source(*map(int, a.size.split("x")), a.frames, getattr(vs, a.fmt))
     kw = dict(blksize=16, overlap=8)
     given = getattr(core, a.inputs)
     sup = pin(given.Super(src, **kw)); one = pin(given.Super(src, onelevel=True, **kw))
