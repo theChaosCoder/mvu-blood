@@ -3,6 +3,7 @@
 The first frames of every clip get noise, the same in every run. Both plugins denoise them, and both results are held against
 the clean frames. "gain" is the port minus the original in dB: 0 means no loss. "alike" is the PSNR between the two results.
 Usage: quality.py --plugin build/mvub.so --clips DIR [--noise 3] [--radius 2] [--frames 7] [--args blksize=8,overlap=4]
+With --again blksize=8,overlap=4 both plugins search again with Recalculate, from the original's vectors.
 
 https://media.xiph.org/video/derf/y4m has clips. Their first 72 MB are enough: curl -r 0-74700000 -O URL
 """
@@ -62,14 +63,16 @@ def one(job):
     clean = read(path, a.frames)
     rng = np.random.default_rng(7)
     noisy = clip([[p + rng.standard_normal(p.shape, np.float32) * a.noise for p in f] for f in clean], getattr(vs, a.fmt))
-    opt = {k: int(v) for k, v in (x.split("=") for x in a.args.split(",") if x)}
+    numbers = lambda text: {k: int(v) for k, v in (x.split("=") for x in text.split(",") if x)}
+    opt = numbers(a.args)
     grid = {"blksize": 16, "overlap": 8, **{k: opt.pop(k) for k in ("blksize", "overlap", "pel") if k in opt}}
     middle = range(a.radius, len(clean) - a.radius)
     out, sad = {}, {}
     for ns in ("mvu", "mvub"):
         m = getattr(core, ns)
         s = m.Super(noisy, **grid)
-        v = m.AnalyseMany(s, radius=a.radius, **opt)
+        v = (core.mvu if a.again else m).AnalyseMany(s, radius=a.radius, **opt)
+        if a.again: v = m.Recalculate(s, v, **numbers(a.again))
         d = m.Degrain(noisy, s, v, thsad=a.thsad, thscd1=a.thscd1)
         out[ns] = [[back(f[p], noisy.format, p) for p in range(3)] for f in (d.get_frame(i) for i in middle)]
         sad[ns] = np.mean([np.mean(np.asarray(x.get_frame(i).props["MVUtensilsAnalysisSAD"], np.float64)) for x in v for i in middle])
@@ -85,10 +88,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--plugin", required=True); ap.add_argument("--clips", required=True)
     ap.add_argument("--noise", type=float, default=3); ap.add_argument("--radius", type=int, default=2); ap.add_argument("--frames", type=int, default=7)
-    ap.add_argument("--thsad", type=int, default=600); ap.add_argument("--thscd1", type=int, default=1200); ap.add_argument("--fmt", default="YUV420P8"); ap.add_argument("--args", default="")
+    ap.add_argument("--thsad", type=int, default=600); ap.add_argument("--thscd1", type=int, default=1200); ap.add_argument("--fmt", default="YUV420P8"); ap.add_argument("--args", default=""); ap.add_argument("--again", default="")
     ap.add_argument("--jobs", type=int, default=3)
     a = ap.parse_args()
-    print(f"{a.fmt}, noise {a.noise}, radius {a.radius}, thsad {a.thsad} {a.args}")
+    print(f"{a.fmt}, noise {a.noise}, radius {a.radius}, thsad {a.thsad} {a.args}{' again ' * bool(a.again)}{a.again}")
     print(f"{'clip':24s}{'original Y':>11s}{'gain Y':>9s}{'gain U':>9s}{'gain V':>9s}{'alike Y':>9s}{'max diff':>9s}{'mean SAD':>10s}{'port':>9s}")
     rows = []
     with ProcessPoolExecutor(a.jobs) as pool:
