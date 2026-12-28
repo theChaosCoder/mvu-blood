@@ -123,9 +123,7 @@ fn put8(a: u64, v: simd<i32, 8>) needs { std.Unsafe } { mvu.px.wr<[i32; 8]>(a, s
 /// Puts the vectors of a row on the desk, the forward ones out of the first two layers. Tells where they lead.
 @overflow(wrap)
 fn trace(p: mvu.pyramid.Plane, r: mvu.enlarge.Row, d: Desk) -> mvu.flow.Seen needs { std.Unsafe } {
-    let low = all(0)
-    let right = all(0)
-    let bottom = all(0)
+    let seen = mvu.flow.Seen8.none()
     let y = all((r.y + p.vpad) * p.pel)
     for i in 0..(mvu.px.span(r.w) + 7) / 8 {
         let lanes = all(8 * i.to_i32()) + std.simd.i32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
@@ -136,19 +134,10 @@ fn trace(p: mvu.pyramid.Plane, r: mvu.enlarge.Row, d: Desk) -> mvu.flow.Seen nee
             let vx = r.whole8(layer, 8 * i) - all(32768)
             let vy = r.whole8(layer + 1, 8 * i) - all(32768)
             put8(mvu.px.solid(to) + 32 * i, (vx & all(65535)) | (vy << all(16)))
-            let ex = std.simd.i32x8.select(in_row, x + vx, all(0))
-            let ey = std.simd.i32x8.select(in_row, y + vy, all(0))
-            low = std.simd.i32x8.min(low, std.simd.i32x8.min(ex, ey))
-            right = std.simd.i32x8.max(right, ex)
-            bottom = std.simd.i32x8.max(bottom, ey)
+            seen.add(std.simd.i32x8.select(in_row, x + vx, all(0)), std.simd.i32x8.select(in_row, y + vy, all(0)))
         }
     }
-    mvu.flow.Seen { low: -highest(all(0) - low), right: highest(right), bottom: highest(bottom) }
-}
-fn highest(v: simd<i32, 8>) -> i32 {
-    let most = std.simd.i32x8.lane(v, 0)
-    for x in std.simd.i32x8.to_array(v) { most = std.num.max(most, x) }
-    most
+    seen.outermost()
 }
 
 /// The samples along a vector: how many there are, and how far each is from the one before, in 256ths of a sub-pel step.

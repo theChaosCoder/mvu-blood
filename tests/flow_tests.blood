@@ -265,7 +265,7 @@ test "every pixel comes from where its vector leads, and nothing is read outside
             let planes = [d.pictured(l, (1, 1), z), d.pictured(l, ratio, z), d.pictured(l, ratio, z)]
             let format = mvu.vs.Format { family: mvu.vs.YUV, sample: 0, bits: 8, bytes: 1, ssw: mvu.pyramid.log2(ratio.0), ssh: mvu.pyramid.log2(ratio.1), planes: if d.below(4) == 0 { 1 } else { 3 } }
             let done = [0i32; 3]
-            let good = l.covers()
+            let good = l.covers(ratio)
             layers.each_row(mvu.vs.Info { format, fps_num: 1, fps_den: 1, width: l.geo.real_w, height: l.geo.real_h, frames: 1 }) { p, r =>
                 let to = d.room(r.w * z)
                 let scale = if p == 0 { (1i32, 1i32) } else { ratio }
@@ -403,7 +403,7 @@ test "the blocks of every clip that Analyse can make cover the picture" {
                     assert why == ""
                     return
                 } }
-                assert l.covers()
+                assert l.covers((2, 2))
             }
         }
     }

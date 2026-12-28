@@ -37,12 +37,15 @@ pub fn mvu.filter.Making.flow(mut m: mvu.filter.Making, both: bool, misfit: str)
     mvu.enlarge.check_axes(layout.axes(geo.ratio(1)))?
     // Vectors never lead a block out of the padded plane, and so no pixel between the blocks either. That is all that keeps
     // the pixels in it: the blocks have to cover the picture, as those of every vector clip do that is not made up.
-    mvu.filter.check(layout.covers(), "the blocks of the vector clip don't cover the picture")?
+    mvu.filter.check(layout.covers(geo.ratio(1)), "the blocks of the vector clip don't cover the picture")?
     Source { clip, super, vi, geo, vectors: [back, fore], layout, cut }
 }
+/// Whether they do, in luma and in planes with the given subsampling. Blocks of an odd size would drift away from their place there.
 @overflow(wrap)
-fn mvu.field.Layout.covers(l: mvu.field.Layout) -> bool {
-    l.nx.to_i64() * l.step_x().to_i64() + l.grid.ox.to_i64() >= l.geo.real_w.to_i64() && l.ny.to_i64() * l.step_y().to_i64() + l.grid.oy.to_i64() >= l.geo.real_h.to_i64()
+fn mvu.field.Layout.covers(l: mvu.field.Layout, ratio: (i32, i32)) -> bool {
+    l.grid.bx % ratio.0 == 0 && l.grid.by % ratio.1 == 0
+        && l.nx.to_i64() * l.step_x().to_i64() + l.grid.ox.to_i64() >= l.geo.real_w.to_i64()
+        && l.ny.to_i64() * l.step_y().to_i64() + l.grid.oy.to_i64() >= l.geo.real_h.to_i64()
 }
 
 /// Vectors go up to 32767 in each direction. They are scaled up with this added, so that fractions of them are dropped downwards.
@@ -144,14 +147,32 @@ struct Seen {
     bottom: i32
 }
 /// Whether all of them lie in the plane. Then what is read there does, too.
-fn Seen.inside(s: Seen, p: mvu.pyramid.Plane) -> bool { s.low >= 0 && s.right < (p.w + 2 * p.hpad) * p.pel && s.bottom < (p.h + 2 * p.vpad) * p.pel }
+fn Seen.inside(s: Seen, p: mvu.pyramid.Plane) -> bool { s.low >= 0 && s.right < p.full_w() * p.pel && s.bottom < p.full_h() * p.pel }
+/// The same while they are looked at, eight at a time.
+@derive(Copy)
+pub struct Seen8 {
+    low: simd<i32, 8>
+    right: simd<i32, 8>
+    bottom: simd<i32, 8>
+}
+@inline(always)
+pub fn Seen8.none() -> Seen8 { Seen8 { low: all(0), right: all(0), bottom: all(0) } }
+@inline(always)
+pub fn Seen8.add(mut s: Seen8, x: simd<i32, 8>, y: simd<i32, 8>) {
+    s.low = std.simd.i32x8.min(s.low, std.simd.i32x8.min(x, y))
+    s.right = std.simd.i32x8.max(s.right, x)
+    s.bottom = std.simd.i32x8.max(s.bottom, y)
+}
+pub fn Seen8.outermost(s: Seen8) -> Seen {
+    let o = Seen { low: 0, right: 0, bottom: 0 }
+    for i in 0u64..8u64 { o = Seen { low: std.num.min(o.low, std.simd.i32x8.lane(s.low, i)), right: std.num.max(o.right, std.simd.i32x8.lane(s.right, i)), bottom: std.num.max(o.bottom, std.simd.i32x8.lane(s.bottom, i)) } }
+    o
+}
 
 /// Writes to the row's spare room how many bytes behind the start of the plane each of its pixels is to be taken from.
 @inline(always) @overflow(wrap)
 fn places(p: mvu.pyramid.Plane, r: mvu.enlarge.Row, way: Way, log: i32) -> Seen needs { std.Unsafe } {
-    let low = all(0)
-    let right = all(0)
-    let bottom = all(0)
+    let seen = Seen8.none()
     let to = mvu.px.solid(r.spare)
     let w = mvu.px.span(r.w)
     for i in 0..(w + 7) / 8 {
@@ -159,14 +180,10 @@ fn places(p: mvu.pyramid.Plane, r: mvu.enlarge.Row, way: Way, log: i32) -> Seen 
         let from = std.num.min(8 * i, w - 8)
         let x = way.go(r, 0, from) + ((std.simd.i32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7]) + all(from.to_i32() + p.hpad)) << all(log))
         let y = way.go(r, 1, from) + all((r.y + p.vpad) << log)
-        low = std.simd.i32x8.min(low, std.simd.i32x8.min(x, y))
-        right = std.simd.i32x8.max(right, x)
-        bottom = std.simd.i32x8.max(bottom, y)
+        seen.add(x, y)
         mvu.px.wr<[i32; 8]>(to + 4 * from, std.simd.i32x8.to_array(p.places8(log, x, y)))
     }
-    let seen = Seen { low: 0, right: 0, bottom: 0 }
-    for i in 0u64..8u64 { seen = Seen { low: std.num.min(seen.low, std.simd.i32x8.lane(low, i)), right: std.num.max(seen.right, std.simd.i32x8.lane(right, i)), bottom: std.num.max(seen.bottom, std.simd.i32x8.lane(bottom, i)) } }
-    seen
+    seen.outermost()
 }
 /// How many bytes behind the start of the plane 8 positions lie, as 32-bit numbers without a sign.
 @inline(always) @overflow(wrap)

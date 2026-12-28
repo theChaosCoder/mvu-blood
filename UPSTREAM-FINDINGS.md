@@ -112,7 +112,8 @@ A pixel beyond the outer blocks takes the vector of the nearest one. `ValidateVe
 block out of the padded plane, and that holds for all pixels as long as the blocks cover the picture. Nothing checks that
 they do. A clip whose properties name one row of blocks, all with the longest vector allowed, makes `Flow` read a thousand
 rows behind the plane: in a picture of value 100 everywhere, ten rows came out with something else. Every clip of `Analyse`
-and `Recalculate` covers the picture, so it takes one that is made up.
+and `Recalculate` covers the picture, so it takes one that is made up. The same goes for blocks of an odd size on a subsampled clip
+(read): in chroma their size is rounded down, so that they drift away from their place in luma, for which the vectors were checked.
 
 *The port refuses such clips.*
 
@@ -218,8 +219,8 @@ fit, which is undefined in C++. The port takes the largest number instead, so ve
 
 For a `time` below 100 `Compensate` rounds it toward zero (`Compensate.cpp:164`), `Flow` to the nearest (`FlowShared.h:301`), and
 `FlowInter` and `FlowFPS` down (`FlowShared.h:184`). Down is a drift: both directions are rounded the same way, so with `pel=1`
-and an odd motion the picture between two frames lies half a pixel too far left or up, whichever way things move. With
-`pel=2` it is a quarter.
+and an odd motion the pixels of the picture half way between two frames are taken half a pixel too far left and up, whichever
+way things move, and the picture lies as much too far right and down. With `pel=2` it is a quarter.
 
 ### 22. `FlowInter` rounds floats differently at the right edge (shown)
 
@@ -267,7 +268,8 @@ another picture on another computer.
 `FlowShared_AVX512.cpp:267`, `:279`
 
 With AVX-512 `FlowInter` and `FlowFPS` run the plain code for floats, which the compiler contracts to other fused multiplications
-than those written out for AVX2. On a Ryzen 9600X the results were up to 5e-6 apart, relative to the value. `FlowBlur` adds the
-samples up in another order; that showed only with floats of extreme size, by 7e-8.
+than those written out for AVX2. On a Ryzen 9600X the results were up to 5e-6 apart, relative to the value or to 0.01, whichever
+is larger. Where floats of extreme size overflow, one is infinite and the other is not a number. `FlowBlur` adds the samples up
+in another order; that showed only with floats of extreme size, by 7e-8.
 
 *The port rounds like the code for AVX2 everywhere.*

@@ -186,8 +186,9 @@ class Report:
         elif a.dtype != np.float32 and a.dtype != np.float64:
             wrong = a != b
         else:
-            with np.errstate(invalid="ignore"): err = np.abs(a.astype(np.float64) - b) / np.maximum(1e-3, np.abs(a))
-            err[(a == b) | (np.isnan(a) & np.isnan(b))] = 0
+            with np.errstate(invalid="ignore"): err = np.abs(a.astype(np.float64) - b) / np.maximum(1e-2 if self.apart else 1e-3, np.abs(a))
+            # What overflows is infinite in one order of the operations and no number in the other.
+            err[(a == b) | (np.isnan(a) & np.isnan(b)) | (~np.isfinite(a) & ~np.isfinite(b) if self.apart else False)] = 0
             self.worst = max(self.worst, float(np.nanmax(err, initial=0)))
             wrong = ~(err <= max(self.tol, self.apart))
         if not wrong.any():
@@ -476,6 +477,8 @@ def test_masks(t, A, B, fmt):
     both("satd", first=dict(satd=True))
     both("luma", first=dict(chroma=False))
     both("far", first=dict(delta=9))
+    # So small that floats have no value for blocks that stand still, next to others that move
+    both("still blocks", change=lambda s, v: altered(v, Vectors=lambda p: [x if i % 3 else 0 for i, x in enumerate(p["Vectors"])]), ml=1e-30)
     both("errors", change=lambda s, v: src)
     both("errors super", change=lambda s, v: s)
     small = source(fmt, 16, 16, 3)
@@ -547,6 +550,9 @@ def test_flow(t, A, B, fmt):
         both(f"altered {props}", over=lambda s, v: dict(vectors=altered(v, **props)))
     s = keep(A.Super(src, blksize=8, overlap=4, pad=16))
     fewer = {k: lambda p, k=k: p[k][:p["NBlkX"] * (p["NBlkY"] - 3)] for k in ("Vectors", "SAD")}
+    odd = altered(A.Analyse(s), BlkSizeX=7, OverlapX=2)
+    if "420" in fmt or "422" in fmt: t.refused(f"{fmt} Flow with blocks of 7 pixels", lambda: B.Flow(src, s, odd), "the blocks of the vector clip don't cover the picture")
+    else: both("blocks of 7 pixels", over=lambda s, v: dict(vectors=odd))
     t.refused(f"{fmt} Flow with too few blocks", lambda: B.Flow(src, s, altered(A.Analyse(s), **fewer, NBlkY=lambda p: p["NBlkY"] - 3)), "the blocks of the vector clip don't cover the picture")
 
 
@@ -739,6 +745,7 @@ def between_more(t, A, B, fmt, f, src, kw):
     for props in (dict(DeltaFrame=0), dict(Levels=9), dict(NBlkX=0), dict(OverlapX=3), dict(Pel=1), dict(BlkSizeX=256, BlkSizeY=256, OverlapX=0, OverlapY=0)):
         both(f"altered {props}", over=lambda s, v: dict(vectors=[altered(x, **props) for x in v]), **kw)
         both(f"altered one {props}", over=lambda s, v: dict(vectors=[v[0], altered(v[1], **props)]), **kw)
+    both("altered one to the lowest delta", over=lambda s, v: dict(vectors=[v[0], altered(v[1], DeltaFrame=-2**31)]), **kw)
     s = keep(A.Super(src, blksize=8, overlap=4, pad=16))
     # The original lets this pass or not, depending on the compiler: finding 25.
     t.refused(f"{fmt} {f} with the lowest delta", lambda: getattr(B, f)(src, s, [altered(A.Analyse(s, delta=d), DeltaFrame=-2**31) for d in (1, -1)]), "mvfw and mvbw must be compatible with each other and have opposite sign delta")

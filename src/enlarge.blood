@@ -109,11 +109,10 @@ fn each_row_at(rows: u64, values: [f32], layers: u64, across: Axis, down: Axis, 
     let spare = change + layers * next
     let weights = spare + next
     for j in 0..across.step { mvu.px.wr<f32>(weights + 4 * j.to_u64(), across.weight(j)) }
-    let have = -1i32
+    let have = -2i32
     for y in 0..h {
-        let past = y - down.center(0)
-        let above = if past < 0 { 0 } else { std.num.min(past / down.step, down.n - 1) }
-        let below = std.num.min(above + 1, down.n - 1)
+        // Above the centres of the first row of blocks lies row -1, which has the same values.
+        let above = if y < down.center(0) { -1 } else { std.num.min((y - down.center(0)) / down.step, down.n - 1) }
         if above != have {
             // The lower row becomes the upper one as we go down.
             let t = top
@@ -121,13 +120,14 @@ fn each_row_at(rows: u64, values: [f32], layers: u64, across: Axis, down: Axis, 
             bottom = t
             for i in 0..layers {
                 let layer = values[i * blocks..(i + 1) * blocks]
-                if have < 0 { widen(top + i * next, n, layer[0..nx], across, weights, half) }
-                widen(bottom + i * next, n, layer[below.to_u64() * nx..(below.to_u64() + 1) * nx], across, weights, half)
+                if have < -1 { widen(top + i * next, n, layer[0..nx], across, weights, half) }
+                let below = std.num.min(above + 1, down.n - 1).to_u64()
+                widen(bottom + i * next, n, layer[below * nx..(below + 1) * nx], across, weights, half)
                 for x in 0..n / 8 { put8(change + i * next + 32 * x, std.simd.f32x8.sub(get8(bottom + i * next + 32 * x), get8(top + i * next + 32 * x))) }
             }
             have = above
         }
-        go(Row { y, w: w.to_u64(), top, change, part: if past < 0 { 0.0 } else { down.weight(y - down.center(above)) }, next, spare })
+        go(Row { y, w: w.to_u64(), top, change, part: down.weight(y - down.center(above)), next, spare })
     }
 }
 

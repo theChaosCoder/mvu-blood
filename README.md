@@ -41,8 +41,9 @@ For 8 to 16 bits the results are the same bit for bit, and so are the error mess
 - `Super` replaces the planes of an earlier `Super` instead of storing its own behind them.
 - The vertical sub-pel filter stays within planes of fewer than 6 rows.
 - `Degrain` does not copy planes that it does not process.
-- The flow filters refuse vector clips whose blocks do not cover the picture. None of `Analyse` or `Recalculate` is like that.
-- `FlowFPS` refuses frame rates whose product does not fit in 64 bits, where the original may crash.
+- The flow filters refuse vector clips whose blocks do not cover the picture, or are of an odd size on a subsampled one. None of
+  `Analyse` or `Recalculate` is like that.
+- `FlowFPS` refuses frame rates whose product does not fit in 64 bits. The original crashes there, or counts wrong.
 - `FlowInter` and `FlowFPS` treat a `delta` close to 2^31 like any other that leads beyond the end of the clip.
 - An unreadable vector clip is reported as a vector clip, not as a super clip.
 - Float SATD adds its coefficients in another order. The last digits differ, and a few blocks may settle on another vector.
@@ -117,6 +118,7 @@ that LLVM 19 turns into it. Another version of LLVM may not, which would show on
 | `between.blood` | drawing a picture between two others, for `FlowInter` and `FlowFPS` |
 | `flowinter.blood`, `flowfps.blood` | what is their own: a time, and a frame rate |
 | `blur.blood` | `FlowBlur`: the mean along two vectors |
+| `between.blood`, `flowinter.blood`, `flowfps.blood` | pictures between two others, and the filters that draw them |
 | `degrain.blood`, `compensate.blood`, `mask.blood`, `scdetection.blood` | the filters that use vectors |
 
 ## License

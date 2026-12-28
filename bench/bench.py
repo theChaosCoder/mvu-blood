@@ -96,7 +96,6 @@ def main():
         "Compensate": lambda: m.Compensate(src, one, vec[0]),
         "Flow": lambda: m.Flow(src, one, vec[0]),
         "FlowBlur": lambda: m.FlowBlur(src, one, vec[:2]),
-
         "FlowInter": lambda: m.FlowInter(src, one, vec[:2]),
         "FlowFPS": lambda: m.FlowFPS(src, one, vec[:2], num=60),
         "SADMask": lambda: m.SADMask(vec[0]),
