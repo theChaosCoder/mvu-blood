@@ -134,7 +134,11 @@ frame is left, as with five frames and `num=1, den=1000`.
 negative from frame 1 on and passes the test `n + off < numFrames`. With frames of 50, 100 and 150 and `delta=1000`, all beyond the
 end, the last frame stands in for the missing one: 100, 125, 150. With `delta=2147483647` it is the first: 100, 75, 100.
 
-*The port treats all deltas that lead beyond the end alike.*
+The check that the two vector clips point in opposite directions (`FlowInter.cpp:328`, `FlowFPS.cpp:378`) has the same flaw: it negates
+the delta of the first. For a clip made up by hand with the delta -2^31 that is undefined in C++, and whether both filters refuse it
+depends on the compiler. Builds of clang 23 and GCC let it pass.
+
+*The port treats all deltas that lead beyond the end alike, and refuses -2^31.*
 
 ## Missing checks
 
@@ -257,3 +261,13 @@ has 8. Another order rounds differently: on a Ryzen 9600X, 4 of 1200 SADs of `Re
 another picture on another computer.
 
 *The port adds in the order of the kernel for AVX2 everywhere.*
+
+### 29. Floats of the flow filters depend on the CPU (shown by `tests/compare.py`)
+
+`FlowShared_AVX512.cpp:267`, `:279`
+
+With AVX-512 `FlowInter` and `FlowFPS` run the plain code for floats, which the compiler contracts to other fused multiplications
+than those written out for AVX2. On a Ryzen 9600X the results were up to 5e-6 apart, relative to the value. `FlowBlur` adds the
+samples up in another order; that showed only with floats of extreme size, by 7e-8.
+
+*The port rounds like the code for AVX2 everywhere.*

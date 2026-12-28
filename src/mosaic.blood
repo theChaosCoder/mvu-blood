@@ -111,13 +111,12 @@ fn blend32(z: u64, plain: bool, small: bool, to: u64, step: u64, from: [u64; 51]
             mvu.px.scatter32(to, step, 2 * w, rows, mvu.px.bytes(mvu.px.words(mvu.px.gather(to, step, 2 * w, rows)) + v))
         }
         2 => {
-            // A single row may be read past its end, for the spare line of the super clip. That compiles better, but what lies
-            // there must not come back.
-            let m = mvu.px.words(if rows == 1 && !small { mvu.px.rd<[u8; 32]>(from[0] + at) } else { mvu.px.gather(from[0] + at, pitch, row, rows) })
-            if n > 1 {
+            // A single row of a block alone may be read past its end, for the spare line of the super clip. That compiles better,
+            // but what lies there must not come back.
+            let m = if n > 1 {
                 let v = halves(from, by, n, at, pitch, row, rows, 0)
-                m = v.0 + v.1
-            }
+                v.0 + v.1
+            } else { mvu.px.words(if rows == 1 && !small { mvu.px.rd<[u8; 32]>(from[0] + at) } else { mvu.px.gather(from[0] + at, pitch, row, rows) }) }
             if plain {
                 mvu.px.scatter32(to, step, row, rows, mvu.px.bytes(m))
                 return none

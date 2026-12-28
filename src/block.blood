@@ -83,6 +83,16 @@ impl Sum for SumU16 {
     @inline(always) @overflow(wrap) fn both(a: SumU16, b: SumU16) -> i64 { std.simd.i32x8.reduce_add(a.v + b.v).to_i64() + a.low + b.low }
 }
 
+/// Without the signs. `std.simd.f32x8.abs` does the same, but in a program of this size the compiler leaves it a function,
+/// which takes its lanes from memory: the search took twice the time.
+@inline(always)
+fn size_f32(v: simd<f32, 8>) -> simd<f32, 8> {
+    let o = [0u8; 32]
+    std.simd.f32x8.store(v, mut o, 0)
+    std.simd.i32x8.store(std.simd.i32x8.load(o, 0) & std.simd.i32x8.splat(0x7FFFFFFF), mut o, 0)
+    std.simd.f32x8.load(o, 0)
+}
+
 /// Floats, added in the original's order, which makes the sums identical: every fourth row goes into the same lanes.
 @derive(Copy) struct SumF32 { a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8> }
 impl Sum for SumF32 {
@@ -93,7 +103,7 @@ impl Sum for SumF32 {
     }
     @inline(always)
     fn more(sum: SumF32, a: [u8; 32], b: [u8; 32]) -> SumF32 {
-        let d = std.simd.f32x8.abs(std.simd.f32x8.sub(std.simd.f32x8.load(a, 0), std.simd.f32x8.load(b, 0)))
+        let d = size_f32(std.simd.f32x8.sub(std.simd.f32x8.load(a, 0), std.simd.f32x8.load(b, 0)))
         SumF32 { a: std.simd.f32x8.add(sum.a, d), ..sum }
     }
     @inline(always) fn turn(sum: SumF32) -> SumF32 { SumF32 { a: sum.b, b: sum.c, c: sum.d, d: sum.a } }
@@ -356,7 +366,7 @@ impl Lanes for Real8 {
 @inline(always)
 fn across(v: simd<f32, 8>) -> Real8 {
     let w = mix(v, v, 1)
-    let a = std.simd.f32x8.abs(mix(std.simd.f32x8.add(v, w), std.simd.f32x8.sub(w, v), 0))
+    let a = size_f32(mix(std.simd.f32x8.add(v, w), std.simd.f32x8.sub(w, v), 0))
     Real8 { v: std.simd.f32x8.max(a, mix(a, a, 2)) }
 }
 /// Lane `i` is lane `i ^ flip` of `a` where `i` is even, of `b` where it is odd.

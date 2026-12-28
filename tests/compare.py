@@ -165,10 +165,15 @@ def rounded(fmt, satd):
     return fmt.endswith("S") and (WIDE or bool(satd))
 
 
+def fused(fmt):
+    """How far floats that a flow filter has mixed may lie apart: with AVX-512 the original rounds at other places, finding 29."""
+    return 1e-5 if WIDE and fmt.endswith("S") else 0.0
+
+
 class Report:
     def __init__(self, tol):
         self.tol, self.cases, self.bad, self.worst = tol, 0, 0, 0.0
-        self.loose = False
+        self.loose, self.apart = False, 0.0
 
     def values(self, what, a, b):
         """Differences between two arrays, as text, or None."""
@@ -184,7 +189,7 @@ class Report:
             with np.errstate(invalid="ignore"): err = np.abs(a.astype(np.float64) - b) / np.maximum(1e-3, np.abs(a))
             err[(a == b) | (np.isnan(a) & np.isnan(b))] = 0
             self.worst = max(self.worst, float(np.nanmax(err, initial=0)))
-            wrong = ~(err <= self.tol)
+            wrong = ~(err <= max(self.tol, self.apart))
         if not wrong.any():
             return None
         at = tuple(int(i) for i in np.argwhere(wrong)[0])
@@ -215,10 +220,10 @@ class Report:
                 if r: return r
         return None
 
-    def case(self, name, make_a, make_b, frames=None, loose=False):
+    def case(self, name, make_a, make_b, frames=None, loose=False, apart=0.0):
         """Both plugins must give the same frames, or the same error."""
         self.cases += 1
-        self.loose = loose
+        self.loose, self.apart = loose, apart
         def run(make):
             try:
                 c = make()
@@ -551,7 +556,7 @@ def test_flowblur(t, A, B, fmt):
         s = keep(A.Super(of, **{"blksize": 8, "overlap": 4, "pad": 16, **sup}))
         v = [keep(A.Analyse(s, delta=d, **first)) for d in (delta, -delta)]
         args = {"clip": clip or of, "super": s, "vectors": v, "thscd1": 5000, **kw, **over(s, v)}
-        t.case(f"{fmt} FlowBlur {name} {sup} {delta} {first} {kw}", *(lambda X=X: X.FlowBlur(**args) for X in (A, B)))
+        t.case(f"{fmt} FlowBlur {name} {sup} {delta} {first} {kw}", *(lambda X=X: X.FlowBlur(**args) for X in (A, B)), apart=fused(fmt))
     far = lambda s, v: dict(vectors=[strewn(v[0]), strewn(v[1], 7)])
     for (blk, ov), pel in itertools.product(GRIDS + ((128, 0),), (1, 2, 4)):
         sup = dict(blksize=blk, overlap=ov, pel=pel)
@@ -619,7 +624,7 @@ def between(t, A, B, fmt, f, src):
         d = first.get("delta", 1)
         v = [keep(A.Analyse(s, **{**first, "delta": x})) for x in (d, -d)]
         args = {"clip": clip or of, "super": s, "vectors": v, "thscd1": 5000, **kw, **over(s, v)}
-        t.case(f"{fmt} {f} {name} {sup} {first} {kw}", *(lambda X=X: getattr(X, f)(**args) for X in (A, B)), frames=frames)
+        t.case(f"{fmt} {f} {name} {sup} {first} {kw}", *(lambda X=X: getattr(X, f)(**args) for X in (A, B)), frames=frames, apart=fused(fmt))
     return both
 
 
@@ -731,10 +736,12 @@ def between_more(t, A, B, fmt, f, src, kw):
                            apart=lambda s, v: [v[0], A.Analyse(s, delta=-2)], grids=lambda s, v: [v[0], A.Analyse(s, delta=-1, overlap=0)]).items():
         both(f"errors vectors {name}", over=lambda s, v: dict(vectors=pick(s, v)), **kw)
     both("errors short super", over=lambda s, v: dict(super=s[:3]), **kw)
-    for props in (dict(DeltaFrame=0), dict(DeltaFrame=-2**31), dict(Levels=9), dict(NBlkX=0), dict(OverlapX=3), dict(Pel=1), dict(BlkSizeX=256, BlkSizeY=256, OverlapX=0, OverlapY=0)):
+    for props in (dict(DeltaFrame=0), dict(Levels=9), dict(NBlkX=0), dict(OverlapX=3), dict(Pel=1), dict(BlkSizeX=256, BlkSizeY=256, OverlapX=0, OverlapY=0)):
         both(f"altered {props}", over=lambda s, v: dict(vectors=[altered(x, **props) for x in v]), **kw)
         both(f"altered one {props}", over=lambda s, v: dict(vectors=[v[0], altered(v[1], **props)]), **kw)
     s = keep(A.Super(src, blksize=8, overlap=4, pad=16))
+    # The original lets this pass or not, depending on the compiler: finding 25.
+    t.refused(f"{fmt} {f} with the lowest delta", lambda: getattr(B, f)(src, s, [altered(A.Analyse(s, delta=d), DeltaFrame=-2**31) for d in (1, -1)]), "mvfw and mvbw must be compatible with each other and have opposite sign delta")
     fewer = {k: lambda p, k=k: p[k][:p["NBlkX"] * (p["NBlkY"] - 3)] for k in ("Vectors", "SAD")}
     t.refused(f"{fmt} {f} with too few blocks", lambda: getattr(B, f)(src, s, [altered(A.Analyse(s, delta=d), **fewer, NBlkY=lambda p: p["NBlkY"] - 3) for d in (1, -1)]), "the blocks of the vector clip don't cover the picture")
 

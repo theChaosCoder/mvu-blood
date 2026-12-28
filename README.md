@@ -46,8 +46,8 @@ For 8 to 16 bits the results are the same bit for bit, and so are the error mess
 - `FlowInter` and `FlowFPS` treat a `delta` close to 2^31 like any other that leads beyond the end of the clip.
 - An unreadable vector clip is reported as a vector clip, not as a super clip.
 - Float SATD adds its coefficients in another order. The last digits differ, and a few blocks may settle on another vector.
-  On CPUs with AVX-512 the original adds up the SADs of floats in another order, too; the port gives what the original gives
-  without. All other float results were equal in the tests.
+- On CPUs with AVX-512 the original rounds floats in two more places in another way: in the SADs, and in `FlowInter`, `FlowFPS`
+  and `FlowBlur`. The port gives what the original gives without AVX-512. All other float results were equal in the tests.
 
 Oddities of the original are kept. [UPSTREAM-FINDINGS.md](UPSTREAM-FINDINGS.md) lists them, with programs that show them.
 
