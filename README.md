@@ -99,7 +99,8 @@ Measured on 4 virtual cores of an AMD EPYC 7543, one thread unless stated, both 
 machine is shared: single values are off by up to 15 %.
 
 `bench/versus.py build/mvub.so` repeats this. It runs on a synthetic picture; `--clip FILE.y4m` takes a real one.
-`bench/quality.py` denoises real clips with both plugins and compares the pictures.
+`bench/quality.py` denoises real clips with both plugins and compares the pictures. `bench/video.py VIDEO port=build/mvub.so`
+compares the results on any video, and the speed; it needs `ffmpeg`.
 
 Blood's `std.simd` has no `vpsadbw`, the instruction for sums of absolute differences. `block.blood` writes them in a form
 that LLVM 19 turns into it. Another version of LLVM may not, which would show only in the speed.
