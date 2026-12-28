@@ -204,6 +204,18 @@ def n17():
         print(f"    pad={pad}: {off} of 300 pictures of 14x14 got other vectors in the second call")
 
 
+def n19():
+    "Super fills chroma levels that shrink to nothing with leftover memory"
+    c = clip([[noise(2, 36), noise(1, 18), noise(1, 18)]], vs.YUV420P8)
+    seen = set()
+    for k in range(20):
+        junk = [core.std.BlankClip(width=300 + 8 * k, height=300, format=vs.GRAY8, color=9 * k, length=1).get_frame(0) for _ in range(3)]
+        f = X.Super(c, blksize=[16, 2], overlap=0, pad=[64, 16]).get_frame(0)
+        seen.add(np.asarray(f.props[P + "SuperLevel1"][1][0]).tobytes())
+        del junk, f
+    print("    20 calls on the same clip gave", len(seen), "different planes")
+
+
 if __name__ == "__main__":
     tests = {int(k[1:]): v for k, v in list(globals().items()) if k[0] == "n" and k[1:].isdigit()}
     for n in [int(a) for a in sys.argv[1:]] or sorted(tests):

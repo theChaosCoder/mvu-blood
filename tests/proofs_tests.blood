@@ -327,7 +327,7 @@ fn searched<T: mvu.px.Px + std.Copy>(mut d: Dice, bits: i32) -> bool needs { std
         real_h: real.1 * r.1
         // At least two pixels of padding in subsampled planes. With one (`pad` = 2) coarse chroma levels are rounded down
         // where luma is rounded up, as in the original, with which super clips are exchangeable. Then a block at the end
-        // of a plane may read a pixel behind it, and tiny planes shrink to nothing, which `reduce` does not expect.
+        // of a plane may read a pixel behind it, and tiny planes shrink to nothing, which `Super` leaves empty.
         hpad: r.0 * (r.0 + d.spare())
         vpad: r.1 * (r.1 + d.spare())
         pel: [1i32, 2, 4][d.below(3)]

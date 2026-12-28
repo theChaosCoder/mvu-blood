@@ -96,6 +96,14 @@ row that is past the end of the frame's memory. Two calls of `Analyse` on the sa
 
 *The port does the same, because super clips have to work in both plugins.*
 
+### 19. `Super` hands out leftover memory for chroma that shrinks to nothing (shown)
+
+The same rounding makes 0 out of a chroma level 1 pixel wide or high, for example on a 36x2 4:2:0 clip with `blksize=[16, 2]`.
+`ReducePlane` and the padding then work on a picture of 0 rows or columns. What lands in the frame depends on what the memory
+held before, so it differs from call to call. No block lies on such a level, and no filter reads it.
+
+*The port fills these planes with 0.*
+
 ## Missing checks
 
 ### 7. `SCDetection` takes any clip for `vectors` (shown)
