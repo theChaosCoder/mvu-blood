@@ -13,9 +13,11 @@ bench = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bench.py")
 best = {"mvu": {}, "mvub": {}}
 for _ in range(a.rounds):
     for ns, seen in best.items():
-        with tempfile.NamedTemporaryFile(suffix=".json") as out:
+        with tempfile.TemporaryDirectory() as home:
+            out = os.path.join(home, "fps.json")
             subprocess.run([sys.executable, bench, "--plugin", os.path.abspath(a.plugin), "--ns", ns, "--fmt", a.fmt, "--threads", str(a.threads), "--frames", str(a.frames),
-                            "--cases", a.cases, "--clip", a.clip, "--json", out.name], check=True, stdout=subprocess.DEVNULL)
-            for case, fps in json.load(open(out.name)).items(): seen[case] = max(seen.get(case, 0), fps)
+                            "--cases", a.cases, "--clip", a.clip, "--json", out], check=True, stdout=subprocess.DEVNULL)
+            with open(out) as f: result = json.load(f)
+            for case, fps in result.items(): seen[case] = max(seen.get(case, 0), fps)
 print(f"| {a.fmt}, {a.threads} thread{'s' * (a.threads > 1)} | original | port | port / original |\n|---|---|---|---|")
 for case, fps in best["mvu"].items(): print(f"| {case} | {fps:.1f} | {best['mvub'][case]:.1f} | {100 * best['mvub'][case] / fps:.0f} % |")
