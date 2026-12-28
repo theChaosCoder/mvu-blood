@@ -84,6 +84,18 @@ frame.
 
 *The port stays within the plane.*
 
+### 17. `Analyse` reads past coarse chroma planes with `pad=2` (shown)
+
+`SuperPyramid.cpp:263`, `PlaneDimensionLuma`
+
+The size of the next level is rounded up if the padding is at least as large as the subsampling, and down otherwise. With
+`pad=2` on a 4:2:0 clip luma has 2 pixels of padding and chroma 1, so luma levels are rounded up and those of chroma down.
+Blocks are laid out by luma alone, and the last ones may reach a row or column past the padded chroma plane; in the last
+row that is past the end of the frame's memory. Two calls of `Analyse` on the same 14x14 clip gave other vectors in about
+70 of 300 cases with `pad=2`, and in none with `pad=4`. Rounding by the padding of luma for all planes would solve it.
+
+*The port does the same, because super clips have to work in both plugins.*
+
 ## Missing checks
 
 ### 7. `SCDetection` takes any clip for `vectors` (shown)
@@ -151,3 +163,9 @@ distinct values the smallest (`MotionBlockPyramid.cpp:81`, `:152`).
 
 From about `ml=5e-20` down, `1 / ml²` is infinite as a float, and 0 times infinity is not a number. `VectorLengthMask`
 converts that to an integer, which is undefined in C++. It came out as 0 here.
+
+### 18. A hugely negative `lsad` gives undefined penalties (read)
+
+`MotionBlockPyramid.cpp:462` multiplies `mvlambda` by the square of `lsad / max(lsad + sad / 2, 1)` and converts the result to
+64 bits. With a negative `lsad` the divisor is 1, and from about `lsad=-96000000` on, with `mvlambda=1000`, the result does not
+fit, which is undefined in C++. The port takes the largest number instead, so vectors may differ there.

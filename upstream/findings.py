@@ -190,6 +190,20 @@ def n12():
     print("    SADMask for a difference of 10 in all planes:", {f"chroma={q}": int(luma(X.SADMask(X.Analyse(s, delta=1, chroma=q), thscd1=16320), 0).max()) for q in (0, 1)})
 
 
+def n17():
+    "Analyse reads past coarse chroma planes with pad=2: two calls on the same clip disagree"
+    for pad in (2, 4):
+        off = 0
+        for i in range(300):
+            y = [noise(14, 14, 3 * i + k) for k in range(3)]
+            c = clip([[a, a[:7, :7], a[7:, 7:]] for a in y], vs.YUV420P8)
+            s = X.Super(c, blksize=4, overlap=2, pad=pad, pel=1)
+            s.std.SetVideoCache(mode=0)
+            a, b = (X.Analyse(s, search=1, searchparam=6).get_frame(0).props for _ in range(2))
+            off += any(a[P + "Analysis" + k] != b[P + "Analysis" + k] for k in ("Vectors", "SAD"))
+        print(f"    pad={pad}: {off} of 300 pictures of 14x14 got other vectors in the second call")
+
+
 if __name__ == "__main__":
     tests = {int(k[1:]): v for k, v in list(globals().items()) if k[0] == "n" and k[1:].isdigit()}
     for n in [int(a) for a in sys.argv[1:]] or sorted(tests):
