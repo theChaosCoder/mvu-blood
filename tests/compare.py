@@ -156,6 +156,15 @@ def any_bits(node, seed=6):
     return keep(node.std.ModifyFrame(node, fill))
 
 
+# With AVX-512 the original adds up the SADs of floats in another order than without: finding 28.
+WIDE = "avx512f" in open("/proc/cpuinfo").read()
+
+
+def rounded(fmt, satd):
+    """Whether the last digits of the SADs may differ."""
+    return fmt.endswith("S") and (WIDE or bool(satd))
+
+
 class Report:
     def __init__(self, tol):
         self.tol, self.cases, self.bad, self.worst = tol, 0, 0, 0.0
@@ -280,7 +289,7 @@ def test_analyse(t, A, B, fmt):
         s = keep(A.Super(clip, **{"blksize": 8, "overlap": 4, "pad": 16, **sup}))
         f = "AnalyseMany" if many else "Analyse"
         t.case(f"{fmt} {f} {name} {sup} {kw}", lambda: getattr(A, f)(s, **kw), lambda: getattr(B, f)(s, **kw),
-               loose=fmt.endswith("S") and "satd" in kw)
+               loose=rounded(fmt, kw.get("satd")))
     for kw in SEARCHES:
         both("search", **kw)
     for pel, kw in itertools.product((1, 2, 4), (dict(), dict(chroma=False), dict(satd=True), dict(trymany=1), dict(trymany=2), dict(delta=-1), dict(delta=2))):
@@ -326,7 +335,7 @@ def test_recalculate(t, A, B, fmt):
         v = keep(A.Analyse(s, **first))
         r = keep(A.Super(clip, **{"blksize": 8, "overlap": 4, "pad": 16, **sup, **new})) if new else s
         t.case(f"{fmt} Recalculate {name} {sup} {new} {first} {kw}", *(lambda X=X: X.Recalculate(r, [v] * clips, **kw) for X in (A, B)),
-               loose=fmt.endswith("S") and bool(kw.get("satd")))
+               loose=rounded(fmt, kw.get("satd")))
     for kw in SEARCHES:
         both("search", thsad=30, search=kw["search"], searchparam=kw["searchparam"])
     ties = tiled(fmt, *even(fmt), 3)
@@ -739,13 +748,12 @@ def test_harsh(t, A, B, fmt):
             s = [keep(X.Super(src, **sup)) for X in (A, B)]
             v = [[keep(X.Analyse(s[0], delta=d, satd=satd)) for d in (1, -1)] for X in (A, B)]
             name = f"{fmt} harsh {sup} satd={satd}"
-            loose = satd and fmt.endswith("S")
             t.case(name + " Super", lambda: s[0], lambda: s[1])
-            t.case(name + " Analyse", lambda: v[0], lambda: v[1], loose=loose)
+            t.case(name + " Analyse", lambda: v[0], lambda: v[1], loose=rounded(fmt, satd))
             wide = dict(thsad=10**6, thscd1=16320)
             for f, args in (("Degrain1", (src, s[0], v[0])), ("Compensate", (src, s[0], v[0][0])), ("Recalculate", (s[0], v[0][0])), ("SADMask", (v[0][0],)), ("SCDetection", (src, v[0][0]))):
                 kw = {k: x for k, x in wide.items() if f in ("Degrain1", "Compensate") or (k == "thscd1" and f == "SADMask")}
-                t.case(f"{name} {f}", *(lambda X=X: getattr(X, f)(*args, **kw) for X in (A, B)))
+                t.case(f"{name} {f}", *(lambda X=X: getattr(X, f)(*args, **kw) for X in (A, B)), loose=f == "Recalculate" and rounded(fmt, False))
 
 
 TESTS = {k[5:]: v for k, v in list(globals().items()) if k.startswith("test_")}

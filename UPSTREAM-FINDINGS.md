@@ -246,3 +246,14 @@ it, so around such frames covered pixels jump.
 `FlowInter.cpp:86` requests the second frame of `clip` even with `blend=False`, which never reads it. `FlowFPS.cpp` has the check.
 
 *The port asks for it only to blend.*
+
+### 28. The SADs of floats depend on the CPU (shown by `tests/compare.py`)
+
+`SADFunctions_AVX512.cpp:237`, chosen in `SADFunctions.cpp:324`
+
+For blocks 16 or more pixels wide there is a kernel for AVX-512 that adds up the differences in 16 lanes, where the one for AVX2
+has 8. Another order rounds differently: on a Ryzen 9600X, 4 of 1200 SADs of `Recalculate` were off by 1 against an EPYC
+7543, with the same input. Such a difference may tip a comparison between two vectors, so the same script can give
+another picture on another computer.
+
+*The port adds in the order of the kernel for AVX2 everywhere.*
