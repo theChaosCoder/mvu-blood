@@ -14,13 +14,13 @@ fn ramp(i: i32, n: i32, o: i32, place: i32) -> f32 {
     c * c
 }
 
-/// The bytes of a sum of weighted samples of `z` bytes. Sums of integers have 5 more bits than the samples.
+/// The bytes of a weight in a window for samples of `z` bytes.
 @inline(always)
-fn sum_size(z: u64) -> u64 { if z == 1 { 2 } else { 4 } }
+fn weight_size(z: u64) -> u64 { if z == 4 { 4 } else { 2 } }
 
 /// The bytes that the windows for blocks of `g` take: nine tables, by the place of a block in its column and in its row,
-/// with weights as wide as the sums, and what the kernels may read behind them.
-fn window_bytes(z: u64, g: mvu.pyramid.Grid) -> u64 { (g.bx * g.by).to_u64() * sum_size(z) * 9 + 32 }
+/// and what the kernels may read behind them.
+fn window_bytes(z: u64, g: mvu.pyramid.Grid) -> u64 { (g.bx * g.by).to_u64() * weight_size(z) * 9 + 32 }
 
 /// Writes the windows, scaled as the kernels need them. Where blocks overlap the weights add up to 2048 before that.
 fn draw_windows(z: u64, to: u64, g: mvu.pyramid.Grid) needs { std.Unsafe } {
@@ -33,10 +33,10 @@ fn draw_windows(z: u64, to: u64, g: mvu.pyramid.Grid) needs { std.Unsafe } {
                     let k = (v * ramp(x, g.bx, g.ox, across) * 2048.0 + 0.5).to_i32()
                     match z {
                         1 => mvu.px.wr<i16>(at, (4 * k).to_i16())
-                        2 => mvu.px.wr<i32>(at, k)
-                        _ => mvu.px.wr<f32>(at, k.to_f32() / 64.0)
+                        2 => mvu.px.wr<i16>(at, k.to_i16())
+                        _ => mvu.px.wr<f32>(at, k.to_f32())
                     }
-                    at += sum_size(z)
+                    at += weight_size(z)
                 }
             }
         }
@@ -66,73 +66,222 @@ pub fn area(v: mvu.vs.Vs, frame: u64, plane: i32) -> Area needs { mvu.vs.Sys } {
     Area { at: v.write_ptr(frame, plane), pitch: v.stride(frame, plane), w: v.width(frame, plane), h: v.height(frame, plane) }
 }
 
-/// Adds samples of `z` bytes, weighted by a window, to 32 bytes of sums: out of one row, or of `rows` short ones.
-@inline(always) @overflow(wrap)
-fn fade32(z: u64, sum: u64, step: u64, s: u64, pitch: u64, win: u64, w: u64, rows: u64) needs { std.Unsafe } {
-    let t = mvu.px.gather32(sum, step, w * sum_size(z), rows)
-    let k = mvu.px.rd<[u8; 32]>(win)
+@inline(always)
+fn words(b: [u8; 32]) -> simd<i16, 16> { std.simd.i16x16.load(b, 0) }
+@inline(always)
+fn bytes(v: simd<i16, 16>) -> [u8; 32] {
     let o = [0u8; 32]
-    match z {
-        1 => {
-            // (p * k) >> 6 is the upper half of (p << 8) * (k << 2).
-            let p = std.simd.i16x16.widen_u8(std.simd.u8x16.from_array(mvu.px.gather16(s, pitch, w, rows))) << std.simd.i16x16.splat(8)
-            std.simd.i16x16.store(std.simd.i16x16.load(t, 0) + mvu.px.high(p, std.simd.i16x16.load(k, 0)), mut o, 0)
-        }
-        2 => {
-            let few = mvu.px.gather16(s, pitch, 2 * w, rows)
-            // The sign bit is flipped and the difference put back, because plain samples would be widened as signed ones.
-            let p = std.simd.i32x8.widen_i16(std.simd.i16x8.load(few, 0) ^ std.simd.i16x8.splat(-32768)) + std.simd.i32x8.splat(32768)
-            std.simd.i32x8.store(std.simd.i32x8.load(t, 0) + ((p * std.simd.i32x8.load(k, 0)) >> std.simd.i32x8.splat(6)), mut o, 0)
-        }
-        _ => {
-            let few = mvu.px.gather32(s, pitch, 4 * w, rows)
-            let p = std.simd.f32x8.mul(std.simd.f32x8.load(few, 0), std.simd.f32x8.load(k, 0))
-            std.simd.f32x8.store(std.simd.f32x8.add(std.simd.f32x8.load(t, 0), p), mut o, 0)
-        }
-    }
-    mvu.px.scatter32(sum, step, w * sum_size(z), rows, o)
+    std.simd.i16x16.store(v, mut o, 0)
+    o
 }
 
+/// Bounds an offset, so that an address moved by it is visibly not null.
+const FAR: u64 = 0xFFFFFFFFFF
+
+/// Mixes the 32 bytes that `gather` finds `at` bytes into each of the `n` blocks at `from`, whose weights `by` add up to
+/// 256: the sums for the lower and for the upper bytes of 16-bit lanes apart, so that the products fit. They start at 128
+/// and `half`.
 @inline(always) @overflow(wrap)
-fn fade_rows(z: u64, sum0: u64, step0: u64, s0: u64, pitch0: u64, win0: u64, w: u64, h0: u64) needs { std.Unsafe } {
-    let sum = mvu.px.solid(sum0)
-    let s = mvu.px.solid(s0)
-    let win = mvu.px.solid(win0)
-    let step = mvu.px.span(step0)
-    let pitch = mvu.px.span(pitch0)
-    let h = mvu.px.few(h0)
-    let n = 32 / sum_size(z)
-    if w * h < n {
-        fade32(z, sum, step, s, pitch, win, w, h)
-        return
+fn halves(from: [u64; 51], by: [u16; 51], n: u64, at: u64, pitch: u64, row: u64, rows: u64, half: i16) -> (simd<i16, 16>, simd<i16, 16>) needs { std.Unsafe } {
+    let low = std.simd.i16x16.splat(255)
+    let lower = std.simd.i16x16.splat(128)
+    let upper = std.simd.i16x16.splat(half)
+    for k in 0..n {
+        let p = words(mvu.px.gather(from[k] + at, pitch, row, rows))
+        let f = std.simd.i16x16.splat(by[k].to_i16())
+        lower = lower + (p & low) * f
+        upper = upper + ((p >> std.simd.i16x16.splat(8)) & low) * f
     }
-    let rows = if w < n { n / w } else { 1 }
-    for y in 0..h / rows {
-        for x in 0..(w + n - 1) / n { fade32(z, sum + y * rows * step + x * 32, step, s + y * rows * pitch + x * n * z, pitch, win + sum_size(z) * (y * rows * w + x * n), w, rows) }
+    ((lower >> std.simd.i16x16.splat(8)) & low, upper)
+}
+/// Mixes one row, or `rows` rows of `w` samples of `z` bytes. The means go to `to`, 32 bytes of them; or, multiplied by the
+/// window at `win`, 32 bytes of products are added to the sums there. Sums of 16-bit samples have their upper parts in the
+/// first half of a row of `step` bytes and their lower 10 bits in the second. A block alone is not mixed.
+@inline(always) @overflow(wrap)
+fn blend32(z: u64, plain: bool, to: u64, step: u64, from: [u64; 51], by: [u16; 51], n: u64, at: u64, pitch: u64, win: u64, w: u64, rows: u64) needs { std.Unsafe } {
+    let row = w * z
+    match z {
+        1 => {
+            if plain {
+                let v = halves(from, by, n, at, pitch, row, rows, 128)
+                mvu.px.scatter32(to, step, row, rows, bytes(v.0 | (v.1 & std.simd.i16x16.splat(-256))))
+                return
+            }
+            let m = std.simd.i16x16.splat(128)
+            for k in 0..n { m = m + std.simd.i16x16.widen_u8(std.simd.u8x16.from_array(mvu.px.gather16(from[k] + at, pitch, w, rows))) * std.simd.i16x16.splat(by[k].to_i16()) }
+            // The mean is the upper byte, and (p * k) >> 6 the upper half of (p << 8) * (k << 2).
+            let v = mvu.px.high(m & std.simd.i16x16.splat(-256), words(mvu.px.rd<[u8; 32]>(win)))
+            mvu.px.scatter32(to, step, 2 * w, rows, bytes(words(mvu.px.gather(to, step, 2 * w, rows)) + v))
+        }
+        2 => {
+            // A single row may be read past its end, for the spare line of the super clip. That compiles better.
+            let m = words(if rows == 1 { mvu.px.rd<[u8; 32]>(from[0] + at) } else { mvu.px.gather(from[0] + at, pitch, row, rows) })
+            if n > 1 {
+                let v = halves(from, by, n, at, pitch, row, rows, 0)
+                m = v.0 + v.1
+            }
+            if plain {
+                mvu.px.scatter32(to, step, row, rows, bytes(m))
+                return
+            }
+            let k = words(mvu.px.rd<[u8; 32]>(win))
+            let there = to + step / 2
+            let a = words(mvu.px.gather(to, step, row, rows)) + mvu.px.high(m, k)
+            let b = words(mvu.px.gather(there, step, row, rows)) + (((m * k) >> std.simd.i16x16.splat(6)) & std.simd.i16x16.splat(1023))
+            mvu.px.scatter32(to, step, row, rows, bytes(a))
+            mvu.px.scatter32(there, step, row, rows, bytes(b))
+        }
+        _ => {
+            let m = std.simd.f32x8.load(mvu.px.gather(from[0] + at, pitch, row, rows), 0)
+            if n > 1 {
+                m = std.simd.f32x8.mul(m, std.simd.f32x8.splat(by[0].to_f32()))
+                for k in 1..n { m = std.simd.f32x8.fma(std.simd.f32x8.load(mvu.px.gather(from[k] + at, pitch, row, rows), 0), std.simd.f32x8.splat(by[k].to_f32()), m) }
+                m = std.simd.f32x8.mul(m, std.simd.f32x8.splat(0.00390625))
+            }
+            if !plain {
+                let v = std.simd.f32x8.mul(std.simd.f32x8.mul(m, std.simd.f32x8.load(mvu.px.rd<[u8; 32]>(win), 0)), std.simd.f32x8.splat(0.015625))
+                m = std.simd.f32x8.add(std.simd.f32x8.load(mvu.px.gather(to, step, row, rows), 0), v)
+            }
+            let o = [0u8; 32]
+            std.simd.f32x8.store(m, mut o, 0)
+            mvu.px.scatter32(to, step, row, rows, o)
+        }
+    }
+}
+/// A row of `count` blocks of `w` x `h` samples, each to be mixed out of `n`, whose rows are `pitch` bytes apart. They go
+/// to `to`, `hop` bytes apart in rows of `step` bytes; to sums through the three windows at `windows`.
+@derive(Copy)
+struct Strip {
+    to: u64
+    step: u64
+    hop: u64
+    count: u64
+    w: u64
+    h: u64
+    n: u64
+    pitch: u64
+    windows: u64
+}
+
+/// Mixes `some` rows of one block from row `first` on, 32 bytes at a time.
+@inline(always) @overflow(wrap)
+fn blend_block(z: u64, plain: bool, s: Strip, to0: u64, blocks: [u64], weights: [u16], win0: u64, n: u64, w: u64, rows: u64, first: u64, some: u64) needs { std.Unsafe } {
+    let to = mvu.px.solid(to0)
+    let win = mvu.px.solid(win0)
+    let step = mvu.px.span(s.step)
+    let pitch = mvu.px.span(s.pitch)
+    // Copies of its own, which the compiler can keep in registers.
+    let from = [1u64; 51]
+    let by = [256u16; 51]
+    for k in 0..n {
+        from[k] = mvu.px.solid(blocks[k])
+        if n > 1 { by[k] = weights[k] }
+    }
+    let size = if plain { z } else { weight_size(z) }
+    let lanes = 32 / size
+    for i in 0..some / rows {
+        let y = first + i * rows
+        for x in 0..(w + lanes - 1) / lanes {
+            let there = to + ((y * step + x * 32) & FAR)
+            blend32(z, plain, there, step, from, by, n, (y * pitch + x * lanes * z) & FAR, pitch, win + ((y * w * size + x * 32) & FAR), w, rows)
+        }
+    }
+}
+@inline(always) @overflow(wrap)
+fn blend_strip(z: u64, plain: bool, s: Strip, blocks: [u64], weights: [u16], n: u64, w: u64, h0: u64) needs { std.Unsafe } {
+    let h = mvu.px.few(h0)
+    let size = if plain { z } else { weight_size(z) }
+    let lanes = 32 / size
+    // How many rows make 32 bytes. Blocks smaller than that have 1, 2 or 4.
+    let rows = if w >= lanes || (z != 4 && n == 1 && w == 8) { 1 } else { lanes / w }
+    // Without overlap, through all blocks line by line, as the processor fetches sources ahead only along lines.
+    let some = if plain { rows } else { h }
+    // With it, every other one of the small blocks first: sums that a block has just stored are not at hand yet for the
+    // next one. Sums of floats depend on the order, so theirs has to wait.
+    let hops = if plain || z == 4 || w > 8 { 1u64 } else { 2 }
+    let y = 0u64
+    while y < h {
+        for part in 0..hops {
+            for q in 0..(s.count + hops - 1 - part) / hops {
+                let x = q * hops + part
+                let i = x * n
+                let to = s.to + x * s.hop
+                let from = blocks[i..i + n]
+                let by = if n > 1 { weights[i..i + n] } else { weights }
+                let win = if plain { 1 } else { s.windows + place(x.to_i32(), s.count.to_i32()).to_u64() * w * h * size }
+                if h >= rows { blend_block(z, plain, s, to, from, by, win, n, w, rows, y, some) } else {
+                    match h {
+                        1 => blend_block(z, plain, s, to, from, by, win, n, w, 1, 0, 1)
+                        2 => blend_block(z, plain, s, to, from, by, win, n, w, 2, 0, 2)
+                        _ => blend_block(z, plain, s, to, from, by, win, n, w, 4, 0, 4)
+                    }
+                }
+            }
+        }
+        y += some
+    }
+}
+// What follows makes the usual sizes and numbers known to the compiler.
+@inline(always)
+fn blend_wide(z: u64, plain: bool, s: Strip, blocks: [u64], weights: [u16], n: u64) needs { std.Unsafe } {
+    match s.w {
+        2 => blend_strip(z, plain, s, blocks, weights, n, 2, s.h)
+        4 => if s.h == 4 { blend_strip(z, plain, s, blocks, weights, n, 4, 4) } else { blend_strip(z, plain, s, blocks, weights, n, 4, s.h) }
+        8 => blend_strip(z, plain, s, blocks, weights, n, 8, s.h)
+        16 => blend_strip(z, plain, s, blocks, weights, n, 16, s.h)
+        32 => blend_strip(z, plain, s, blocks, weights, n, 32, s.h)
+        64 => blend_strip(z, plain, s, blocks, weights, n, 64, s.h)
+        _ => blend_strip(z, plain, s, blocks, weights, n, s.w & 0xE0, s.h)
     }
 }
 @inline(always)
-fn fade_block(z: u64, sum: u64, step: u64, s: u64, pitch: u64, win: u64, w: u64, h: u64) needs { std.Unsafe } {
-    match w {
-        2 => fade_rows(z, sum, step, s, pitch, win, 2, h)
-        4 => fade_rows(z, sum, step, s, pitch, win, 4, h)
-        8 => if h == 8 { fade_rows(z, sum, step, s, pitch, win, 8, 8) } else { fade_rows(z, sum, step, s, pitch, win, 8, h) }
-        16 => if h == 16 { fade_rows(z, sum, step, s, pitch, win, 16, 16) } else { fade_rows(z, sum, step, s, pitch, win, 16, h) }
-        _ => fade_rows(z, sum, step, s, pitch, win, w & 0xF0, h)
+fn blend(z: u64, plain: bool, s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } {
+    match s.n {
+        1 => blend_wide(z, plain, s, blocks, weights, 1)
+        3 => blend_wide(z, plain, s, blocks, weights, 3)
+        5 => blend_wide(z, plain, s, blocks, weights, 5)
+        7 => blend_wide(z, plain, s, blocks, weights, 7)
+        _ => blend_wide(z, plain, s, blocks, weights, std.num.min(s.n, 51u64))
     }
 }
-/// Adds a block of samples of `z` bytes to the sums through a window.
-fn fade(z: u64, sum: u64, step: u64, s: u64, pitch: u64, win: u64, w: u64, h: u64) needs { std.Unsafe } {
+// Functions of their own, as the compiler no longer inlines reads and writes in a single one for all.
+@inline(never)
+fn put1(s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } { blend(1, true, s, blocks, weights) }
+@inline(never)
+fn put2(s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } { blend(2, true, s, blocks, weights) }
+@inline(never)
+fn put4(s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } { blend(4, true, s, blocks, weights) }
+@inline(never)
+fn add1(s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } { blend(1, false, s, blocks, weights) }
+@inline(never)
+fn add2(s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } { blend(2, false, s, blocks, weights) }
+@inline(never)
+fn add4(s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } { blend(4, false, s, blocks, weights) }
+
+/// Writes the means of a row of blocks of samples of `z` bytes. `blocks` has the addresses of all to mix, `weights` theirs.
+fn put(z: u64, s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } {
+    if s.n == 1 {
+        for x in 0..s.count { mvu.px.copy_block(s.to + x * s.hop, s.step, blocks[x], s.pitch, s.w * z, s.h) }
+        return
+    }
     match z {
-        1 => fade_block(1, sum, step, s, pitch, win, w, h)
-        2 => fade_block(2, sum, step, s, pitch, win, w, h)
-        _ => fade_block(4, sum, step, s, pitch, win, w, h)
+        1 => put1(s, blocks, weights)
+        2 => put2(s, blocks, weights)
+        _ => put4(s, blocks, weights)
+    }
+}
+/// Adds them to sums through the windows.
+fn add(z: u64, s: Strip, blocks: [u64], weights: [u16]) needs { std.Unsafe } {
+    match z {
+        1 => add1(s, blocks, weights)
+        2 => add2(s, blocks, weights)
+        _ => add4(s, blocks, weights)
     }
 }
 
 /// Writes 32 finished sums as samples.
 @inline(always) @overflow(wrap)
-fn done32(z: u64, to: u64, sum: u64, max: u32) needs { std.Unsafe } {
+fn done32(z: u64, to: u64, sum: u64, half: u64, max: u16) needs { std.Unsafe } {
     match z {
         1 => {
             let t = mvu.px.rd<[u16; 32]>(sum)
@@ -140,11 +289,14 @@ fn done32(z: u64, to: u64, sum: u64, max: u32) needs { std.Unsafe } {
             for i in 0u64..32u64 { o[i] = std.num.min((t[i] + 16) >> 5, 255u16).to_u8() }
             mvu.px.wr<[u8; 32]>(to, o)
         }
-        2 => {
-            let t = mvu.px.rd<[u32; 32]>(sum)
-            let o = [0u16; 32]
-            for i in 0u64..32u64 { o[i] = std.num.min((t[i] + 16) >> 5, max).to_u16() }
-            mvu.px.wr<[u16; 32]>(to, o)
+        2 => for i in 0u64..2u64 {
+            // 32 times the upper part cannot overflow, but its sum with the rest can.
+            let a = std.simd.u16x16.load(mvu.px.rd<[u8; 32]>(sum + 32 * i), 0) << std.simd.u16x16.splat(5)
+            let b = (std.simd.u16x16.load(mvu.px.rd<[u8; 32]>(sum + half + 32 * i), 0) + std.simd.u16x16.splat(16)) >> std.simd.u16x16.splat(5)
+            let v = std.simd.u16x16.sat_add(a, b)
+            let o = [0u8; 32]
+            std.simd.u16x16.store(v - std.simd.u16x16.sat_sub(v, std.simd.u16x16.splat(max)), mut o, 0)
+            mvu.px.wr<[u8; 32]>(to + 32 * i, o)
         }
         _ => {
             let t = mvu.px.rd<[f32; 32]>(sum)
@@ -153,12 +305,12 @@ fn done32(z: u64, to: u64, sum: u64, max: u32) needs { std.Unsafe } {
         }
     }
 }
-/// Turns a row of sums into `n` samples of `z` bytes; `spare` has room for 32.
-fn finish(z: u64, to: u64, sum: u64, n: u64, max: u32, spare: u64) needs { std.Unsafe, mvu.vs.Libc } {
+/// Turns a row of sums, `step` bytes long, into `n` samples of `z` bytes; `spare` has room for 32.
+fn finish(z: u64, to: u64, sum: u64, step: u64, n: u64, max: u16, spare: u64) needs { std.Unsafe, mvu.vs.Libc } {
     match z {
-        1 => mvu.px.row32(1, to, n, spare) { d, at => done32(1, d, sum + 2 * at, max) }
-        2 => mvu.px.row32(2, to, n, spare) { d, at => done32(2, d, sum + 4 * at, max) }
-        _ => mvu.px.row32(4, to, n, spare) { d, at => done32(4, d, sum + 4 * at, max) }
+        1 => mvu.px.row32(1, to, n, spare) { d, at => done32(1, d, sum + 2 * at, 0, max) }
+        2 => mvu.px.row32(2, to, n, spare) { d, at => done32(2, d, sum + 2 * at, step / 2, max) }
+        _ => mvu.px.row32(4, to, n, spare) { d, at => done32(4, d, sum + 4 * at, 0, max) }
     }
 }
 
@@ -174,52 +326,57 @@ pub fn paint(to: Area, z: u64, x: f32) needs { std.Unsafe } {
     }
 }
 
-/// Fills a plane of samples of `z` bytes with `nx` x `ny` blocks of grid `g`, cut off where they pass its edges.
-/// `block` gets the column and row of a block and a place it may render to, row behind row and with 32 samples to
-/// spare. It answers where the block's pixels are: address and pitch.
+/// Fills a plane of samples of `z` bytes with `nx` x `ny` blocks of grid `g`, cut off where they pass its edges. Each is
+/// the mean of `n` blocks, weighted by the `n` values in `weights` that belong to it and add up to 256; one alone needs
+/// none. `find` gets the number of a row of blocks and a table to fill with their addresses: `n` for each block.
 @overflow(wrap)
-pub fn lay(z: u64, to: Area, g: mvu.pyramid.Grid, nx: i32, ny: i32, windows: u64, bits: i32, block: (i32, i32, u64) -> (u64, u64)) needs { mvu.vs.Sys } {
+pub fn lay(z: u64, to: Area, g: mvu.pyramid.Grid, nx: i32, ny: i32, windows: u64, bits: i32, n: u64, pitch: u64, weights: [u16], find: (i32, mut [u64]) -> ()) needs { mvu.vs.Sys } {
     let bx = g.bx.to_u64()
     let by = g.by.to_u64()
     let step_x = (g.bx - g.ox).to_u64()
     let step_y = (g.by - g.oy).to_u64()
     let own = mvu.vs.Libc.malloc((bx * by + 32) * z)
     defer mvu.vs.Libc.free(own)
+    let count = nx.to_u64()
+    let blocks: Vec<u64> = Vec.filled(count * n, 0)
+    let some = if n > 1 { count * n } else { 0 }
     if g.ox == 0 && g.oy == 0 {
         for y in 0..ny {
+            find(y, mut blocks)
+            let i = y.to_u64() * some
+            let w = weights[i..i + some]
+            let there = to.at + y.to_u64() * by * to.pitch
             let h = std.num.min(g.by, to.h - y * g.by)
-            for x in 0..nx {
-                let w = std.num.min(g.bx, to.w - x * g.bx)
-                if w <= 0 || h <= 0 { break }
-                let there = to.at + y.to_u64() * by * to.pitch + x.to_u64() * bx * z
-                let whole = w == g.bx && h == g.by
-                let got = block(x, y, own)
-                if whole { mvu.px.copy_block(there, to.pitch, got.0, got.1, bx * z, by) } else { mvu.px.copy_rows(there, to.pitch, got.0, got.1, w.to_u64() * z, h.to_u64()) }
+            let whole = if h == g.by { std.num.min(nx, to.w / g.bx).to_u64() } else { 0 }
+            put(z, Strip { to: there, step: to.pitch, hop: bx * z, count: whole, w: bx, h: by, n, pitch, windows }, blocks[..], w)
+            for x in whole..count {
+                let left = std.num.min(g.bx, to.w - x.to_i32() * g.bx)
+                if left <= 0 || h <= 0 { break }
+                put(z, Strip { to: own, step: bx * z, hop: 0, count: 1, w: bx, h: by, n, pitch, windows }, blocks[x * n..], if n > 1 { w[x * n..] } else { w })
+                mvu.px.copy_rows(there + x * bx * z, to.pitch, own, bx * z, left.to_u64() * z, h.to_u64())
             }
         }
         return
     }
-    let max = if bits <= 16 { (1u32 << bits.to_u32()) - 1 } else { 0 }
-    let s = sum_size(z)
-    let pitch = (nx.to_u64() * step_x + g.ox.to_u64() + 32) * s
+    let max = if z == 2 { ((1u32 << bits.to_u32()) - 1).to_u16() } else { 0 }
+    let size = weight_size(z)
+    let step = (count * step_x + g.ox.to_u64() + 32) * size * (if z == 2 { 2 } else { 1 })
     // The rows of one row of blocks; those that the next one overlaps move to the top.
-    let sums = mvu.vs.Libc.malloc(pitch * by)
+    let sums = mvu.vs.Libc.malloc(step * by)
     defer mvu.vs.Libc.free(sums)
     let kept = 0u64
     for y in 0..ny {
-        let _ = mvu.vs.Libc.memset(sums + kept * pitch, 0, (by - kept) * pitch)
-        let table = bx * by * s
-        let row = windows + (if y == 0 { FIRST } else { place(y, ny) }).to_u64() * 3 * table
-        for x in 0..nx {
-            let got = block(x, y, own)
-            fade(z, sums + x.to_u64() * step_x * s, pitch, got.0, got.1, row + place(x, nx).to_u64() * table, bx, by)
-        }
+        let _ = mvu.vs.Libc.memset(sums + kept * step, 0, (by - kept) * step)
+        find(y, mut blocks)
+        let i = y.to_u64() * some
+        let row = windows + (if y == 0 { FIRST } else { place(y, ny) }).to_u64() * 3 * bx * by * size
+        add(z, Strip { to: sums, step, hop: step_x * size, count, w: bx, h: by, n, pitch, windows: row }, blocks[..], weights[i..i + some])
         let top = y.to_u64() * step_y
-        let n = if y == ny - 1 { by } else { step_y }
-        for i in 0..n {
-            if top + i < to.h.to_u64() { finish(z, to.at + (top + i) * to.pitch, sums + i * pitch, to.w.to_u64(), max, own) }
+        let done = if y == ny - 1 { by } else { step_y }
+        for r in 0..done {
+            if top + r < to.h.to_u64() { finish(z, to.at + (top + r) * to.pitch, sums + r * step, step, to.w.to_u64(), max, own) }
         }
         kept = by - step_y
-        let _ = mvu.vs.Libc.memmove(sums, sums + step_y * pitch, kept * pitch)
+        let _ = mvu.vs.Libc.memmove(sums, sums + step_y * step, kept * step)
     }
 }

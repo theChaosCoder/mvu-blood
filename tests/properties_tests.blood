@@ -1,9 +1,9 @@
 /// Properties that hold whatever the original does. Where the loops go through every case there is, they are proofs.
 namespace mvu.tests
 
-/// The weight of pixel `x`, `y` in the window for blocks at the given place, times 2048.
+/// The weight of pixel `x`, `y` in the window for 16-bit blocks at the given place, times 2048.
 fn tabled(at: u64, g: mvu.pyramid.Grid, down: i32, across: i32, x: i32, y: i32) -> i32 needs { std.Unsafe } {
-    mvu.px.rd<i32>(at + 4 * (((down * 3 + across) * g.by + y) * g.bx + x).to_u64())
+    mvu.px.rd<i16>(at + 2 * (((down * 3 + across) * g.by + y) * g.bx + x).to_u64()).to_i32()
 }
 
 test "the weights of overlapping blocks add up to the whole at every pixel" {
@@ -36,32 +36,126 @@ test "the weights of overlapping blocks add up to the whole at every pixel" {
     } }
 }
 
-test "the weights of a block and its references add up to 256" {
+test "the weights of a block and its references follow the formula and add up to 256" {
     verify.property(.{ name: "weigh", trials: 3000 }) { mut t =>
         let d = Dice { state: t.uint_span(1, 1u64 << 60) }
         let refs = t.uint_span(1, 50)
+        let blocks = t.uint_span(1, 70)
+        // With the largest shares allowed the sum just fits 32 bits.
+        let shares = [2u64, 5, 1000, 2147483646 / (256 * (refs + 1)) + 1][t.pick(4)]
         let share = [0i32; 51]
         let limits = [0i64; 50]
         let live: Vec<u64> = []
         let fields: Vec<mvu.field.Field> = []
-        for k in 0..=refs { share[k] = d.below([2u64, 5, 1000][t.pick(3)]).to_i32() }
+        for k in 0..=refs { share[k] = d.below(shares).to_i32() }
         for k in 0..refs {
-            limits[k] = d.below(100000).to_i64()
+            limits[k] = d.threshold()
             live.push(k)
             let mv: Vec<mvu.field.Mv> = []
-            for _ in 0u64..4u64 { mv.push(mvu.field.Mv { x: 0, y: 0, sad: d.below(120000).to_i64() }) }
-            fields.push(field(mvu.field.Layout { geo: mvu.pyramid.Geometry {}, grid: mvu.pyramid.Grid {}, nx: 2, ny: 2, delta: 1 }, move mv))
+            for _ in 0..blocks { mv.push(mvu.field.Mv { sad: d.sad(limits[k]) }) }
+            fields.push(field(mvu.field.Layout { geo: mvu.pyramid.Geometry {}, grid: mvu.pyramid.Grid {}, nx: blocks.to_i32(), ny: 1, delta: 1 }, move mv))
         }
-        let w = mvu.degrain.weigh(share, 4, fields, live, limits)
-        let good = true
-        for i in 0u64..4u64 {
-            let sum = 0u64
-            for k in 0..=refs { sum += w[i * (refs + 1) + k].to_u64() }
-            good = good && sum == 256
+        let w = mvu.degrain.weigh(share, blocks, fields, live, limits)
+        let good = w.len() == blocks * (refs + 1)
+        for i in 0..blocks {
+            let raw = [0i32; 51]
+            let whole = 256 * share[0] + 1
+            for k in 0..refs {
+                raw[k + 1] = plain_match(limits[k], fields[k].mv[i].sad) * share[k + 1]
+                whole += raw[k + 1]
+            }
+            let rest = 256i32
+            for k in 1..=refs {
+                let x = (raw[k].to_f64() * (256.0 / whole.to_f64())).to_i32()
+                good = good && w[i * (refs + 1) + k].to_i32() == x
+                rest -= x
+            }
+            good = good && rest > 0 && w[i * (refs + 1)].to_i32() == rest
         }
         good
     }
 }
+fn plain_match(most: i64, sad: i64) -> i32 {
+    if sad >= most { return 0 }
+    let r = sad.to_f64() / most.to_f64()
+    (256.0 * std.f64.fma(-r, r, 1.0) / std.f64.fma(r, r, 1.0)).to_i32()
+}
+/// A SAD threshold: any, or one of the ends of what `thsad` can lead to.
+fn Dice.threshold(mut d: Dice) -> i64 {
+    match d.below(6) {
+        0 => 0
+        1 => 1
+        2 => 2147483646
+        3 => -1000000000000
+        _ => d.below(100000).to_i64()
+    }
+}
+/// A SAD: any, one around a threshold, or one that only a crafted clip can have.
+fn Dice.sad(mut d: Dice, most: i64) -> i64 {
+    match d.below(8) {
+        0 => std.num.max(most, 1i64) - 1
+        1 => std.num.max(most, 0i64)
+        2 => std.num.max(most, 0i64) + 1
+        3 => std.i64.MAX - d.below(3).to_i64()
+        4 => 0
+        _ => d.below(120000).to_i64()
+    }
+}
+
+test "a frame is usable while no more than the allowed number of blocks are above the limit" {
+    let d = Dice { state: 1 }
+    for blocks in 1u64..100u64 {
+        for _ in 0u64..20u64 {
+            let limit = d.threshold()
+            let above = 0i32
+            let mv: Vec<mvu.field.Mv> = []
+            for _ in 0..blocks {
+                mv.push(mvu.field.Mv { sad: d.sad(limit) })
+                if mv[mv.len() - 1].sad > limit { above += 1 }
+            }
+            let f = field(mvu.field.Layout { geo: mvu.pyramid.Geometry {}, grid: mvu.pyramid.Grid {}, nx: blocks.to_i32(), ny: 1, delta: 1 }, move mv)
+            assert f.usable(mvu.field.Cut { sad: limit, blocks: above.to_f32() })
+            assert !f.usable(mvu.field.Cut { sad: limit, blocks: above.to_f32() - 0.5 })
+        }
+    }
+}
+
+test "vectors and SADs are joined as they were stored" {
+    provide { std.Unsafe } { provide { mvu.vs.Libc } {
+        let d = Dice { state: 1 }
+        for n in 0u64..40u64 {
+            let xy = mvu.vs.Libc.malloc(n * 8 + 1)
+            defer mvu.vs.Libc.free(xy)
+            let sads = mvu.vs.Libc.malloc(n * 8 + 1)
+            defer mvu.vs.Libc.free(sads)
+            let want: Vec<mvu.field.Mv> = []
+            for i in 0..n {
+                let m = mvu.field.Mv { x: d.vector(-9, 9), y: d.vector(-9, 9), sad: d.sad(0) }
+                mvu.px.wr<i32>(xy + 8 * i, m.x)
+                mvu.px.wr<i32>(xy + 8 * i + 4, m.y)
+                mvu.px.wr<i64>(sads + 8 * i, m.sad)
+                want.push(m)
+            }
+            let got = mvu.field.join(xy, sads, n)
+            assert got.len() == n
+            for i in 0..n { assert got[i].x == want[i].x && got[i].y == want[i].y && got[i].sad == want[i].sad }
+        }
+    } }
+}
+/// Half of a vector: from `low` to `high`, now and then just outside or at the ends of the type. What 32 bits cannot
+/// hold is cut off, so that it looks right to a test that adds in 32 bits.
+fn Dice.vector(mut d: Dice, low: i64, high: i64) -> i32 {
+    match d.below(200) {
+        0 => low - 1
+        1 => high + 1
+        2 => std.i32.MIN.to_i64()
+        3 => std.i32.MAX.to_i64()
+        4 => low
+        5 => high
+        _ => low + d.below(std.num.max(high - low + 1, 1i64).to_u64()).to_i64()
+    }.to_i32()
+}
+
 fn field(layout: mvu.field.Layout, move mv: Vec<mvu.field.Mv>) -> mvu.field.Field { mvu.field.Field { layout, state: mvu.field.State.Vectors, mv: move mv } }
 
 /// Whether a block of `w` x `h` pixels at address `at` lies within one sub-pel plane of `p`, padding included.
@@ -122,6 +216,50 @@ test "no vector that passes the validation leads out of the padded planes" {
 fn passes(f: mvu.field.Field) -> bool {
     f.validate() catch { mvu.vs.Bad { why: _ } => return false }
     true
+}
+
+test "the validation refuses the first negative SAD or vector out of the padded plane, and nothing else" {
+    let d = Dice { state: 1 }
+    // Fields without fault, with a negative SAD and with a vector out of bounds, in ordinary and in absurdly large planes.
+    let seen = [[0u64; 3]; 2]
+    for trial in 0u64..40000u64 {
+        let huge = trial % 4 == 0
+        let size = SIZES[d.below(12)]
+        let g = mvu.pyramid.Grid { bx: size.0, by: size.1, ox: d.below((size.0 / 2).to_u64() + 1).to_i32(), oy: d.below((size.1 / 2).to_u64() + 1).to_i32() }
+        let pad = [0i32, 8, 16, 64]
+        if huge {
+            g.bx = g.bx << [0i32, 20, 23][d.below(3)]
+            pad = [16, 1 << 29, 1 << 30, std.i32.MAX]
+        }
+        let l = mvu.field.Layout { geo: mvu.pyramid.Geometry { hpad: pad[d.below(4)], vpad: pad[d.below(4)], pel: [1i32, 2, 4][d.below(3)] }, grid: g, nx: 1 + d.below(20).to_i32(), ny: 1 + d.below(4).to_i32(), delta: 1 }
+        let span = (l.nx.to_i64() * l.step_x().to_i64() + g.ox.to_i64(), l.ny.to_i64() * l.step_y().to_i64() + g.oy.to_i64())
+        l.geo.w = if huge && d.below(3) == 0 { std.i32.MAX } else { std.num.min(span.0, std.i32.MAX.to_i64()).to_i32() }
+        l.geo.h = if huge && d.below(3) == 0 { std.i32.MAX } else { span.1.to_i32() }
+        let mv: Vec<mvu.field.Mv> = []
+        let want = 0u64
+        for i in 0..l.nx * l.ny {
+            let x = (l.geo.hpad.to_i64() + l.step_x().to_i64() * (i % l.nx).to_i64()) * l.geo.pel.to_i64()
+            let y = (l.geo.vpad.to_i64() + l.step_y().to_i64() * (i / l.nx).to_i64()) * l.geo.pel.to_i64()
+            let end = ((l.geo.w.to_i64() + 2 * l.geo.hpad.to_i64() - g.bx.to_i64()) * l.geo.pel.to_i64() - x, (l.geo.h.to_i64() + 2 * l.geo.vpad.to_i64() - g.by.to_i64()) * l.geo.pel.to_i64() - y)
+            let m = mvu.field.Mv { x: d.vector(-x, end.0 - 1), y: d.vector(-y, end.1 - 1), sad: if d.below(100) == 0 { [-1i64, std.i64.MIN][d.below(2)] } else { d.sad(1000) } }
+            mv.push(m)
+            if want != 0 { continue }
+            if m.sad < 0 { want = 1 } else {
+                if m.x.to_i64() < -x || m.x.to_i64() >= end.0 || m.y.to_i64() < -y || m.y.to_i64() >= end.1 { want = 2 }
+            }
+        }
+        let f = field(l, move mv)
+        assert fault(f) == want
+        // The fast test alone decides wherever planes have ordinary sizes.
+        assert if huge { want == 0 || !f.sound() } else { f.sound() == (want == 0) }
+        seen[if huge { 1 } else { 0 }][want] += 1
+    }
+    for s in seen { for n in s { assert n > 500 } }
+}
+/// Why the validation refuses a field: 1 for a negative SAD, 2 for a vector out of bounds, 0 if it does not.
+fn fault(f: mvu.field.Field) -> u64 {
+    f.validate() catch { mvu.vs.Bad { why } => return if why.contains("negative SAD") { 1 } else { 2 } }
+    0
 }
 
 test "the grid covers the picture and is no larger than needed" {

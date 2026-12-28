@@ -8,6 +8,8 @@ pub trait Px {
     fn real(v: Self) -> f32
     fn of_int(v: i32) -> Self
     fn of_real(v: f32) -> Self
+    /// `x`, but not further than `by` from `a`. It stays as it is where that is NaN.
+    fn near(x: Self, a: Self, by: Self) -> Self
 }
 impl Px for u8 {
     @inline(always) fn is_float() -> bool { false }
@@ -15,6 +17,7 @@ impl Px for u8 {
     @inline(always) fn real(v: u8) -> f32 { v.to_f32() }
     @inline(always) fn of_int(v: i32) -> u8 { v.to_u8() }
     @inline(always) fn of_real(v: f32) -> u8 { v.to_u8() }
+    @inline(always) fn near(x: u8, a: u8, by: u8) -> u8 { std.num.min(std.num.max(x, a - std.num.min(a, by)), a + std.num.min(255 - a, by)) }
 }
 impl Px for u16 {
     @inline(always) fn is_float() -> bool { false }
@@ -22,6 +25,7 @@ impl Px for u16 {
     @inline(always) fn real(v: u16) -> f32 { v.to_f32() }
     @inline(always) fn of_int(v: i32) -> u16 { v.to_u16() }
     @inline(always) fn of_real(v: f32) -> u16 { v.to_u16() }
+    @inline(always) fn near(x: u16, a: u16, by: u16) -> u16 { std.num.min(std.num.max(x, a - std.num.min(a, by)), a + std.num.min(65535 - a, by)) }
 }
 impl Px for f32 {
     @inline(always) fn is_float() -> bool { true }
@@ -29,6 +33,10 @@ impl Px for f32 {
     @inline(always) fn real(v: f32) -> f32 { v }
     @inline(always) fn of_int(v: i32) -> f32 { v.to_f32() }
     @inline(always) fn of_real(v: f32) -> f32 { v }
+    @inline(always) fn near(x: f32, a: f32, by: f32) -> f32 {
+        let y = if a - by > x { a - by } else { x }
+        if a + by < y { a + by } else { y }
+    }
 }
 
 @inline(always) pub fn rd<T: std.Copy>(a: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(a).read() }
@@ -242,7 +250,31 @@ pub fn gather32(a: u64, pitch: u64, row: u64, rows: u64) -> [u8; 32] needs { std
     if rows > half { std.simd.u8x16.store(std.simd.u8x16.from_array(gather16(a + half * pitch, pitch, row, rows - half)), mut o, 16) }
     o
 }
-/// Puts 32 bytes where `gather32` took them; rows have 4 bytes or more.
+/// The same out of rows of 2 to 32, moved in lanes as wide as they can be: `high` of it stays one instruction.
+@inline(always) @overflow(wrap)
+pub fn gather(a: u64, pitch: u64, row: u64, rows: u64) -> [u8; 32] needs { std.Unsafe } {
+    if row >= 32 { return rd<[u8; 32]>(a) }
+    let o = [0u8; 32]
+    match row {
+        2 => {
+            let v = [0i16; 16]
+            for i in 0..rows { v[i] = rd<i16>(a + i * pitch) }
+            std.simd.i16x16.store(std.simd.i16x16.from_array(v), mut o, 0)
+        }
+        4 => {
+            let v = [0i32; 8]
+            for i in 0..rows { v[i] = rd<i32>(a + i * pitch) }
+            std.simd.i32x8.store(std.simd.i32x8.from_array(v), mut o, 0)
+        }
+        _ => {
+            let v = [0.0f64; 4]
+            for i in 0..rows * (row / 8) { v[i] = rd<f64>(a + i / (row / 8) * pitch + i % (row / 8) * 8) }
+            std.simd.f64x4.store(std.simd.f64x4.from_array(v), mut o, 0)
+        }
+    }
+    o
+}
+/// Puts 32 bytes where `gather32` took them.
 @inline(always) @overflow(wrap)
 pub fn scatter32(a: u64, pitch: u64, row: u64, rows: u64, v: [u8; 32]) needs { std.Unsafe } {
     match row {
@@ -254,6 +286,10 @@ pub fn scatter32(a: u64, pitch: u64, row: u64, rows: u64, v: [u8; 32]) needs { s
         4 => {
             let x = std.simd.i32x8.load(v, 0)
             for i in 0..rows { wr<i32>(a + i * pitch, std.simd.i32x8.lane(x, i)) }
+        }
+        2 => {
+            let x = std.simd.i16x16.load(v, 0)
+            for i in 0..rows { wr<i16>(a + i * pitch, std.simd.i16x16.lane(x, i)) }
         }
         _ => wr<[u8; 32]>(a, v)
     }

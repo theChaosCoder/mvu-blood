@@ -75,35 +75,46 @@ test "SATD is half the sum of the Hadamard coefficients" {
     } }
 }
 
-test "mixing blocks gives their weighted mean" {
+/// `n` random weights that add up to 256.
+fn Dice.weights(mut d: Dice, n: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let rest = 256u64
+    for k in 0..n {
+        let w = if k == n - 1 { rest } else { d.below(rest + 1) }
+        out.push(w.to_u16())
+        rest -= w
+    }
+    out
+}
+
+test "mixing blocks gives their weighted means" {
     provide { std.Unsafe } { provide { mvu.vs.Libc } {
         verify.property(.{ name: "mix", trials: 1500 }) { mut t =>
             let d = Dice { state: t.uint_span(1, 1u64 << 60) }
             let z = [1u64, 2, 4][t.pick(3)]
             let how = t.pick(3)
-            let n = t.uint_span(2, 9)
+            let n = t.uint_span(1, 9)
+            let count = t.uint_span(1, 3)
             let size = d.size()
             let pitch = size.0 + d.below(40)
-            let from = [0u64; 51]
-            let weights = [0u16; 51]
-            let rest = 256u64
-            for k in 0..n {
-                from[k] = d.plane(z, pitch * size.1, how)
-                weights[k] = (if k == n - 1 { rest } else { d.below(rest + 1) }).to_u16()
-                rest -= weights[k].to_u64()
+            let from: Vec<u64> = []
+            let weights: Vec<u16> = []
+            for _x in 0..count {
+                weights.append_copy(d.weights(n))
+                for _k in 0..n { from.push(d.plane(z, pitch * size.1, how)) }
             }
-            let to = mvu.vs.Libc.malloc((size.0 * size.1 + 32) * z)
-            mvu.degrain.mix(z, to, from, pitch * z, weights, n, size.0 * z, size.1)
+            let to = mvu.vs.Libc.malloc(count * size.0 * size.1 * z)
+            mvu.mosaic.put(z, mvu.mosaic.Strip { to, step: count * size.0 * z, hop: size.0 * z, count, w: size.0, h: size.1, n, pitch: pitch * z, windows: 0 }, from[..], weights[..])
             let good = true
-            for y in 0..size.1 {
-                for x in 0..size.0 {
+            for x in 0..count {
+                for i in 0..size.0 * size.1 {
                     let sum = 0.0f64
-                    for k in 0..n { sum += get(z, from[k], y * pitch + x) * weights[k].to_f64() }
-                    let got = get(z, to, y * size.0 + x)
+                    for k in 0..n { sum += get(z, from[x * n + k], i / size.0 * pitch + i % size.0) * weights[x * n + k].to_f64() }
+                    let got = get(z, to, (i / size.0 * count + x) * size.0 + i % size.0)
                     good = good && (if z == 4 { near(got, sum / 256.0, 0.000001) } else { got == std.f64.floor((sum + 128.0) / 256.0) })
                 }
             }
-            for k in 0..n { mvu.vs.Libc.free(from[k]) }
+            for a in from { mvu.vs.Libc.free(a) }
             mvu.vs.Libc.free(to)
             good
         }
@@ -117,7 +128,7 @@ fn plain_weight(i: i32, n: i32, o: i32, first: bool, last: bool) -> f64 {
     c * c
 }
 
-test "laying blocks sums them up by their weights" {
+test "laying blocks sums their means up by their weights" {
     provide { std.Unsafe } { provide { mvu.vs.Libc } { provide { mvu.vs.Host } {
         verify.property(.{ name: "lay", trials: 600 }) { mut t =>
             let d = Dice { state: t.uint_span(1, 1u64 << 60) }
@@ -130,13 +141,19 @@ test "laying blocks sums them up by their weights" {
             // The frame may end within the last blocks.
             let w = nx * (g.bx - g.ox) + g.ox - t.pick(3).to_i32()
             let h = ny * (g.by - g.oy) + g.oy - t.pick(2).to_i32()
+            let n = t.uint_span(1, 8)
             let block = (g.bx * g.by).to_u64()
-            let blocks = d.plane(z, block * (nx * ny).to_u64(), how)
+            // Rows of 8 samples may be read as if they were 16, for the spare line of a super clip.
+            let blocks = d.plane(z, block * n * (nx * ny).to_u64() + 8, how)
+            let weights: Vec<u16> = []
+            for _i in 0..nx * ny { weights.append_copy(d.weights(n)) }
             let windows = mvu.vs.Libc.malloc(mvu.mosaic.window_bytes(z, g))
             mvu.mosaic.draw_windows(z, windows, g)
             let pitch = w.to_u64() + d.below(9)
             let to = mvu.vs.Libc.malloc(pitch * h.to_u64() * z)
-            mvu.mosaic.lay(z, mvu.mosaic.Area { at: to, pitch: pitch * z, w, h }, g, nx, ny, windows, (8 * z).to_i32()) { x, y, _place => (blocks + (y * nx + x).to_u64() * block * z, g.bx.to_u64() * z) }
+            mvu.mosaic.lay(z, mvu.mosaic.Area { at: to, pitch: pitch * z, w, h }, g, nx, ny, windows, (8 * z).to_i32(), n, g.bx.to_u64() * z, weights[..]) { y, mut from =>
+                for i in 0..from.len() { from[i] = blocks + ((y * nx).to_u64() * n + i) * block * z }
+            }
             let good = true
             for y in 0..h {
                 for x in 0..w {
@@ -147,15 +164,48 @@ test "laying blocks sums them up by their weights" {
                         for bx in 0..nx {
                             let i = x - bx * (g.bx - g.ox)
                             if i < 0 || i >= g.bx { continue }
-                            sum += get(z, blocks, (by * nx + bx).to_u64() * block + (j * g.bx + i).to_u64()) * plain_weight(i, g.bx, g.ox, bx == 0, bx == nx - 1) * plain_weight(j, g.by, g.oy, by == 0, by == ny - 1)
+                            let mean = 0.0f64
+                            for k in 0..n {
+                                let at = (by * nx + bx).to_u64() * n + k
+                                mean += get(z, blocks, at * block + (j * g.bx + i).to_u64()) * weights[at].to_f64() / 256.0
+                            }
+                            sum += mean * plain_weight(i, g.bx, g.ox, bx == 0, bx == nx - 1) * plain_weight(j, g.by, g.oy, by == 0, by == ny - 1)
                         }
                     }
-                    // Up to four products are rounded, and so are their weights, by half of 1 / 2048.
-                    good = good && near(get(z, to, (y.to_u64() * pitch + x.to_u64())), sum, if z == 4 { 0.002 } else { 1.0 + top(z).to_f64() * 0.0011 })
+                    // Means and up to four products are rounded, and so are their weights, by half of 1 / 2048.
+                    good = good && near(get(z, to, (y.to_u64() * pitch + x.to_u64())), sum, if z == 4 { 0.002 } else { 1.5 + top(z).to_f64() * 0.0011 })
                 }
             }
             for a in [blocks, windows, to] { mvu.vs.Libc.free(a) }
             good
         }
     } } }
+}
+
+test "limiting keeps samples within reach of others" {
+    provide { std.Unsafe } { provide { mvu.vs.Libc } {
+        verify.property(.{ name: "hold", trials: 1500 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            let z = [1u64, 2, 4][t.pick(3)]
+            let n = t.uint_span(1, 100)
+            let limit = if z == 4 { d.below(65536).to_f32() / 65535.0 } else { d.below(top(z)).to_f32() }
+            let a = d.plane(z, n, t.pick(3))
+            let b = d.plane(z, n, t.pick(3))
+            let was: Vec<f64> = []
+            for i in 0..n { was.push(get(z, a, i)) }
+            match z {
+                1 => mvu.degrain.hold<u8>(a, b, n, limit)
+                2 => mvu.degrain.hold<u16>(a, b, n, limit)
+                _ => mvu.degrain.hold<f32>(a, b, n, limit)
+            }
+            let good = true
+            for i in 0..n {
+                let mid = get(z, b, i)
+                let want = std.f64.max(std.f64.min(was[i], mid + limit.to_f64()), mid - limit.to_f64())
+                good = good && near(get(z, a, i), want, if z == 4 { 0.000001 } else { 0.0 })
+            }
+            for p in [a, b] { mvu.vs.Libc.free(p) }
+            good
+        }
+    } }
 }

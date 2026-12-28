@@ -60,6 +60,24 @@ def harsh(fmt, w, h, n):
     return keep(core.std.Splice([frame(i) for i in range(n)]))
 
 
+def wild(src):
+    """A float clip with a few infinities, NaNs, huge and tiny samples among the others; an integer clip as it is."""
+    if src.format.sample_type != vs.FLOAT: return src
+    values = np.array([np.inf, -np.inf, np.nan, 3e38, -2e36, 1e-44, -0.0], np.float32)
+    def strew(n, f):
+        g = f.copy()
+        for p in range(f.format.num_planes):
+            a = np.asarray(g[p])
+            for i, v in enumerate(np.resize(values, 28)): a[(7 * i + 13 * n) % a.shape[0], (29 * i + 5 * n + p) % a.shape[1]] = v
+        return g
+    return keep(src.std.ModifyFrame(src, strew))
+
+
+def uneven(fmt):
+    """Grids whose overlaps are no powers of two, and odd ones where no plane is subsampled."""
+    return ((8, 2), (16, 6), ([16, 8], [2, 4]), (32, [10, 14])) + (((8, 3), ([16, 8], [5, 3]), (32, [7, 1]), (4, 1)) if "444" in fmt or "GRAY" in fmt else ())
+
+
 def keep(node):
     node.std.SetVideoCache(mode=1, fixedsize=1, maxsize=node.num_frames + 8, maxhistory=node.num_frames + 8)
     return node
@@ -93,7 +111,7 @@ class Report:
         elif a.dtype != np.float32 and a.dtype != np.float64:
             wrong = a != b
         else:
-            err = np.abs(a.astype(np.float64) - b) / np.maximum(1e-3, np.abs(a))
+            with np.errstate(invalid="ignore"): err = np.abs(a.astype(np.float64) - b) / np.maximum(1e-3, np.abs(a))
             err[(a == b) | (np.isnan(a) & np.isnan(b))] = 0
             self.worst = max(self.worst, float(np.nanmax(err, initial=0)))
             wrong = ~(err <= self.tol)
@@ -256,6 +274,11 @@ def test_degrain(t, A, B, fmt):
             t.case(f"{fmt} {f} {name} {sup} {first} {kw}", *(lambda X=X: getattr(X, f)(**args) for X in (A, B)))
     for (blk, ov), th in itertools.product(GRIDS, (400, 3000)):
         both("grid", sup=dict(blksize=blk, overlap=ov), thsad=th, thscd1=2000)
+    # The numbers of references have kernels of their own; a low threshold leaves many weights at 0.
+    for (blk, ov), radius in itertools.product(GRIDS + uneven(fmt), (2, 3, 4)):
+        both("grid", radius, dict(blksize=blk, overlap=ov, pel=1), thsad=250 * radius, thscd1=2000)
+    for blk, ov in GRIDS + uneven(fmt):
+        both("wild", 2, dict(blksize=blk, overlap=ov, pel=1), over=lambda s, v: dict(super=keep(A.Super(wild(src), pad=16, blksize=blk, overlap=ov, pel=1))), thsad=900, thscd1=2000)
     for pel, radius in itertools.product((1, 2, 4), (1, 2, 3, 4)):
         both("pel", radius, dict(pel=pel), thsad=1000, thsad2=300, thscd1=1000)
     both("radius", 25, thsad=[2000, 900], thsad2=[500, 1500], thscd1=16320)
@@ -264,6 +287,8 @@ def test_degrain(t, A, B, fmt):
                dict(thscd2=0), dict(weights=[1, 2, 3, 4, 5]), dict(weights=[0, 0, 0, 0, 0]), dict(weights=[1, 0, 0, 3, 1]), dict(weights=[0, 7, 1, 0, 0])) \
             + (() if gray else (dict(planes=[1, 2]), dict(planes=[2, 0], thsad=[500, 501]), dict(thsad=[500, 2000], limit=[5, 1]))):
         both("option", 2, **{"thscd1": 1500, **kw})
+    for limit in (0.02, 1, 7):
+        both("wild limit", 2, dict(pel=1), clip=wild(src), over=lambda s, v: dict(super=keep(A.Super(wild(src), pad=16, blksize=8, overlap=4, pel=1))), thsad=900, thscd1=2000, limit=limit)
     both("luma", first=dict(chroma=False), thsad=900)
     both("delta", first=dict(delta=2), thsad=900, thscd1=2000)
     both("satd", first=dict(satd=True), thsad=900)
@@ -298,6 +323,8 @@ def test_compensate(t, A, B, fmt):
         t.case(f"{fmt} Compensate {name} {sup} {first} {kw}", *(lambda X=X: X.Compensate(**args) for X in (A, B)))
     for (blk, ov), pel in itertools.product(GRIDS, (1, 2)):
         both("grid", dict(blksize=blk, overlap=ov, pel=pel))
+    for blk, ov in GRIDS + uneven(fmt):
+        both("wild", dict(blksize=blk, overlap=ov, pel=1), over=lambda s, v: dict(super=keep(A.Super(wild(src), pad=16, blksize=blk, overlap=ov, pel=1))))
     for pel, time, delta in itertools.product((1, 2, 4), (0, 33.3, 50, 100), (-1, 2)):
         both("time", dict(pel=pel), dict(delta=delta), time=time)
     for kw in (dict(thsad=0), dict(thsad=-1), dict(thsad=200), dict(thsad=800), dict(thscd1=0), dict(thscd1=300), dict(thscd1=300, thscd2=20.5), dict(thscd2=0),

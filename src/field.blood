@@ -118,6 +118,7 @@ pub fn mvu.filter.Making.cut(m: mvu.filter.Making, l: Layout) -> Cut needs { mvu
     Cut { sad: scaled(sad, l.sad_scale()), blocks: (share.to_f64() * l.nx.to_f64() * l.ny.to_f64() / 100.0).to_f32() }
 }
 /// Whether the frame has vectors, and they do not cross a scene change.
+@overflow(wrap)
 pub fn Field.usable(f: Field, c: Cut) -> bool {
     if !f.has_vectors() { return false }
     let n = 0i32
@@ -172,19 +173,53 @@ pub fn load(v: mvu.vs.Vs, frame: u64, prefix: str, vectors: bool) -> Field needs
     f.state = State.Bare
     let n = keys.count("Vectors")
     if !vectors || n != keys.count("SAD") || n.to_i64() != l.nx.to_i64() * l.ny.to_i64() { return f }
-    let at = keys.longs("Vectors")
-    let sads = keys.longs("SAD")
-    for i in 0..n.to_u64() {
-        let xy = mvu.px.rd<i64>(at + i * 8)
-        f.mv.push(Mv { x: xy.to_i32(), y: (xy >> 32).to_i32(), sad: mvu.px.rd<i64>(sads + i * 8) })
-    }
+    f.mv = join(keys.longs("Vectors"), keys.longs("SAD"), n.to_u64())
     f.validate()?
     f.state = State.Vectors
     f
 }
 
+/// `n` vectors out of the two arrays they travel in: `y` above `x`, and the SADs.
+@overflow(wrap)
+fn join(xy: u64, sads: u64, n: u64) -> Vec<Mv> needs { std.Unsafe } {
+    Vec.from_fn(n) { i =>
+        let v = mvu.px.rd<i64>(xy + i * 8)
+        Mv { x: v.to_i32(), y: (v >> 32).to_i32(), sad: mvu.px.rd<i64>(sads + i * 8) }
+    }
+}
+
+/// Whether no SAD is negative and no vector leads out of the padded plane. False also where 32 bits are too few to tell.
+@overflow(wrap)
+fn Field.sound(f: Field) -> bool {
+    let l = f.layout
+    let g = l.geo
+    let most = (2147483647 / g.pel).to_i64()
+    // How far a block can go from the top left of the padding, and where the last one starts.
+    let room = (g.w.to_i64() + 2 * g.hpad.to_i64() - l.grid.bx.to_i64(), g.h.to_i64() + 2 * g.vpad.to_i64() - l.grid.by.to_i64())
+    let last = (g.hpad.to_i64() + l.step_x().to_i64() * (l.nx - 1).to_i64(), g.vpad.to_i64() + l.step_y().to_i64() * (l.ny - 1).to_i64())
+    if std.num.max(room.0, room.1) > most || std.num.max(last.0, last.1) > most { return false }
+    // The farthest that blocks are taken from. What lies before the padding wraps around and is farther than all else.
+    let far = (0u32, 0u32)
+    let sads = 0i64
+    let nx = l.nx.to_u64()
+    let y = g.vpad * g.pel
+    for by in 0..l.ny.to_u64() {
+        let x = g.hpad * g.pel
+        for m in f.mv[by * nx..(by + 1) * nx] {
+            far.0 = std.num.max(far.0, (x + m.x).to_u32())
+            far.1 = std.num.max(far.1, (y + m.y).to_u32())
+            sads = sads | m.sad
+            x += l.step_x() * g.pel
+        }
+        y += l.step_y() * g.pel
+    }
+    sads >= 0 && far.0.to_i64() < room.0 * g.pel.to_i64() && far.1.to_i64() < room.1 * g.pel.to_i64()
+}
+
 /// Refuses vectors no search can have produced, before anything is read through them.
 fn Field.validate(f: Field) fails { mvu.vs.Bad } {
+    if f.sound() { return }
+    // Once more block by block, to say what is wrong, or that nothing is after all.
     let l = f.layout
     let g = l.geo
     let pel = g.pel.to_i64()
