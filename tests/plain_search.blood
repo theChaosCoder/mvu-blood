@@ -105,7 +105,7 @@ fn Plain.apart<T: mvu.px.Px + std.Copy>(s: Plain, plane: u64, x: i64, y: i64) ->
     if hadamard || mvu.px.Px.is_float<T>() {
         for i in 0..h { for k in 0..w { mvu.px.wr<T>(s.room + (i * w + k) * z, mvu.px.rd<T>(here + i * a.pitch + k * z)) } }
         // The order of the additions matters for floats, so these are left to the kernels.
-        if mvu.px.Px.is_float<T>() { return if hadamard { mvu.block.satd<T>(s.room, there, b.pitch, w, h) } else { mvu.block.sad<T>(s.room, there, b.pitch, w, h) } }
+        if mvu.px.Px.is_float<T>() { return if hadamard { one_satd<T>(s.room, there, b.pitch, w, h) } else { one_sad<T>(s.room, there, b.pitch, w, h) } }
         return plain_satd(z, s.room, there, b.pitch / z, w, h).to_i64()
     }
     let sum: i64 = 0
@@ -473,7 +473,7 @@ fn plain_redo<T: mvu.px.Px + std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyra
         for bx in 0..l.nx {
             s.enter(bx, by, l.geo.hpad, l.geo.vpad)
             s.lambda = if by == 0 { 0 } else { r.lambda / (pel * pel).to_i64() }
-            let m = if r.smooth { old.between(l, bx, by) } else { old.nearest(l, bx, by) }
+            let m = if r.smooth { old.between(old.column(l, bx), old.row(l, by)) } else { old.nearest(old.column(l, bx), old.row(l, by)) }
             s.pred = s.clipped(mvu.field.Mv { x: in_pel(m.x, old.layout.geo.pel, pel), y: in_pel(m.y, old.layout.geo.pel, pel) })
             s.start<T>(s.pred, 0, true)
             if s.best.sad > r.limit { s.refine<T>() }

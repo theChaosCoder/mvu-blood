@@ -3,10 +3,10 @@
 namespace mvu.tests
 
 fn sad(z: u64, s: u64, r: u64, pitch: u64, w: u64, h: u64) -> u64 needs { std.Unsafe } {
-    (if z == 1 { mvu.block.sad<u8>(s, r, pitch * z, w, h) } else { mvu.block.sad<u16>(s, r, pitch * z, w, h) }).to_u64()
+    (if z == 1 { one_sad<u8>(s, r, pitch * z, w, h) } else { one_sad<u16>(s, r, pitch * z, w, h) }).to_u64()
 }
 fn satd(z: u64, s: u64, r: u64, pitch: u64, w: u64, h: u64) -> u64 needs { std.Unsafe } {
-    (if z == 1 { mvu.block.satd<u8>(s, r, pitch * z, w, h) } else { mvu.block.satd<u16>(s, r, pitch * z, w, h) }).to_u64()
+    (if z == 1 { one_satd<u8>(s, r, pitch * z, w, h) } else { one_satd<u16>(s, r, pitch * z, w, h) }).to_u64()
 }
 fn paint(z: u64, at: u64, n: u64, v: u64) needs { std.Unsafe } { if z == 1 { mvu.px.fill<u8>(at, n, v.to_u8()) } else { mvu.px.fill<u16>(at, n, v.to_u16()) } }
 fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
@@ -270,7 +270,8 @@ fn Dice.pyramid<T: mvu.px.Px + std.Copy>(mut d: Dice, g: mvu.pyramid.Geometry, g
             let below = if level == 0 { g.base(plane) } else { out.plane(level - 1, plane) }
             let p = if level == 0 { below } else { below.above(g) }
             if plane < g.planes() {
-                p.pitch = (p.full_w().to_u64() + d.below(40)) * z
+                // Both chroma planes have the same layout, as frames of one size do.
+                p.pitch = if plane == 2 { out.plane(level, 1).pitch } else { (p.full_w().to_u64() + d.below(40)) * z }
                 let n = p.pitch / z * (p.full_h().to_u64() - 1) + p.full_w().to_u64()
                 let many = (p.pel * p.pel).to_u64()
                 let (at, sub) = d.rooms(n * z, many)

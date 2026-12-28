@@ -125,3 +125,15 @@ fn every_pair(z: u64, most: u64, size: u64, lanes: u64, kernel: (u64, u64, u64) 
     }
     ""
 }
+
+/// The SAD and the SATD between a packed block and one in a plane of pitch `rp`.
+fn one_sad<T: std.Copy>(s: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+    let o = [0i64; 16]
+    mvu.block.sads<T>(mvu.block.Pair { s, sp: w * std.mem.size_of<T>(), r, rp }, 0, [0; 16], 1, w, h, mut o)
+    o[0]
+}
+fn one_satd<T: std.Copy>(s: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+    let o = [0i64; 16]
+    mvu.block.satds<T>(mvu.block.Pair { s, sp: w * std.mem.size_of<T>(), r, rp }, 0, [0; 16], 1, w, h, mut o)
+    o[0]
+}

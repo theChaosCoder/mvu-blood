@@ -58,47 +58,69 @@ fn plain_satd(z: u64, s: u64, r: u64, pitch: u64, w: u64, h: u64) -> f64 needs {
 test "SAD is the sum of absolute differences" {
     provide { std.Unsafe } { provide { Pages } {
         agree("sad", false, { z, s, r, rp, w, h => match z {
-            1 => mvu.block.sad<u8>(s, r, rp, w, h)
-            2 => mvu.block.sad<u16>(s, r, rp, w, h)
-            _ => mvu.block.sad<f32>(s, r, rp, w, h)
+            1 => one_sad<u8>(s, r, rp, w, h)
+            2 => one_sad<u16>(s, r, rp, w, h)
+            _ => one_sad<f32>(s, r, rp, w, h)
         } }, { z, s, r, pitch, w, h => plain_sad(z, s, r, pitch, w, h) })
     } }
 }
-test "four SADs at once are those of four calls" {
+test "several SADs at once are those of single calls, in one plane and in two, and so are SATDs" {
     provide { std.Unsafe } { provide { Pages } {
-        verify.property(.{ name: "sad4", trials: 3000 }) { mut t =>
+        verify.property(.{ name: "sads", trials: 4000 }) { mut t =>
             let d = Dice { state: t.uint_span(1, 1u64 << 60) }
             defer d.release()
             let z = [1u64, 2, 4][t.pick(3)]
-            let how = t.pick(3)
-            let other = t.pick(3)
+            let n = t.uint_span(1, 16)
+            let kind = t.pick(3)
             let (w, h) = d.size()
+            if kind == 2 {
+                let whole = SIZES[d.below(12)]
+                w = whole.0.to_u64()
+                h = if whole.1 == 2 { 8 } else { whole.1.to_u64() }
+            }
+            let packed = d.plane(z, 2 * w * h, t.pick(3))
             let pitch = w + 1 + d.below(40)
-            let s = d.plane(z, w * h, how)
-            let r = d.plane(z, pitch * (h + 3), other)
-            if other == 2 && how == 2 { for i in 0..pitch * (h + 3) { put(z, r, i, 0) } }
-            let at = [0u64; 4]
-            for i in 0u64..4u64 { at[i] = r + (d.below(4) * pitch + d.below(pitch - w + 1)) * z }
-            let got = match z {
-                1 => mvu.block.sad4<u8>(s, at, pitch, w, h)
-                2 => mvu.block.sad4<u16>(s, at, 2 * pitch, w, h)
-                _ => mvu.block.sad4<f32>(s, at, 4 * pitch, w, h)
+            let r = d.plane(z, 2 * pitch * (h + 3), t.pick(3))
+            // The same blocks with room between their rows.
+            let gap = w + d.below(40)
+            let s = d.plane(z, 2 * gap * h, 0)
+            for i in 0u64..2u64 { mvu.px.copy_block(s + i * gap * h * z, gap * z, packed + i * w * h * z, w * z, w * z, h) }
+            let at = [0u64; 16]
+            for i in 0u64..16u64 { at[i] = (d.below(4) * pitch + d.below(pitch - w + 1)) * z }
+            let p = mvu.block.Pair { s, sp: gap * z, r, rp: pitch * z, ds: gap * h * z, dr: pitch * (h + 3) * z }
+            match z {
+                1 => compared<u8>(p, packed, at, n, kind, w, h)
+                2 => compared<u16>(p, packed, at, n, kind, w, h)
+                _ => compared<f32>(p, packed, at, n, kind, w, h)
             }
-            let good = true
-            for i in 0u64..4u64 {
-                let want = plain_sad(z, s, at[i], pitch, w, h)
-                good = good && if z == 4 { got[i] == mvu.block.sad<f32>(s, at[i], 4 * pitch, w, h) && near(got[i].to_f64(), want * 65535.0, want * 65.5 + 1.0) } else { got[i].to_f64() == want }
-            }
-            good
         }
     } }
+}
+/// Whether the first `n` SADs, those in two planes or the SATDs are those of single blocks, the first of which are at `packed`.
+fn compared<T: std.Copy>(p: mvu.block.Pair, packed: u64, at: [u64; 16], n: u64, kind: u64, w: u64, h: u64) -> bool needs { std.Unsafe } {
+    let got = [0i64; 16]
+    match kind {
+        0 => mvu.block.sads<T>(p, 0, at, n, w, h, mut got)
+        1 => mvu.block.twin_sads<T>(p, 0, at, n, w, h, mut got)
+        _ => mvu.block.satds<T>(p, 0, at, n, w, h, mut got)
+    }
+    let good = true
+    for i in 0..n {
+        let r = p.r + at[i]
+        good = good && got[i] == match kind {
+            0 => one_sad<T>(packed, r, p.rp, w, h)
+            1 => one_sad<T>(packed, r, p.rp, w, h) + one_sad<T>(packed + w * h * std.mem.size_of<T>(), r + p.dr, p.rp, w, h)
+            _ => one_satd<T>(packed, r, p.rp, w, h)
+        }
+    }
+    good
 }
 test "SATD is half the sum of the Hadamard coefficients" {
     provide { std.Unsafe } { provide { Pages } {
         agree("satd", true, { z, s, r, rp, w, h => match z {
-            1 => mvu.block.satd<u8>(s, r, rp, w, h)
-            2 => mvu.block.satd<u16>(s, r, rp, w, h)
-            _ => mvu.block.satd<f32>(s, r, rp, w, h)
+            1 => one_satd<u8>(s, r, rp, w, h)
+            2 => one_satd<u16>(s, r, rp, w, h)
+            _ => one_satd<f32>(s, r, rp, w, h)
         } }, { z, s, r, pitch, w, h => plain_satd(z, s, r, pitch, w, h) })
     } }
 }

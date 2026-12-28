@@ -131,39 +131,44 @@ pub fn Field.usable(f: Field, c: Cut) -> bool {
     n.to_f32() <= c.blocks
 }
 
-/// Where a block of layout `l` lies among the blocks of this field: the first of the two columns or rows around its
-/// centre, how far the centre is past that one's, and both, kept inside the field.
-fn around(center: i32, blk: i32, step: i32, n: i32) -> (i32, i32, i32) {
+/// Where a column or row of blocks lies among those of a field: the two around its centre, kept inside the field, and how
+/// far it is past the centre of the first.
+@derive(Copy)
+pub struct Place { a: i32, b: i32, past: i32 }
+fn around(center: i32, blk: i32, step: i32, n: i32) -> Place {
     let i = (center - blk / 2) / step
-    let past = std.num.max(0i32, center - (blk / 2 + step * i))
-    (std.num.min(n - 1, std.num.max(0i32, i)), std.num.min(n - 1, std.num.max(0i32, i + 1)), past)
+    Place { a: std.num.min(n - 1, std.num.max(0i32, i)), b: std.num.min(n - 1, std.num.max(0i32, i + 1)), past: std.num.max(0i32, center - (blk / 2 + step * i)) }
 }
-fn Field.columns(f: Field, l: Layout, bx: i32) -> (i32, i32, i32) { around(l.grid.bx / 2 + l.step_x() * bx, f.layout.grid.bx, f.layout.step_x(), f.layout.nx) }
-fn Field.rows(f: Field, l: Layout, by: i32) -> (i32, i32, i32) { around(l.grid.by / 2 + l.step_y() * by, f.layout.grid.by, f.layout.step_y(), f.layout.ny) }
+/// Those of block `bx`, `by` of layout `l`.
+pub fn Field.column(f: Field, l: Layout, bx: i32) -> Place { around(l.grid.bx / 2 + l.step_x() * bx, f.layout.grid.bx, f.layout.step_x(), f.layout.nx) }
+pub fn Field.row(f: Field, l: Layout, by: i32) -> Place { around(l.grid.by / 2 + l.step_y() * by, f.layout.grid.by, f.layout.step_y(), f.layout.ny) }
 
-/// The vector whose block is nearest to block `bx`, `by` of layout `l`.
-pub fn Field.nearest(f: Field, l: Layout, bx: i32, by: i32) -> Mv {
-    let c = f.columns(l, bx)
-    let r = f.rows(l, by)
-    f.at(if c.2 * 2 < f.layout.step_x() { c.0 } else { c.1 }, if r.2 * 2 < f.layout.step_y() { r.0 } else { r.1 })
+/// The vector whose block is nearest.
+pub fn Field.nearest(f: Field, c: Place, r: Place) -> Mv {
+    f.at(if c.past * 2 < f.layout.step_x() { c.a } else { c.b }, if r.past * 2 < f.layout.step_y() { r.a } else { r.b })
 }
-/// The four vectors around block `bx`, `by` of layout `l`, weighed by distance. Its SAD is not set.
-pub fn Field.between(f: Field, l: Layout, bx: i32, by: i32) -> Mv {
-    let c = f.columns(l, bx)
-    let r = f.rows(l, by)
-    let a = f.at(c.0, r.0)
-    let b = f.at(c.1, r.0)
-    let d = f.at(c.0, r.1)
-    let e = f.at(c.1, r.1)
-    let step = (f.layout.step_x(), f.layout.step_y())
-    Mv { x: blend(a.x, b.x, d.x, e.x, (c.2, r.2), step), y: blend(a.y, b.y, d.y, e.y, (c.2, r.2), step) }
-}
+/// The four vectors around, weighed by distance. Its SAD is not set.
 @overflow(wrap)
-fn blend(a: i32, b: i32, d: i32, e: i32, past: (i32, i32), step: (i32, i32)) -> i32 {
+pub fn Field.between(f: Field, c: Place, r: Place) -> Mv {
+    let a = both(f.at(c.a, r.a))
+    let d = both(f.at(c.a, r.b))
+    let past = std.simd.i32x4.splat(c.past)
+    let step = std.simd.i32x4.splat(f.layout.step_x())
     // Scaled by the horizontal step until the end.
-    let top = a * step.0 + past.0 * (b - a)
-    let bottom = d * step.0 + past.0 * (e - d)
-    (top + past.1 * (bottom - top) / step.1) / step.0
+    let top = a * step + past * (both(f.at(c.b, r.a)) - a)
+    let bottom = d * step + past * (both(f.at(c.b, r.b)) - d)
+    let v = cut(top + cut(std.simd.i32x4.splat(r.past) * (bottom - top), f.layout.step_y()), f.layout.step_x())
+    Mv { x: std.simd.i32x4.lane(v, 0), y: std.simd.i32x4.lane(v, 1) }
+}
+@inline(always)
+fn both(m: Mv) -> simd<i32, 4> { std.simd.i32x4.from_array([m.x, m.y, 0, 0]) }
+/// `v / n`, rounded toward zero. Mostly `n` is a power of two, and then this takes a fraction of the time.
+@inline(always) @overflow(wrap)
+fn cut(v: simd<i32, 4>, n: i32) -> simd<i32, 4>
+    requires n > 0
+{
+    if n & (n - 1) == 0 { return (v + ((v >> 31) & std.simd.i32x4.splat(n - 1))) >> (n - 1).to_u32().popcount().to_i32() }
+    std.simd.i32x4.from_array([std.simd.i32x4.lane(v, 0) / n, std.simd.i32x4.lane(v, 1) / n, 0, 0])
 }
 
 /// Reads the vector field of a frame.

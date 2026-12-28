@@ -1,7 +1,10 @@
 /// Block differences: SAD and SATD for every sample type, on the 16-bit scale for floats.
-///
-/// `s` is a packed block, its rows one behind the other; `r` lies in a plane of pitch `rp`.
 namespace mvu.block
+
+/// A block at `s` and the one at the same place in another frame, `r`, with the pitches of their planes. A second plane
+/// is `ds` and `dr` bytes further on.
+@derive(Copy)
+pub struct Pair { pub s: u64, pub sp: u64, pub r: u64, pub rp: u64, pub ds: u64 = 0, pub dr: u64 = 0 }
 
 /// The same address, visibly between 1 and 2^63: a read there or at a distance from it then needs no check for null.
 @inline(always)
@@ -37,6 +40,8 @@ trait Sum {
     /// To be called behind each row of blocks with four rows or more.
     fn turn(sum: Self) -> Self
     fn total(sum: Self) -> i64
+    /// Two totals added up.
+    fn both(a: Self, b: Self) -> i64
 }
 
 /// Bytes. LLVM turns the magnitudes of differences into `vpsadbw`, if they are added up in 16 lanes of 32 bits.
@@ -50,6 +55,7 @@ impl Sum for SumU8 {
     }
     @inline(always) fn turn(sum: SumU8) -> SumU8 { sum }
     @inline(always) fn total(sum: SumU8) -> i64 { std.simd.i32x16.reduce_add(sum.v).to_i64() }
+    @inline(always) @overflow(wrap) fn both(a: SumU8, b: SumU8) -> i64 { std.simd.i32x16.reduce_add(a.v + b.v).to_i64() }
 }
 @inline(always)
 fn wide(x: [u8; 32]) -> simd<i32, 16> {
@@ -74,6 +80,7 @@ impl Sum for SumU16 {
     }
     @inline(always) fn turn(sum: SumU16) -> SumU16 { sum }
     @inline(always) @overflow(wrap) fn total(sum: SumU16) -> i64 { std.simd.i32x8.reduce_add(sum.v).to_i64() + sum.low }
+    @inline(always) @overflow(wrap) fn both(a: SumU16, b: SumU16) -> i64 { std.simd.i32x8.reduce_add(a.v + b.v).to_i64() + a.low + b.low }
 }
 
 /// Floats, added in the original's order, which makes the sums identical: every fourth row goes into the same lanes.
@@ -95,47 +102,54 @@ impl Sum for SumF32 {
         let v = std.simd.f32x8.to_array(std.simd.f32x8.add(std.simd.f32x8.add(sum.a, sum.b), std.simd.f32x8.add(sum.c, sum.d)))
         to_scale((v[0] + v[4] + (v[2] + v[6])) + (v[1] + v[5] + (v[3] + v[7])))
     }
+    @inline(always) fn both(a: SumF32, b: SumF32) -> i64 { Sum.total(a) + Sum.total(b) }
 }
 
 /// Adds to the first `n` of `sums` the distances of `step` rows of `row` bytes from row `y` on, `chunk` bytes at a time.
 @inline(always) @overflow(wrap)
-fn band<G: Sum + std.Copy>(sums: [G; 4], s: u64, r: [u64; 4], n: u64, rp: u64, row: u64, y: u64, step: u64, chunk: u64) -> [G; 4] needs { std.Unsafe } {
+fn band<G: Sum + std.Copy>(sums: [G; 4], p: Pair, r: [u64; 4], n: u64, row: u64, y: u64, step: u64, chunk: u64) -> [G; 4] needs { std.Unsafe } {
     let part = std.num.min(row, chunk)
     let rows = std.num.min(chunk / part, step)
     let o = sums
     for j in 0..step / rows {
         let at = y + j * rows
         for x in 0..row / part {
-            let a = take(s + (at * row + x * part), row, part, rows)
-            for i in 0..n { o[i] = Sum.more(o[i], a, take(r[i] + (at * rp + x * part), rp, part, rows)) }
+            let a = take(p.s + (at * p.sp + x * part), p.sp, part, rows)
+            for i in 0..n { o[i] = Sum.more(o[i], a, take(r[i] + (at * p.rp + x * part), p.rp, part, rows)) }
         }
         if step == 4 { for i in 0..n { o[i] = Sum.turn(o[i]) } }
     }
     o
 }
-/// The distances of the block at `s` to the first `n` of those at `r`: `h` rows of `row` bytes, `step` at a time.
+/// The distances of the block at `p.s` to the first `n` of those at `r`: `h` rows of `row` bytes, `step` at a time.
 @inline(always) @overflow(wrap)
-fn measure<G: Sum + std.Copy>(s: u64, r: [u64; 4], n: u64, rp: u64, row: u64, h: u64, step: u64, chunk: u64) -> [i64; 4] needs { std.Unsafe } {
+fn measure<G: Sum + std.Copy>(p: Pair, r: [u64; 4], n: u64, row: u64, h: u64, step: u64, chunk: u64) -> [G; 4] needs { std.Unsafe } {
     let sums = [Sum.none<G>(); 4]
-    if h == 4 * step {
-        // Written out for the usual sizes, since the compiler would keep the loop.
-        sums = band<G>(sums, s, r, n, rp, row, 0, step, chunk)
-        sums = band<G>(sums, s, r, n, rp, row, step, step, chunk)
-        sums = band<G>(sums, s, r, n, rp, row, 2 * step, step, chunk)
-        sums = band<G>(sums, s, r, n, rp, row, 3 * step, step, chunk)
-    } else {
-        for y in 0..h / step { sums = band<G>(sums, s, r, n, rp, row, y * step, step, chunk) }
-    }
+    for y in 0..h / step { sums = band<G>(sums, p, r, n, row, y * step, step, chunk) }
+    sums
+}
+/// The sums of `measure`, with `twins` those of both planes.
+@inline(always) @overflow(wrap)
+fn totals<G: Sum + std.Copy>(p: Pair, r: [u64; 4], n: u64, twins: bool, row: u64, h: u64, step: u64, chunk: u64) -> [i64; 4] needs { std.Unsafe } {
+    let a = measure<G>(p, r, n, row, h, step, chunk)
     let o = [0i64; 4]
-    for i in 0..n { o[i] = Sum.total(sums[i]) }
+    if twins {
+        let b = measure<G>(Pair { s: sure(p.s + p.ds), ..p }, all4(r, p.dr), n, row, h, step, chunk)
+        for i in 0..n { o[i] = Sum.both(a[i], b[i]) }
+    } else {
+        for i in 0..n { o[i] = Sum.total(a[i]) }
+    }
     o
 }
+/// Four addresses moved by the same distance.
+@inline(always) @overflow(wrap)
+fn all4(r: [u64; 4], by: u64) -> [u64; 4] { [sure(r[0] + by), sure(r[1] + by), sure(r[2] + by), sure(r[3] + by)] }
 
 /// The same for one block of floats 2 or 4 wide: adds the two halves of the rows until one is left.
 @inline(always) @overflow(wrap)
-fn slim(s: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
+fn slim(p: Pair, r: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
     let rows = [std.simd.f32x4.splat(0.0); 8]
-    for y in 0..h { rows[y] = std.simd.f32x4.abs(std.simd.f32x4.sub(narrow(s + y * 4 * w, w), narrow(r + y * rp, w))) }
+    for y in 0..h { rows[y] = std.simd.f32x4.abs(std.simd.f32x4.sub(narrow(p.s + y * p.sp, w), narrow(r + y * p.rp, w))) }
     let n = h / 2
     while n > 0 {
         for i in 0..n { rows[i] = std.simd.f32x4.add(rows[i], rows[i + n]) }
@@ -148,88 +162,133 @@ fn slim(s: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
 @inline(always)
 fn narrow(a: u64, w: u64) -> simd<f32, 4> needs { std.Unsafe } { std.simd.f32x4.load(take(a, 0, 4 * w, 1), 0) }
 
-/// `measure` for samples of type `T` in blocks of `w` times `h`. A step is short enough for the compiler to unroll it whole.
-/// It would miss `vpsadbw` otherwise.
+/// The first `n` SADs for samples of type `T` in blocks of `w` times `h`. A step is short enough for the compiler to unroll
+/// it whole. It would miss `vpsadbw` otherwise.
 @inline(always) @overflow(wrap)
-fn apart<T: std.Copy>(s: u64, r: [u64; 4], n: u64, rp0: u64, w: u64, h: u64) -> [i64; 4] needs { std.Unsafe } {
-    let rp = mvu.px.span(rp0)
+fn sads_of<T: std.Copy>(p: Pair, r: [u64; 4], n: u64, twins: bool, w: u64, h: u64) -> [i64; 4] needs { std.Unsafe } {
     let step = std.num.min(h, 4)
     match std.mem.size_of<T>() {
-        1 => measure<SumU8>(s, r, n, rp, w, h, std.num.min(step, std.num.max(64 / w, 1)), 16)
-        2 => measure<SumU16>(s, r, n, rp, 2 * w, h, step, 32)
-        _ => if w < 8 { [slim(s, r[0], rp, w, h), 0, 0, 0] } else { measure<SumF32>(s, r, n, rp, 4 * w, h, step, 32) }
+        1 => totals<SumU8>(p, r, n, twins, w, h, std.num.min(step, std.num.max(64 / w, 1)), 16)
+        2 => totals<SumU16>(p, r, n, twins, 2 * w, h, step, 32)
+        _ => if w >= 8 { totals<SumF32>(p, r, n, twins, 4 * w, h, step, 32) } else {
+            [slim(p, r[0], w, h) + (if twins { slim(Pair { s: p.s + p.ds, ..p }, r[0] + p.dr, w, h) } else { 0 }), 0, 0, 0]
+        }
     }
 }
 
+/// What a kernel measures: the SAD in one plane or in two, or the SATD.
+trait Metric {
+    fn twins() -> bool
+    fn satd() -> bool
+}
+struct Sad {}
+impl Metric for Sad {
+    @inline(always) fn twins() -> bool { false }
+    @inline(always) fn satd() -> bool { false }
+}
+struct Twins {}
+impl Metric for Twins {
+    @inline(always) fn twins() -> bool { true }
+    @inline(always) fn satd() -> bool { false }
+}
+struct Satd {}
+impl Metric for Satd {
+    @inline(always) fn twins() -> bool { false }
+    @inline(always) fn satd() -> bool { true }
+}
+
+/// Puts the distances of the blocks `i` to `i + n` into `out`.
+@inline(always) @overflow(wrap)
+fn some<T: std.Copy, M: Metric>(p0: Pair, r: u64, d: [u64; 16], i: u64, n: u64, w: u64, h: u64, mut out: [i64; 16]) needs { std.Unsafe } {
+    // Hidden from the compiler, which would read the whole block ahead of all and run out of registers.
+    let p = Pair { s: sure(std.u64.black_box(p0.s)), ..p0 }
+    let at = [sure(r + d[i & 15]); 4]
+    for k in 1..n { at[k] = sure(r + d[(i + k) & 15]) }
+    let v = if Metric.satd<M>() { satds_of<T>(p, at, n, w, h) } else { sads_of<T>(p, at, n, Metric.twins<M>(), w, h) }
+    for k in 0..n { out[(i + k) & 15] = v[k] }
+}
 // One kernel for each block size: `W` and `H` are arrays as long as the block is wide and high, since the compiler has to
 // know these numbers.
-@inline(never)
-fn one<T: std.Copy, W: std.Copy, H: std.Copy>(s: u64, r: u64, rp: u64) -> i64 needs { std.Unsafe } {
-    let to = sure(r)
-    apart<T>(sure(s), [to, to, to, to], 1, rp, std.mem.size_of<W>(), std.mem.size_of<H>())[0]
-}
-@inline(never)
-fn four<T: std.Copy, W: std.Copy, H: std.Copy>(s: u64, r: [u64; 4], rp: u64) -> [i64; 4] needs { std.Unsafe } {
-    apart<T>(sure(s), [sure(r[0]), sure(r[1]), sure(r[2]), sure(r[3])], 4, rp, std.mem.size_of<W>(), std.mem.size_of<H>())
-}
-/// The first of the distances, or all four.
-@inline(always)
-fn sized<T: std.Copy, W: std.Copy, H: std.Copy>(s: u64, r: [u64; 4], n: u64, rp: u64) -> [i64; 4] needs { std.Unsafe } {
-    if n == 1 { return [one<T, W, H>(s, r[0], rp), 0, 0, 0] }
-    // Together, floats would need more registers than there are, and the widest rows would not be unrolled whole.
-    if std.mem.size_of<T>() == 4 || std.mem.size_of<W>() == 128 {
-        return [one<T, W, H>(s, r[0], rp), one<T, W, H>(s, r[1], rp), one<T, W, H>(s, r[2], rp), one<T, W, H>(s, r[3], rp)]
+@inline(never) @overflow(wrap)
+fn kernel<T: std.Copy, M: Metric, W: std.Copy, H: std.Copy>(p0: Pair, by: u64, d: [u64; 16], n: u64, mut out: [i64; 16]) needs { std.Unsafe } {
+    let w = std.mem.size_of<W>()
+    let h = std.mem.size_of<H>()
+    let p = Pair { s: sure(p0.s), sp: mvu.px.span(p0.sp), rp: mvu.px.span(p0.rp), ..p0 }
+    let r = p.r + by
+    let i = 0u64
+    // Together, they need to read the block only once. Floats would need more registers than there are, and the widest rows
+    // would not be unrolled whole.
+    if std.mem.size_of<T>() < 4 && w < 128 {
+        while i + 4 <= n {
+            some<T, M>(p, r, d, i & 12, 4, w, h, mut out)
+            i += 4
+        }
+        if i + 2 <= n {
+            some<T, M>(p, r, d, i & 12, 2, w, h, mut out)
+            i += 2
+        }
     }
-    four<T, W, H>(s, r, rp)
+    while i < n {
+        some<T, M>(p, r, d, i, 1, w, h, mut out)
+        i += 1
+    }
 }
-/// `sad` and `sad4` by block size.
+/// The kernel for a block size.
 @inline(always)
-fn distances<T: std.Copy>(s: u64, r: [u64; 4], n: u64, rp: u64, w: u64, h: u64) -> [i64; 4] needs { std.Unsafe } {
+fn distances<T: std.Copy, M: Metric>(p: Pair, by: u64, d: [u64; 16], n: u64, w: u64, h: u64, mut out: [i64; 16]) needs { std.Unsafe } {
     // The usual sizes have the shortest way.
     if w == h {
         match w {
-            16 => return sized<T, [u8; 16], [u8; 16]>(s, r, n, rp)
-            8 => return sized<T, [u8; 8], [u8; 8]>(s, r, n, rp)
-            4 => return sized<T, [u8; 4], [u8; 4]>(s, r, n, rp)
+            16 => return kernel<T, M, [u8; 16], [u8; 16]>(p, by, d, n, mut out)
+            8 => return kernel<T, M, [u8; 8], [u8; 8]>(p, by, d, n, mut out)
+            4 => return kernel<T, M, [u8; 4], [u8; 4]>(p, by, d, n, mut out)
             _ => {}
         }
     }
-    // All sizes of `Grid`, whole or halved for chroma. The last one is the least that can be read.
+    // Those that SATD can measure.
     match w * 256 + h {
-        0x0204 => sized<T, [u8; 2], [u8; 4]>(s, r, n, rp)
-        0x0402 => sized<T, [u8; 4], [u8; 2]>(s, r, n, rp)
-        0x0408 => sized<T, [u8; 4], [u8; 8]>(s, r, n, rp)
-        0x0801 => sized<T, [u8; 8], [u8; 1]>(s, r, n, rp)
-        0x0802 => sized<T, [u8; 8], [u8; 2]>(s, r, n, rp)
-        0x0804 => sized<T, [u8; 8], [u8; 4]>(s, r, n, rp)
-        0x0810 => sized<T, [u8; 8], [u8; 16]>(s, r, n, rp)
-        0x1001 => sized<T, [u8; 16], [u8; 1]>(s, r, n, rp)
-        0x1002 => sized<T, [u8; 16], [u8; 2]>(s, r, n, rp)
-        0x1004 => sized<T, [u8; 16], [u8; 4]>(s, r, n, rp)
-        0x1008 => sized<T, [u8; 16], [u8; 8]>(s, r, n, rp)
-        0x1020 => sized<T, [u8; 16], [u8; 32]>(s, r, n, rp)
-        0x2008 => sized<T, [u8; 32], [u8; 8]>(s, r, n, rp)
-        0x2010 => sized<T, [u8; 32], [u8; 16]>(s, r, n, rp)
-        0x2020 => sized<T, [u8; 32], [u8; 32]>(s, r, n, rp)
-        0x2040 => sized<T, [u8; 32], [u8; 64]>(s, r, n, rp)
-        0x4010 => sized<T, [u8; 64], [u8; 16]>(s, r, n, rp)
-        0x4020 => sized<T, [u8; 64], [u8; 32]>(s, r, n, rp)
-        0x4040 => sized<T, [u8; 64], [u8; 64]>(s, r, n, rp)
-        0x4080 => sized<T, [u8; 64], [u8; 128]>(s, r, n, rp)
-        0x8020 => sized<T, [u8; 128], [u8; 32]>(s, r, n, rp)
-        0x8040 => sized<T, [u8; 128], [u8; 64]>(s, r, n, rp)
-        0x8080 => sized<T, [u8; 128], [u8; 128]>(s, r, n, rp)
-        _ => sized<T, [u8; 2], [u8; 2]>(s, r, n, rp)
+        0x0804 => return kernel<T, M, [u8; 8], [u8; 4]>(p, by, d, n, mut out)
+        0x1008 => return kernel<T, M, [u8; 16], [u8; 8]>(p, by, d, n, mut out)
+        0x2010 => return kernel<T, M, [u8; 32], [u8; 16]>(p, by, d, n, mut out)
+        0x2020 => return kernel<T, M, [u8; 32], [u8; 32]>(p, by, d, n, mut out)
+        0x4020 => return kernel<T, M, [u8; 64], [u8; 32]>(p, by, d, n, mut out)
+        0x4040 => return kernel<T, M, [u8; 64], [u8; 64]>(p, by, d, n, mut out)
+        0x8040 => return kernel<T, M, [u8; 128], [u8; 64]>(p, by, d, n, mut out)
+        0x8080 => return kernel<T, M, [u8; 128], [u8; 128]>(p, by, d, n, mut out)
+        _ => {}
+    }
+    if Metric.satd<M>() { return kernel<T, M, [u8; 4], [u8; 4]>(p, by, d, n, mut out) }
+    // All others of `Grid`, whole or halved for chroma. The last one is the least that can be read.
+    match w * 256 + h {
+        0x0204 => kernel<T, M, [u8; 2], [u8; 4]>(p, by, d, n, mut out)
+        0x0402 => kernel<T, M, [u8; 4], [u8; 2]>(p, by, d, n, mut out)
+        0x0408 => kernel<T, M, [u8; 4], [u8; 8]>(p, by, d, n, mut out)
+        0x0801 => kernel<T, M, [u8; 8], [u8; 1]>(p, by, d, n, mut out)
+        0x0802 => kernel<T, M, [u8; 8], [u8; 2]>(p, by, d, n, mut out)
+        0x0810 => kernel<T, M, [u8; 8], [u8; 16]>(p, by, d, n, mut out)
+        0x1001 => kernel<T, M, [u8; 16], [u8; 1]>(p, by, d, n, mut out)
+        0x1002 => kernel<T, M, [u8; 16], [u8; 2]>(p, by, d, n, mut out)
+        0x1004 => kernel<T, M, [u8; 16], [u8; 4]>(p, by, d, n, mut out)
+        0x1020 => kernel<T, M, [u8; 16], [u8; 32]>(p, by, d, n, mut out)
+        0x2008 => kernel<T, M, [u8; 32], [u8; 8]>(p, by, d, n, mut out)
+        0x2040 => kernel<T, M, [u8; 32], [u8; 64]>(p, by, d, n, mut out)
+        0x4010 => kernel<T, M, [u8; 64], [u8; 16]>(p, by, d, n, mut out)
+        0x4080 => kernel<T, M, [u8; 64], [u8; 128]>(p, by, d, n, mut out)
+        0x8020 => kernel<T, M, [u8; 128], [u8; 32]>(p, by, d, n, mut out)
+        _ => kernel<T, M, [u8; 2], [u8; 2]>(p, by, d, n, mut out)
     }
 }
 
-/// Sum of absolute differences.
+/// Puts into `out`, for each of the first `n` of `d`, the sum of absolute differences between the block at `p.s` and the one
+/// `by + d[i]` bytes behind `p.r`.
 @inline(always)
-pub fn sad<T: std.Copy>(s: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } { distances<T>(s, [r, r, r, r], 1, rp, w, h)[0] }
-
-/// `sad` of the block at `s` and each of four others, in less time than four calls.
+pub fn sads<T: std.Copy>(p: Pair, by: u64, d: [u64; 16], n: u64, w: u64, h: u64, mut out: [i64; 16]) needs { std.Unsafe } { distances<T, Sad>(p, by, d, n, w, h, mut out) }
+/// The same for blocks in two planes, all added up.
 @inline(always)
-pub fn sad4<T: std.Copy>(s: u64, r: [u64; 4], rp: u64, w: u64, h: u64) -> [i64; 4] needs { std.Unsafe } { distances<T>(s, r, 4, rp, w, h) }
+pub fn twin_sads<T: std.Copy>(p: Pair, by: u64, d: [u64; 16], n: u64, w: u64, h: u64, mut out: [i64; 16]) needs { std.Unsafe } { distances<T, Twins>(p, by, d, n, w, h, mut out) }
+/// The same as `sads`, but with the sums of absolute 4x4 Hadamard coefficients, halved.
+@inline(always)
+pub fn satds<T: std.Copy>(p: Pair, by: u64, d: [u64; 16], n: u64, w: u64, h: u64, mut out: [i64; 16]) needs { std.Unsafe } { distances<T, Satd>(p, by, d, n, w, h, mut out) }
 
 /// Vectors of differences for the 4x4 Hadamard transform. Its last butterfly and the magnitudes behind it are one
 /// maximum: |x + y| + |x - y| = 2 max(|x|, |y|).
@@ -318,114 +377,78 @@ fn transformed<V: Lanes + std.Copy>(rows: [V; 4]) -> V {
     Lanes.add(Lanes.ends(Lanes.add(a, c), Lanes.sub(a, c)), Lanes.ends(Lanes.add(b, d), Lanes.sub(b, d)))
 }
 
-/// Row `y` of 4x4 blocks as 16 lanes: 16 bytes across, or rows `y` and `y + 4` of 8, or fewer filled up with zeros.
+/// Four rows of 4x4 blocks as 16 lanes each: 16 bytes across, or 8 of this row and 8 of that four further down, or fewer
+/// filled up with zeros.
 @inline(always) @overflow(wrap)
-fn lanes_u8(a: u64, pitch: u64, w: u64, h: u64) -> simd<i16, 16> needs { std.Unsafe } {
-    // Rows `y` and `y + 4` are four apart.
-    let x = take(a, 4 * pitch, std.num.min(w, 16), if w == 8 && h == 8 { 2 } else { 1 })
-    std.simd.i16x16.widen_u8(std.simd.u8x16.load(x, 0))
+fn rows_u8(a: u64, pitch: u64, w: u64, h: u64) -> [Short16; 4] needs { std.Unsafe } {
+    let o = [Short16 { v: std.simd.i16x16.splat(0) }; 4]
+    for j in 0u64..4u64 { o[j].v = std.simd.i16x16.widen_u8(std.simd.u8x16.load(take(a + j * pitch, 4 * pitch, std.num.min(w, 16), if w == 8 && h == 8 { 2 } else { 1 }), 0)) }
+    o
 }
-@inline(always) @overflow(wrap)
-fn tiles_u8(s0: u64, r0: u64, rp0: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
-    let s = sure(s0)
-    let r = sure(r0)
-    let rp = mvu.px.span(rp0)
-    let sum = std.simd.i32x8.splat(0)
-    for i in 0..(if w <= 8 { 1 } else { h / 4 }) {
-        for k in 0..(if w <= 8 { 1 } else { w / 16 }) {
-            let d = [Short16 { v: std.simd.i16x16.splat(0) }; 4]
-            for j in 0u64..4u64 {
-                let y = 4 * i + j
-                d[j].v = std.simd.i16x16.wrapping_sub(lanes_u8(s + (y * w + 16 * k), w, w, h), lanes_u8(r + (y * rp + 16 * k), rp, w, h))
-            }
-            sum = std.simd.i32x8.wrapping_add(sum, std.simd.i16x16.madd(transformed<Short16>(d).v, std.simd.i16x16.splat(1)))
-        }
-    }
-    std.simd.i32x8.reduce_add(sum).to_i64()
-}
-
 /// The same for 16-bit samples, each two neighbours added up, or with a `sign` of -1 subtracted. `lowered` cancels out in
 /// the differences.
 @inline(always) @overflow(wrap)
-fn paired_u16(a: u64, pitch: u64, w: u64, h: u64, sign: i16) -> simd<i32, 8> needs { std.Unsafe } {
-    let x = take(a, 4 * pitch, std.num.min(2 * w, 32), if w == 8 && h == 8 { 2 } else { 1 })
-    std.simd.i16x16.madd(lowered(x), mvu.px.pairs(1, sign))
+fn rows_u16(a: u64, pitch: u64, w: u64, h: u64, sign: i16) -> [Pairs8; 4] needs { std.Unsafe } {
+    let o = [Pairs8 { v: std.simd.i32x8.splat(0) }; 4]
+    for j in 0u64..4u64 { o[j].v = std.simd.i16x16.madd(lowered(take(a + j * pitch, 4 * pitch, std.num.min(2 * w, 32), if w == 8 && h == 8 { 2 } else { 1 })), mvu.px.pairs(1, sign)) }
+    o
 }
+/// The same for eight floats, or four filled up with zeros.
 @inline(always) @overflow(wrap)
-fn tiles_u16(s0: u64, r0: u64, rp0: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
-    let s = sure(s0)
-    let r = sure(r0)
-    let rp = mvu.px.span(rp0)
-    let acc = std.simd.i32x8.splat(0)
-    for i in 0..(if w <= 8 { 1 } else { h / 4 }) {
-        for k in 0..(if w <= 8 { 1 } else { w / 16 }) {
-            for sign in [1i16, -1i16] {
-                let d = [Pairs8 { v: acc }; 4]
-                for j in 0u64..4u64 {
-                    let y = 4 * i + j
-                    d[j].v = std.simd.i32x8.wrapping_sub(paired_u16(s + (2 * y * w + 32 * k), 2 * w, w, h, sign), paired_u16(r + (y * rp + 32 * k), rp, w, h, sign))
+fn rows_f32(a: u64, pitch: u64, w: u64) -> [Real8; 4] needs { std.Unsafe } {
+    let o = [Real8 { v: std.simd.f32x8.splat(0.0) }; 4]
+    for j in 0u64..4u64 {
+        if w >= 8 { o[j].v = std.simd.f32x8.from_array(mvu.px.rd<[f32; 8]>(a + j * pitch)) } else {
+            let x = mvu.px.rd<[f32; 4]>(a + j * pitch)
+            o[j].v = std.simd.f32x8.from_array([x[0], x[1], x[2], x[3], 0.0, 0.0, 0.0, 0.0])
+        }
+    }
+    o
+}
+@inline(always)
+fn compared<V: Lanes + std.Copy>(a: [V; 4], b: [V; 4]) -> V { transformed<V>([Lanes.sub(a[0], b[0]), Lanes.sub(a[1], b[1]), Lanes.sub(a[2], b[2]), Lanes.sub(a[3], b[3])]) }
+
+/// The first `n` SATDs for samples of type `T` in blocks of `w` times `h`. Those for one part of the block follow each other,
+/// so that its rows stay in registers.
+@inline(always) @overflow(wrap)
+fn satds_of<T: std.Copy>(p: Pair, r: [u64; 4], n: u64, w: u64, h: u64) -> [i64; 4] needs { std.Unsafe } {
+    let size = std.mem.size_of<T>()
+    // Integers are taken 16 across, or an 8x8 block at once.
+    let across = if size == 4 { 8u64 } else { 16 }
+    let ints = [std.simd.i32x8.splat(0); 4]
+    let reals = [std.simd.f32x8.splat(0.0); 4]
+    for i in 0..(if w < across { 1 } else { h / 4 }) {
+        for k in 0..std.num.max(w / across, 1) {
+            let s = p.s + (4 * i * p.sp + k * across * size)
+            let to = 4 * i * p.rp + k * across * size
+            match size {
+                1 => {
+                    let a = rows_u8(s, p.sp, w, h)
+                    for c in 0..n { ints[c] = std.simd.i32x8.wrapping_add(ints[c], std.simd.i16x16.madd(compared<Short16>(a, rows_u8(r[c] + to, p.rp, w, h)).v, std.simd.i16x16.splat(1))) }
                 }
-                acc = std.simd.i32x8.wrapping_add(acc, transformed<Pairs8>(d).v)
+                2 => for sign in [1i16, -1i16] {
+                    let a = rows_u16(s, p.sp, w, h, sign)
+                    for c in 0..n { ints[c] = std.simd.i32x8.wrapping_add(ints[c], compared<Pairs8>(a, rows_u16(r[c] + to, p.rp, w, h, sign)).v) }
+                }
+                _ => {
+                    let a = rows_f32(s, p.sp, w)
+                    for c in 0..n { reals[c] = std.simd.f32x8.add(reals[c], compared<Real8>(a, rows_f32(r[c] + to, p.rp, w)).v) }
+                }
             }
         }
     }
-    let sum: i64 = 0
-    let lanes = std.simd.i32x8.to_array(acc)
-    for i in 0u64..8u64 { sum += lanes[i].to_i64() }
-    std.num.min(sum, 4294967295)
-}
-
-/// Eight floats of a row, or four filled up with zeros.
-@inline(always)
-fn lanes_f32(a: u64, w: u64) -> simd<f32, 8> needs { std.Unsafe } {
-    if w >= 8 { return std.simd.f32x8.from_array(mvu.px.rd<[f32; 8]>(a)) }
-    let x = mvu.px.rd<[f32; 4]>(a)
-    std.simd.f32x8.from_array([x[0], x[1], x[2], x[3], 0.0, 0.0, 0.0, 0.0])
-}
-@inline(always) @overflow(wrap)
-fn tiles_f32(s0: u64, r0: u64, rp0: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
-    let s = sure(s0)
-    let r = sure(r0)
-    let rp = mvu.px.span(rp0)
-    let acc = std.simd.f32x8.splat(0.0)
-    for i in 0..h / 4 {
-        for k in 0..(if w >= 8 { w / 8 } else { 1 }) {
-            let d = [Real8 { v: acc }; 4]
-            for j in 0u64..4u64 {
-                let y = 4 * i + j
-                d[j].v = std.simd.f32x8.sub(lanes_f32(s + (4 * y * w + 32 * k), w), lanes_f32(r + (y * rp + 32 * k), w))
+    let o = [0i64; 4]
+    for c in 0..n {
+        o[c] = match size {
+            1 => std.simd.i32x8.reduce_add(ints[c]).to_i64()
+            2 => {
+                let sum: i64 = 0
+                let lanes = std.simd.i32x8.to_array(ints[c])
+                for i in 0u64..8u64 { sum += lanes[i].to_i64() }
+                std.num.min(sum, 4294967295)
             }
-            acc = std.simd.f32x8.add(acc, transformed<Real8>(d).v)
+            _ => to_scale(std.simd.f32x8.reduce_add(reals[c]) * 0.5)
         }
     }
-    to_scale(std.simd.f32x8.reduce_add(acc) * 0.5)
-}
-
-@inline(never)
-fn tiles<T: std.Copy, W: std.Copy, H: std.Copy>(s: u64, r: u64, rp: u64) -> i64 needs { std.Unsafe } {
-    let w = std.mem.size_of<W>()
-    let h = std.mem.size_of<H>()
-    match std.mem.size_of<T>() {
-        1 => tiles_u8(s, r, rp, w, h)
-        2 => tiles_u16(s, r, rp, w, h)
-        _ => tiles_f32(s, r, rp, w, h)
-    }
-}
-
-/// Sum of absolute 4x4 Hadamard coefficients, halved.
-@inline(always)
-pub fn satd<T: std.Copy>(s: u64, r: u64, rp: u64, w: u64, h: u64) -> i64 needs { std.Unsafe } {
-    match w * 256 + h {
-        0x0804 => tiles<T, [u8; 8], [u8; 4]>(s, r, rp)
-        0x0808 => tiles<T, [u8; 8], [u8; 8]>(s, r, rp)
-        0x1008 => tiles<T, [u8; 16], [u8; 8]>(s, r, rp)
-        0x1010 => tiles<T, [u8; 16], [u8; 16]>(s, r, rp)
-        0x2010 => tiles<T, [u8; 32], [u8; 16]>(s, r, rp)
-        0x2020 => tiles<T, [u8; 32], [u8; 32]>(s, r, rp)
-        0x4020 => tiles<T, [u8; 64], [u8; 32]>(s, r, rp)
-        0x4040 => tiles<T, [u8; 64], [u8; 64]>(s, r, rp)
-        0x8040 => tiles<T, [u8; 128], [u8; 64]>(s, r, rp)
-        0x8080 => tiles<T, [u8; 128], [u8; 128]>(s, r, rp)
-        _ => tiles<T, [u8; 4], [u8; 4]>(s, r, rp)
-    }
+    o
 }
