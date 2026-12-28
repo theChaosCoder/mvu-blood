@@ -70,7 +70,7 @@ pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails 
         mvu.filter.check(l.matches(first), "The motion vectors passed are not compatible with each other")?
         mvu.filter.check(l.suits(geo), "The motion vectors passed are not compatible with the super clip")?
         if r % 2 == 1 {
-            mvu.filter.check(l.delta == -delta[i - 1], "forward and backward vector clips must be symmetric in their delta frame")?
+            mvu.filter.check(l.delta.to_i64() == -delta[i - 1].to_i64(), "forward and backward vector clips must be symmetric in their delta frame")?
             mvu.filter.check(r < 2 || distance(delta[i - 2]) < distance(l.delta), "vector clips must have increasing number of delta frames")?
         }
     }
@@ -92,7 +92,7 @@ pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails 
     let limits = [thresholds(l, near.0, far.0, radius, "luma")?, thresholds(l, near.1, far.1, radius, "chroma")?]
     let limit = changes(m, vi.format)?
 
-    let windows = m.windows(vi.format, l.grid, geo)
+    let windows = m.windows(vi.format, l, geo)?
 
     m.uses(clip, mvu.vs.STRICT_SPATIAL)
     m.uses(super, mvu.vs.GENERAL)
@@ -236,7 +236,10 @@ pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad 
     }
     dst
 }
-fn Spec.inside(s: Spec, n: i32, r: u64) -> bool { n + s.delta[r] >= 0 && n + s.delta[r] < s.vi.frames }
+fn Spec.inside(s: Spec, n: i32, r: u64) -> bool {
+    let to = n.to_i64() + s.delta[r].to_i64()
+    to >= 0 && to < s.vi.frames.to_i64()
+}
 
 /// For every block the weights of the current frame and of the usable references, which add up to 256. The loops over 32
 /// blocks become vector code; for that, whole numbers stay in floating point until the end.

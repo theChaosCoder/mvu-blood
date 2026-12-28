@@ -40,13 +40,6 @@ pub fn mvu.filter.Making.flow(mut m: mvu.filter.Making, both: bool, misfit: str)
     mvu.filter.check(layout.covers(geo.ratio(1)), "the blocks of the vector clip don't cover the picture")?
     Source { clip, super, vi, geo, vectors: [back, fore], layout, cut }
 }
-/// Whether they do, in luma and in planes with the given subsampling. Blocks of an odd size would drift away from their place there.
-@overflow(wrap)
-fn mvu.field.Layout.covers(l: mvu.field.Layout, ratio: (i32, i32)) -> bool {
-    l.grid.bx % ratio.0 == 0 && l.grid.by % ratio.1 == 0
-        && l.nx.to_i64() * l.step_x().to_i64() + l.grid.ox.to_i64() >= l.geo.real_w.to_i64()
-        && l.ny.to_i64() * l.step_y().to_i64() + l.grid.oy.to_i64() >= l.geo.real_h.to_i64()
-}
 
 /// Vectors go up to 32767 in each direction. They are scaled up with this added, so that fractions of them are dropped downwards.
 const MIDDLE: i32 = 32768

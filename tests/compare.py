@@ -276,6 +276,12 @@ def test_super(t, A, B, fmt):
     for pel in (2, 4):
         both("pelclip", blksize=8, overlap=4, pel=pel, pelclip=src.resize.Bicubic(size[0] * pel, size[1] * pel))
     both("prefix", blksize=8, overlap=4, prefix="Other")
+    # Planes of so few rows and columns that hardly a pixel is far enough from the border. The original leaves those of fewer than
+    # 4 rows with `sharp=1`, and of fewer than 6 with `sharp=2`.
+    for w, h in itertools.product((2, 6, 18), (2, 4, 6, 10)):
+        tiny = source(fmt, w, h, 1)
+        for pel, sharp in itertools.product((2, 4), (0, 1, 2)):
+            t.case(f"{fmt} Super {w}x{h} {pel} {sharp}", *(lambda X=X: X.Super(tiny, blksize=4, overlap=2, pad=(2, 4, 6)[sharp], pel=pel, sharp=sharp, onelevel=True) for X in (A, B)))
     for kw in (dict(pad=0), dict(pad=[1, 2, 3]), dict(pel=3), dict(sharp=3), dict(rfilter=-1), dict(blksize=5), dict(overlap=5), dict(overlap=-2),
                dict(overlap=1), dict(pad=3), dict(pelclip=src), dict(pelclip=src, pel=1)):
         both("errors", **{"blksize": 8, "overlap": 4, **kw})
@@ -373,6 +379,11 @@ GRIDS = ((4, 0), (4, 2), ([8, 4], [2, 2]), (8, 0), (8, 4), ([16, 2], [4, 0]), ([
          ([128, 64], 0), (128, 64))
 
 
+# What only a vector clip made up by hand can have.
+BLOCKS_WITHOUT_KERNEL = dict(BlkSizeX=12), dict(BlkSizeX=9), dict(BlkSizeY=6), dict(BlkSizeX=48, BlkSizeY=48), dict(BlkSizeX=256, BlkSizeY=256)
+ROWS_OF_BLOCKS = (-3, "the blocks of the vector clip don't cover the picture"), (40, "the blocks of the vector clip lie outside of the super clip")
+
+
 def test_degrain(t, A, B, fmt):
     src = source(fmt, *even(fmt), 5)
     gray = fmt.startswith("GRAY")
@@ -417,6 +428,12 @@ def test_degrain(t, A, B, fmt):
     both("errors short", pick=lambda v: [x[:3] for x in v])
     both("errors clip", clip=src.resize.Point(64, 64))
     both("errors mixed", pick=lambda v: [v[0][:2] + v[1][2:], v[1]], thscd1=9000)
+    both("far", first=dict(delta=2**31 - 1))
+    for props in BLOCKS_WITHOUT_KERNEL: both(f"errors {props}", pick=lambda v: [altered(x, **props) for x in v])
+    s = keep(A.Super(src, blksize=8, overlap=4, pad=16))
+    for rows, why in ROWS_OF_BLOCKS:
+        v = [altered(x, NBlkY=lambda p: p["NBlkY"] + rows) for x in A.AnalyseMany(s, radius=1)]
+        t.refused(f"{fmt} Degrain with {rows} rows of blocks more", lambda: B.Degrain(src, s, v), why)
     both("errors centersuper", over=lambda s, v: dict(centersuper=A.Super(src, blksize=8, overlap=4, pad=16, pel=1)))
     small = source(fmt, 16, 16, 3)
     s = keep(A.Super(small, blksize=16, overlap=8, pad=16, pel=1, onelevel=True))
@@ -442,7 +459,11 @@ def test_compensate(t, A, B, fmt):
         both("option", **kw)
     both("luma", first=dict(chroma=False))
     both("satd", first=dict(satd=True), thsad=900)
-    both("far", first=dict(delta=9))
+    for delta in (9, 2**31 - 1): both("far", first=dict(delta=delta))
+    for props in BLOCKS_WITHOUT_KERNEL: both(f"errors {props}", over=lambda s, v: dict(vectors=altered(v, **props)))
+    s = keep(A.Super(src, blksize=8, overlap=4, pad=16))
+    for rows, why in ROWS_OF_BLOCKS:
+        t.refused(f"{fmt} Compensate with {rows} rows of blocks more", lambda: B.Compensate(src, s, altered(A.Analyse(s), NBlkY=lambda p: p["NBlkY"] + rows)), why)
     both("other clip", clip=src.std.FlipVertical(), thsad=500)
     both("errors clip", clip=src.resize.Point(64, 64))
     both("errors super", over=lambda s, v: dict(super=src))

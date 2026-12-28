@@ -37,6 +37,65 @@ test "the weights of overlapping blocks add up to the whole at every pixel" {
     } }
 }
 
+/// The weights along one axis of the one or two blocks that reach a pixel, for every pixel of rows of two and more blocks of
+/// `n` pixels that overlap by `o`.
+fn meeting(n: i32, o: i32) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    for (one, next) in [(0i32, 1i32), (1, 1), (1, 2), (0, 2)] {
+        // What fades in belongs to the pair before.
+        for i in (if one == 0 { 0 } else { o })..n {
+            let past = i - (n - o)
+            let two = (mvu.mosaic.ramp(i, n, o, one), if past >= 0 { mvu.mosaic.ramp(past, n, o, next) } else { 0.0 })
+            if !out.contains(two) { out.push(two) }
+        }
+    }
+    out
+}
+test "sums of overlapping blocks fit 16 bits in every grid" {
+    // Rows and columns do not depend on each other, so this has every size with every overlap in either direction, in luma
+    // and in chroma. Where a single block fades out towards nobody the sums are smaller.
+    let all: Vec<(f32, f32)> = []
+    for n in [1i32, 2, 4, 8, 16, 32, 64, 128] {
+        for o in 0..=n / 2 {
+            for m in meeting(n, o) { if !all.contains(m) { all.push(m) } }
+        }
+    }
+    let seen = (4096i32, 0i32)
+    for r in all {
+        for c in all {
+            let sum = 0i32
+            let blocks = 0i32
+            for w in [mvu.mosaic.weight(r.0, c.0), mvu.mosaic.weight(r.0, c.1), mvu.mosaic.weight(r.1, c.0), mvu.mosaic.weight(r.1, c.1)] {
+                sum += w
+                if w > 0 { blocks += 1 }
+            }
+            seen = (std.num.min(seen.0, sum), std.num.max(seen.1, sum))
+            // The brightest samples of 8 and of 10 bits.
+            assert (255 * sum >> 6) + 16 < 65536 && (1023 * sum >> 6) + 16 < 65536
+            // `done32` shifts the upper halves of the products. The largest is 1 less than the weight.
+            assert (sum - blocks) * 32 < 65536
+        }
+    }
+    assert seen.0 >= 2046 && seen.1 <= 2050
+}
+
+test "blocks can be laid that `Analyse` or a subsampled plane of it has, and no others" {
+    let sizes = shapes()
+    let n = 0u64
+    for w in 0i32..=300i32 {
+        for h in 0i32..=300i32 {
+            let g = mvu.pyramid.Grid { bx: w, by: h, ox: w / 2, oy: h / 2 }
+            if g.known() {
+                n += 1
+                assert sizes.contains((w.to_u64(), h.to_u64()))
+                assert !mvu.pyramid.Grid { ox: w / 2 + 1, ..g }.known() && !mvu.pyramid.Grid { oy: h / 2 + 1, ..g }.known()
+                assert !mvu.pyramid.Grid { ox: -1, ..g }.known() && !mvu.pyramid.Grid { oy: -1, ..g }.known()
+            }
+        }
+    }
+    assert n == sizes.len()
+}
+
 test "the weights of a block and its references follow the formula and add up to 256" {
     verify.property(.{ name: "weigh", trials: 3000 }) { mut t =>
         let d = Dice { state: t.uint_span(1, 1u64 << 60) }

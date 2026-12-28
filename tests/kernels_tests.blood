@@ -177,6 +177,14 @@ fn plain_weight(i: i32, n: i32, o: i32, first: bool, last: bool) -> f64 {
     c * c
 }
 
+/// Lays `nx` x `ny` blocks, each to be mixed out of `n`, that are packed one behind the other at `blocks`.
+fn lay_packed(z: u64, to: mvu.mosaic.Area, g: mvu.pyramid.Grid, nx: i32, ny: i32, windows: u64, bits: i32, n: u64, weights: [u16], blocks: u64) needs { mvu.vs.Sys } {
+    let block = (g.bx * g.by).to_u64() * z
+    mvu.mosaic.lay(z, to, g, nx, ny, windows, bits, n, g.bx.to_u64() * z, weights) { y, mut from =>
+        for i in 0..from.len() { from[i] = blocks + ((y * nx).to_u64() * n + i) * block }
+    }
+}
+
 test "laying blocks sums their means up by their weights" {
     provide { std.Unsafe } { provide { mvu.vs.Libc, mvu.vs.Host, Pages } {
         verify.property(.{ name: "lay", trials: 600 }) { mut t =>
@@ -194,17 +202,30 @@ test "laying blocks sums their means up by their weights" {
             let n = t.uint_span(1, 8)
             let block = (g.bx * g.by).to_u64()
             // Rows of 8 samples may be read as if they were 16, for the spare line of a super clip.
-            let blocks = d.plane(z, block * n * (nx * ny).to_u64() + 8, how)
+            let many = block * n * (nx * ny).to_u64() + 8
+            let blocks = d.plane(z, many, how)
+            // Samples of 10 bits have sums of their own, until one turns up that has more.
+            let few = z == 2 && t.pick(2) == 0
+            let above = t.pick(2) * 5000
+            if few { for i in 0..many { if above == 0 || d.below(above) > 0 { put(z, blocks, i, get(z, blocks, i).to_u64() & 1023) } } }
             let weights: Vec<u16> = []
             for _i in 0..nx * ny { weights.append_copy(d.weights(n)) }
             let windows = d.room(mvu.mosaic.window_bytes(z, g))
             mvu.mosaic.draw_windows(z, windows, g)
             let pitch = w.to_u64() + d.below(9)
             let to = d.room((pitch * (h.to_u64() - 1) + w.to_u64()) * z)
-            mvu.mosaic.lay(z, mvu.mosaic.Area { at: to, pitch: pitch * z, w, h }, g, nx, ny, windows, (8 * z).to_i32(), n, g.bx.to_u64() * z, weights[..]) { y, mut from =>
-                for i in 0..from.len() { from[i] = blocks + ((y * nx).to_u64() * n + i) * block * z }
-            }
+            let area = mvu.mosaic.Area { at: to, pitch: pitch * z, w, h }
+            lay_packed(z, area, g, nx, ny, windows, (8 * z).to_i32(), n, weights, blocks)
             let good = true
+            if few {
+                let low = d.room((pitch * (h.to_u64() - 1) + w.to_u64()) * z)
+                lay_packed(z, mvu.mosaic.Area { at: low, ..area }, g, nx, ny, windows, 10, n, weights, blocks)
+                // Only sums are held within the range of the format.
+                let most = if g.ox + g.oy == 0 { 65535.0 } else { 1023.0 }
+                for y in 0..h.to_u64() {
+                    for x in 0..w.to_u64() { good = good && get(z, low, y * pitch + x) == std.f64.min(get(z, to, y * pitch + x), most) }
+                }
+            }
             for y in 0..h {
                 for x in 0..w {
                     let sum = 0.0f64

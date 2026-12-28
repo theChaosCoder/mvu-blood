@@ -33,7 +33,7 @@ pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails 
     let cut = m.cut(layout)?
     mvu.filter.check(layout.suits(geo), "wrong source or super clip frame size")?
     let limit = mvu.field.scaled(m.args.int("thsad", 10000).to_i64(), layout.sad_scale())
-    let windows = m.windows(vi.format, layout.grid, geo)
+    let windows = m.windows(vi.format, layout, geo)?
     m.uses(clip, mvu.vs.STRICT_SPATIAL)
     m.uses(super, mvu.vs.GENERAL)
     m.uses(vectors, mvu.vs.NO_REUSE)

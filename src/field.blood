@@ -57,6 +57,20 @@ pub fn Layout.suits(l: Layout, s: mvu.pyramid.Geometry) -> bool {
         && (s.chroma == 0 || (l.grid.ox % s.xr == 0 && l.grid.oy % s.yr == 0))
 }
 
+/// How far the blocks reach, across and down.
+fn Layout.extent(l: Layout) -> (i64, i64) {
+    (l.nx.to_i64() * l.step_x().to_i64() + l.grid.ox.to_i64(), l.ny.to_i64() * l.step_y().to_i64() + l.grid.oy.to_i64())
+}
+/// Whether the blocks cover the picture, in luma and in planes with the given subsampling. Blocks of an odd size would drift away
+/// from their place there.
+pub fn Layout.covers(l: Layout, ratio: (i32, i32)) -> bool {
+    l.grid.bx % ratio.0 == 0 && l.grid.by % ratio.1 == 0 && l.extent().0 >= l.geo.real_w.to_i64() && l.extent().1 >= l.geo.real_h.to_i64()
+}
+/// Whether they lie in the padded plane where no vector moves them.
+pub fn Layout.inside(l: Layout) -> bool {
+    l.extent().0 <= l.geo.w.to_i64() + l.geo.hpad.to_i64() && l.extent().1 <= l.geo.h.to_i64() + l.geo.vpad.to_i64()
+}
+
 /// The blocks of `grid` that cover a super clip's picture; none if it is no larger than the overlap.
 pub fn lay_out(s: mvu.pyramid.Geometry, grid: mvu.pyramid.Grid, chroma: bool, delta: i32) -> Layout fails { mvu.vs.Bad }
     ensures { l => (l.nx == 0 || l.nx * l.step_x() + grid.ox <= s.w) && (l.ny == 0 || l.ny * l.step_y() + grid.oy <= s.h) }

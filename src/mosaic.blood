@@ -14,6 +14,9 @@ fn ramp(i: i32, n: i32, o: i32, place: i32) -> f32 {
     c * c
 }
 
+/// The weight, in 2048ths, of a pixel whose row and whose column have these.
+fn weight(row: f32, column: f32) -> i32 { (row * column * 2048.0 + 0.5).to_i32() }
+
 /// The bytes of a weight in a window for samples of `z` bytes.
 @inline(always)
 fn weight_size(z: u64) -> u64 { if z == 4 { 4 } else { 2 } }
@@ -30,7 +33,7 @@ fn draw_windows(z: u64, to: u64, g: mvu.pyramid.Grid) needs { std.Unsafe } {
             for y in 0..g.by {
                 let v = ramp(y, g.by, g.oy, down)
                 for x in 0..g.bx {
-                    let k = (v * ramp(x, g.bx, g.ox, across) * 2048.0 + 0.5).to_i32()
+                    let k = weight(v, ramp(x, g.bx, g.ox, across))
                     match z {
                         1 => mvu.px.wr<i16>(at, (4 * k).to_i16())
                         2 => mvu.px.wr<i16>(at, k.to_i16())
@@ -42,8 +45,29 @@ fn draw_windows(z: u64, to: u64, g: mvu.pyramid.Grid) needs { std.Unsafe } {
         }
     }
 }
-/// The windows for luma and for chroma blocks, which the filter keeps.
-pub fn mvu.filter.Making.windows(mut m: mvu.filter.Making, f: mvu.vs.Format, luma: mvu.pyramid.Grid, geo: mvu.pyramid.Geometry) -> [u64; 2] needs { mvu.vs.Sys } {
+/// Whether blocks of this grid can be laid: every size that luma or chroma has in a vector clip of `Analyse` can, and no more
+/// than two may meet in a row or column.
+fn mvu.pyramid.Grid.known(g: mvu.pyramid.Grid) -> bool {
+    let heights: (i32, i32) = match g.bx {
+        2 => (2, 4)
+        4 => (2, 8)
+        8 => (1, 16)
+        16 => (1, 32)
+        32 => (8, 64)
+        64 => (16, 128)
+        128 => (32, 128)
+        _ => return false
+    }
+    g.by >= heights.0 && g.by <= heights.1 && g.by & (g.by - 1) == 0 && g.ox >= 0 && g.ox <= g.bx / 2 && g.oy >= 0 && g.oy <= g.by / 2
+}
+
+/// The windows for the luma and for the chroma blocks of a vector clip, which the filter keeps. Clips made up by hand may
+/// have blocks that cannot be laid; the validation of their vectors does not look at where blocks lie without them.
+pub fn mvu.filter.Making.windows(mut m: mvu.filter.Making, f: mvu.vs.Format, l: mvu.field.Layout, geo: mvu.pyramid.Geometry) -> [u64; 2] needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let luma = l.grid
+    mvu.filter.check(luma.known() && luma.by >= geo.yr && luma.over(geo.ratio(1)).known(), "unsupported block size")?
+    mvu.filter.check(l.covers(geo.ratio(1)), "the blocks of the vector clip don't cover the picture")?
+    mvu.filter.check(l.inside(), "the blocks of the vector clip lie outside of the super clip")?
     let z = f.bytes.to_u64()
     let chroma = luma.over(geo.ratio(1))
     let at = m.tables(window_bytes(z, luma) + window_bytes(z, chroma))
@@ -347,7 +371,7 @@ pub fn paint(to: Area, z: u64, x: f32) needs { std.Unsafe } {
 @overflow(wrap)
 pub fn lay(z: u64, to: Area, g: mvu.pyramid.Grid, nx: i32, ny: i32, windows: u64, bits: i32, n: u64, pitch: u64, weights: [u16], find: (i32, mut [u64]) -> ()) needs { mvu.vs.Sys }
     requires n >= 1 && n <= 51 && nx > 0 && ny > 0 && (n == 1 || weights.len() == (nx * ny).to_u64() * n)
-    requires g.ox >= 0 && g.ox < g.bx && g.oy >= 0 && g.oy < g.by && g.by < 256
+    requires g.known()
     requires to.w <= nx * (g.bx - g.ox) + g.ox && to.h <= ny * (g.by - g.oy) + g.oy
 {
     let bx = g.bx.to_u64()
