@@ -83,11 +83,7 @@ jobs:
               plugin windows-x64 mvub.dll vpsadbw --lto thin
               rm build/windows-x64/mvub.lib ;;
             macOS)
-              plugin macos-arm64 mvub.dylib udot
-              # Blood does not run on Intel Macs, but builds for them.
-              sed -i '' 's/^const ARM_MAC: bool = true$/const ARM_MAC: bool = false/' src/block.blood
-              plugin macos-x64 mvub.dylib vpsadbw --target macos-x64
-              git checkout src/block.blood ;;
+              plugin macos-arm64 mvub.dylib udot ;;
           esac
       - uses: actions/upload-artifact@v7
         with:
@@ -115,7 +111,6 @@ jobs:
           # The oldest that GitHub has, until April 2027.
           - {system: linux-x64, on: ubuntu-22.04, built: ubuntu-24.04, file: mvub.so}
           - {system: windows-x64, on: windows-2025, built: windows-2025, file: mvub.dll}
-          - {system: macos-x64, on: macos-15-intel, built: macos-26, file: mvub.dylib}
     name: compare on ${{ matrix.on }}
     runs-on: ${{ matrix.on }}
     steps:
@@ -142,11 +137,11 @@ jobs:
           path: parts
           merge-multiple: true
       - name: The results are the same on every system
-        run: for s in windows-x64 macos-arm64 macos-x64; do cmp parts/linux-x64.txt parts/$s.txt; done
+        run: for s in windows-x64 macos-arm64; do cmp parts/linux-x64.txt parts/$s.txt; done
       - name: Pack
         run: |
           mkdir out
-          for s in linux-x64 windows-x64 macos-arm64 macos-x64; do
+          for s in linux-x64 windows-x64 macos-arm64; do
             cp LICENSE README.md UPSTREAM-FINDINGS.md parts/$s/
             (cd parts/$s && zip -q "$GITHUB_WORKSPACE/out/mvub-${GITHUB_REF_NAME//\//-}-$s.zip" ./*)
             unzip -l "out/mvub-${GITHUB_REF_NAME//\//-}-$s.zip"
