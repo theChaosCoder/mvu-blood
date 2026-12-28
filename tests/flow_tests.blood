@@ -1,0 +1,452 @@
+/// The dense vectors and what is fetched along them, against formulas as one would write them down. All memory lies between
+/// fences, so that a test also crashes where a kernel leaves its plane or its row.
+namespace mvu.tests
+
+/// The two blocks that pixel `i` lies between, and how much the second weighs. Beyond the outer centres it is one alone.
+fn between(a: mvu.enlarge.Axis, i: i32) -> (i32, i32, f32) {
+    let past = i - a.size / 2
+    if past < 0 { return (0, 0, 0.0) }
+    let b = past / a.step
+    if b >= a.n - 1 { return (a.n - 1, a.n - 1, 0.0) }
+    (b, b + 1, (2 * (past - b * a.step) + 1 - a.size % 2).to_f32() * (0.5 / a.step.to_f32()))
+}
+/// A layer at one pixel. Rounded as in the original, whose steps these are.
+fn plain_value(v: [f32], across: mvu.enlarge.Axis, down: mvu.enlarge.Axis, x: i32, y: i32, half: f32) -> f32 {
+    let r = between(down, y)
+    let n = across.n.to_u64()
+    let top = plain_mix(v[r.0.to_u64() * n..(r.0.to_u64() + 1) * n], between(across, x), half)
+    let bottom = plain_mix(v[r.1.to_u64() * n..(r.1.to_u64() + 1) * n], between(across, x), half)
+    std.f32.fma(bottom - top, r.2, top)
+}
+fn plain_mix(v: [f32], c: (i32, i32, f32), half: f32) -> f32 {
+    let a = v[c.0.to_u64()]
+    std.f32.fma(v[c.1.to_u64()] - a, c.2, a + half)
+}
+
+/// Blocks in one direction as a plane can have them.
+fn Dice.axis(mut d: Dice) -> mvu.enlarge.Axis {
+    let size = 1 + d.below(if d.below(4) == 0 { 128 } else { 24 }).to_i32()
+    mvu.enlarge.Axis { n: 1 + d.below(5).to_i32(), size, step: size - d.below((size / 2).to_u64() + 1).to_i32() }
+}
+
+test "every layer is scaled up as the plain formula says, whether the blocks cover the plane or not" {
+    provide { std.Unsafe } { provide { Pages, mvu.vs.Libc } {
+        verify.property(.{ name: "each_row", trials: 1500 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            defer d.release()
+            let across = d.axis()
+            let down = d.axis()
+            let layers = 1 + d.below(3)
+            let blocks = (across.n * down.n).to_u64()
+            let how = d.below(3)
+            let values: Vec<f32> = []
+            for _ in 0..layers * blocks { values.push(d.sample(how, 65535).to_f32()) }
+            let w = 1 + d.below(200).to_i32()
+            let h = 1 + d.below(90).to_i32()
+            let half = if d.below(3) == 0 { 0.0f32 } else { 0.5 }
+            let bytes = d.room((w.to_u64() + 31) / 32 * 32)
+            let good = true
+            let rows = 0i32
+            mvu.enlarge.each_row_at(d.room(mvu.enlarge.room(layers, across, w)), values, layers, across, down, w, h, half) { r =>
+                good = good && r.y == rows && r.w == w.to_u64()
+                rows += 1
+                for k in 0..layers {
+                    r.bytes(k, bytes)
+                    for x in 0..w {
+                        let want = plain_value(values[k * blocks..(k + 1) * blocks], across, down, x, r.y, half)
+                        let i = x.to_u64() % 8
+                        good = good && std.simd.f32x8.lane(r.at8(k, x.to_u64() - i), i) == want && std.simd.i32x8.lane(r.whole8(k, x.to_u64() - i), i) == want.to_i32() && mvu.px.rd<u8>(bytes + x.to_u64()).to_i32() == want.to_i32() % 256
+                    }
+                }
+                // Whoever works on the row may fill all of this.
+                for i in 0..(r.w + 31) / 32 * 32 { mvu.px.wr<u32>(r.spare + 4 * i, 0xFFFFFFFF) }
+            }
+            good && rows == h
+        }
+    } }
+}
+
+test "a number loses its fraction as in a conversion, for every float from 0 to 65536" {
+    provide { std.Unsafe } { provide { Pages } {
+        let d = Dice { state: 1 }
+        defer d.release()
+        let top = d.room(32)
+        let change = d.room(32)
+        mvu.px.fill<f32>(change, 8, 0.0)
+        let r = mvu.enlarge.Row { y: 0, w: 8, top, change, part: 0.0, next: 0, spare: 0 }
+        let end = (65536.0f32).to_bits()
+        let wrong = 0i32
+        for run in 0..end / 8 {
+            let x = [0.0f32; 8]
+            for i in 0u32..8u32 { x[i.to_u64()] = std.f32.from_bits(8 * run + i) }
+            mvu.px.wr<[f32; 8]>(top, x)
+            let got = std.simd.i32x8.to_array(r.whole8(0, 0))
+            for i in 0u64..8u64 { wrong = wrong | (got[i] ^ x[i].to_i32()) }
+        }
+        assert wrong == 0
+    } }
+}
+
+/// A row whose pixels have the given values in some layers, one after the other: `n` of them, up to a multiple of 8.
+fn Dice.row(mut d: Dice, y: i32, n: u64, layers: u64, fill: (u64, u64) -> f32) -> mvu.enlarge.Row needs { std.Unsafe, Pages } {
+    let all = (n + 7) / 8 * 8
+    let top = d.room(4 * layers * all)
+    let change = d.room(4 * layers * all)
+    mvu.px.fill<f32>(change, layers * all, 0.0)
+    for k in 0..layers { for x in 0..all { mvu.px.wr<f32>(top + 4 * (k * all + x), fill(k, x)) } }
+    mvu.enlarge.Row { y, w: n, top, change, part: 0.0, next: 4 * all, spare: d.room(4 * all) }
+}
+
+test "every share of every vector is what a division gives" {
+    provide { std.Unsafe } { provide { Pages } {
+        let d = Dice { state: 1 }
+        defer d.release()
+        let r = d.row(0, 65536, 2) { _k, x => x.to_f32() }
+        for half in [0i32, 128] {
+            for part in 0i32..=256i32 {
+                let way = mvu.flow.Way { layer: 0, part, half }
+                let wrong = 0i32
+                for run in 0u64..8192u64 {
+                    let got = std.simd.i32x8.to_array(way.go(r, 0, 8 * run))
+                    for i in 0u64..8u64 { wrong = wrong | (got[i] ^ floored((8 * run + i).to_i64() * part.to_i64() - 32768 * part.to_i64() + half.to_i64(), 256).to_i32()) }
+                }
+                assert wrong == 0
+            }
+        }
+    } }
+}
+
+test "vectors are held to 16 bits, and shortened for chroma towards zero" {
+    let mv: Vec<mvu.field.Mv> = []
+    for v in -66000i32..66000i32 { mv.push(mvu.field.Mv { x: v, y: 65999 - v }) }
+    for v in [std.i32.MIN, std.i32.MAX, -65537, 65536] { mv.push(mvu.field.Mv { x: v, y: v }) }
+    let n = mv.len()
+    let f = field(mvu.field.Layout { geo: mvu.pyramid.Geometry {}, grid: mvu.pyramid.Grid {}, nx: n.to_i32(), ny: 1, delta: 1 }, move mv)
+    let l = mvu.flow.Layers.new(f.layout)
+    l.add_vectors(f)
+    l.add(Vec.filled<f32>(n, 7.0))
+    for r in RATIOS {
+        let got = l.over(r)
+        for i in 0..n {
+            assert got.values[i].to_i32() == 32768 + std.num.clamp(f.mv[i].x, -32768, 32767) / r.0
+            assert got.values[n + i].to_i32() == 32768 + std.num.clamp(f.mv[i].y, -32768, 32767) / r.1
+            assert got.values[2 * n + i] == 7.0
+        }
+    }
+}
+
+/// Where the sample `x`, `y` lies in a plane, both counted in sub-pel steps from the start of the padding.
+fn plain_place(p: mvu.pyramid.Plane, x: i64, y: i64) -> i64 {
+    let pel = p.pel.to_i64()
+    (y % pel * pel + x % pel) * p.sub.to_i64() + y / pel * p.pitch.to_i64() + x / pel * p.bytes.to_i64()
+}
+
+test "every position leads to the byte that divisions give" {
+    provide { std.Unsafe } { provide { Pages } {
+        for pel in [1i32, 2, 4] {
+            for bytes in [1i32, 2, 4] {
+                // Across and down add up, so that it is enough to go through all of the one at some of the other.
+                let p = mvu.pyramid.Plane { at: 1, pitch: (1999 * bytes).to_u64(), sub: (1999 * bytes * 70).to_u64(), w: 1900, h: 50, hpad: 30, vpad: 10, pel, bytes }
+                for y in 0..70 * pel {
+                    for from in [0i32, 7, 1900, 1959] {
+                        let d = Dice { state: 1 }
+                        defer d.release()
+                        // The first 60 pixels of a row, each with a vector that leads to one of the places from `from` on.
+                        let r = d.row(20, 60, 2) { k, x => if k == 0 { 32768.0 + ((std.num.min(from + x.to_i32() / pel, 1959) - 30 - x.to_i32()) * pel + x.to_i32() % pel).to_f32() } else { 32768.0 + (y - 30 * pel).to_f32() } }
+                        let seen = mvu.flow.places(p, r, mvu.flow.Way { layer: 0, part: 256, half: 0 }, mvu.pyramid.log2(pel))
+                        let right = 0i32
+                        for x in 0i32..60i32 {
+                            let to = std.num.min(from + x / pel, 1959) * pel + x % pel
+                            right = std.num.max(right, to)
+                            assert mvu.px.rd<u32>(r.spare + 4 * x.to_u64()).to_i64() == plain_place(p, to.to_i64(), y.to_i64())
+                        }
+                        assert seen.low == 0 && seen.right == right && seen.bottom == y
+                    }
+                }
+            }
+        }
+    } }
+}
+
+/// A picture of random size with blocks that just cover it, as `Analyse` lays them out.
+fn Dice.scene(mut d: Dice, ratio: (i32, i32)) -> mvu.field.Layout {
+    let size = SIZES[d.below(9)]
+    let grid = mvu.pyramid.Grid { bx: size.0, by: size.1, ox: d.below((size.0 / 2 / ratio.0).to_u64() + 1).to_i32() * ratio.0, oy: d.below((size.1 / 2 / ratio.1).to_u64() + 1).to_i32() * ratio.1 }
+    let l = mvu.field.Layout { geo: mvu.pyramid.Geometry { pel: [1i32, 2, 4][d.below(3)], levels: 1, xr: ratio.0, yr: ratio.1, bits: 8 }, grid, nx: 1 + d.below(6).to_i32(), ny: 1 + d.below(5).to_i32(), delta: 1 }
+    // The picture ends somewhere in the last block. The plane may be larger than the blocks.
+    let w = l.nx * l.step_x() + grid.ox
+    let h = l.ny * l.step_y() + grid.oy
+    l.geo.real_w = w - d.below((l.step_x() / ratio.0).to_u64()).to_i32() * ratio.0
+    l.geo.real_h = h - d.below((l.step_y() / ratio.1).to_u64()).to_i32() * ratio.1
+    l.geo.w = w + d.below(3).to_i32() * ratio.0
+    l.geo.h = h + d.below(3).to_i32() * ratio.1
+    l.geo.hpad = (1 + d.below(12).to_i32()) * ratio.0
+    l.geo.vpad = (1 + d.below(12).to_i32()) * ratio.1
+    l
+}
+/// Vectors up to the last that a clip may have. `how` picks: any, the ends alone, or mostly the same.
+fn Dice.vectors(mut d: Dice, l: mvu.field.Layout, how: u64) -> mvu.field.Field {
+    let g = l.geo
+    let mv: Vec<mvu.field.Mv> = []
+    for by in 0..l.ny {
+        for bx in 0..l.nx {
+            mv.push(mvu.field.Mv { x: d.leap(g.hpad + bx * l.step_x(), g.w + 2 * g.hpad - l.grid.bx, g.pel, how), y: d.leap(g.vpad + by * l.step_y(), g.h + 2 * g.vpad - l.grid.by, g.pel, how) })
+        }
+    }
+    let f = field(l, move mv)
+    f.validate() catch { mvu.vs.Bad { why } => assert why == "" }
+    f
+}
+fn Dice.leap(mut d: Dice, at: i32, room: i32, pel: i32, how: u64) -> i32 {
+    let low = -at * pel
+    let high = (room - at) * pel - 1
+    match how {
+        0 => low + d.below((high - low + 1).to_u64()).to_i32()
+        1 => if d.below(2) == 0 { low } else { high }
+        _ => std.num.clamp(d.below(9).to_i32() / 7, low, high)
+    }
+}
+
+/// The plane of a scene with random samples, right between two fences: nothing behind its last pixel may be read.
+fn Dice.pictured(mut d: Dice, l: mvu.field.Layout, ratio: (i32, i32), z: u64) -> mvu.pyramid.Plane needs { std.Unsafe, Pages } {
+    let g = l.geo
+    let p = mvu.pyramid.Plane { w: g.w / ratio.0, h: g.h / ratio.1, hpad: g.hpad / ratio.0, vpad: g.vpad / ratio.1, pel: g.pel, bytes: z.to_i32() }
+    let pitch = p.full_w().to_u64() + d.below(20)
+    let rows = (p.full_h() * g.pel * g.pel).to_u64()
+    p.pitch = pitch * z
+    p.sub = p.pitch * p.full_h().to_u64()
+    p.at = d.plane(z, pitch * (rows - 1) + p.full_w().to_u64(), 0)
+    p
+}
+
+/// The vectors of a field as one would write them down for every pixel of a plane.
+struct Dense {
+    across: mvu.enlarge.Axis
+    down: mvu.enlarge.Axis
+    vx: Vec<f32> = []
+    vy: Vec<f32> = []
+}
+fn dense(f: mvu.field.Field, ratio: (i32, i32)) -> Dense {
+    let a = f.layout.axes(ratio)
+    let d = Dense { across: a.0, down: a.1 }
+    for m in f.mv {
+        d.vx.push((std.num.clamp(m.x, -32768, 32767) / ratio.0 + 32768).to_f32())
+        d.vy.push((std.num.clamp(m.y, -32768, 32767) / ratio.1 + 32768).to_f32())
+    }
+    d
+}
+/// The vector of a pixel: those of the blocks around it, shortened for chroma and weighed by distance.
+fn Dense.at(d: Dense, x: i32, y: i32) -> [i64; 2] { [plain_value(d.vx, d.across, d.down, x, y, 0.5).to_i64() - 32768, plain_value(d.vy, d.across, d.down, x, y, 0.5).to_i64() - 32768] }
+
+/// The sample that `fetch` has to give for a pixel, all in one: its vector, the share of that, and the plane it leads to.
+fn plain_fetch(f: mvu.field.Field, ratio: (i32, i32), p: mvu.pyramid.Plane, way: mvu.flow.Way, x: i32, y: i32) -> f64 needs { std.Unsafe } {
+    let goes = dense(f, ratio).at(x, y)
+    let to = [(x + p.hpad).to_i64(), (y + p.vpad).to_i64()]
+    for i in 0u64..2u64 { to[i] = to[i] * p.pel.to_i64() + floored(goes[i] * way.part.to_i64() + way.half.to_i64(), 256) }
+    get(p.bytes.to_u64(), p.at + plain_place(p, to[0], to[1]).to_u64(), 0)
+}
+
+test "every pixel comes from where its vector leads, and nothing is read outside of the plane" {
+    provide { std.Unsafe } { provide { Pages, mvu.vs.Libc } {
+        verify.property(.{ name: "fetch", trials: 1200 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            defer d.release()
+            let ratio = RATIOS[d.below(4)]
+            let l = d.scene(ratio)
+            let z = [1u64, 2, 4][d.below(3)]
+            let f = d.vectors(l, t.pick(3))
+            let part = [256i32, 0, d.below(257).to_i32()][d.below(3)]
+            let way = mvu.flow.Way { layer: 2, part, half: [0i32, 128][d.below(2)] }
+            let layers = mvu.flow.Layers.new(l)
+            // Others before and behind them, not to be mistaken for them
+            layers.add_vectors(d.vectors(l, 0))
+            layers.add_vectors(f)
+            layers.add(Vec.filled<f32>(layers.blocks, 7.0))
+            let planes = [d.pictured(l, (1, 1), z), d.pictured(l, ratio, z), d.pictured(l, ratio, z)]
+            let format = mvu.vs.Format { family: mvu.vs.YUV, sample: 0, bits: 8, bytes: 1, ssw: mvu.pyramid.log2(ratio.0), ssh: mvu.pyramid.log2(ratio.1), planes: if d.below(4) == 0 { 1 } else { 3 } }
+            let done = [0i32; 3]
+            let good = l.covers()
+            layers.each_row(mvu.vs.Info { format, fps_num: 1, fps_den: 1, width: l.geo.real_w, height: l.geo.real_h, frames: 1 }) { p, r =>
+                let to = d.room(r.w * z)
+                let scale = if p == 0 { (1i32, 1i32) } else { ratio }
+                good = good && r.y == done[p.to_u64()] && r.w == (l.geo.real_w / scale.0).to_u64()
+                done[p.to_u64()] += 1
+                mvu.flow.fetch(z, planes[p.to_u64()], r, way, to)
+                for x in 0..r.w { good = good && get(z, to, x) == plain_fetch(f, scale, planes[p.to_u64()], way, x.to_i32(), r.y) }
+            }
+            let chroma = if format.planes == 3 { l.geo.real_h / ratio.1 } else { 0 }
+            good && done[0] == l.geo.real_h && done[1] == chroma && done[2] == chroma
+        }
+    } }
+}
+
+/// Blocks, and a plane for them that takes more than 32 bits to address: 16 sub-pel planes of 40 rows, 8 MiB apart. Only the
+/// pages with pixels may be touched, so the rest takes no memory.
+fn Dice.vast(mut d: Dice) -> (mvu.field.Layout, mvu.pyramid.Plane) needs { std.Unsafe, Pages } {
+    let l = mvu.field.Layout { geo: mvu.pyramid.Geometry { w: 32, h: 24, real_w: 32, real_h: 24, hpad: 8, vpad: 8, pel: 4, levels: 1, xr: 1, yr: 1, bits: 16 }, grid: mvu.pyramid.Grid { bx: 8, by: 8 }, nx: 4, ny: 3, delta: 1 }
+    let p = mvu.pyramid.Plane { pitch: 1 << 23, sub: 40 << 23, w: 32, h: 24, hpad: 8, vpad: 8, pel: 4, bytes: 2 }
+    p.at = Pages.mmap(0, 16 * p.sub, 0, 34 | 0x4000, -1, 0)
+    assert p.at % PAGE == 0
+    d.mapped.push((p.at, 16 * p.sub))
+    for row in 0u64..640u64 {
+        assert Pages.mprotect(p.at + row * p.pitch, PAGE, 3) == 0
+        d.strew(2, p.at + row * p.pitch, 48, 0)
+    }
+    (l, p)
+}
+/// The gray clip that such blocks cover.
+fn mvu.field.Layout.gray(l: mvu.field.Layout) -> mvu.vs.Info {
+    let format = mvu.vs.Format { family: mvu.vs.GRAY, sample: 0, bits: 16, bytes: 2, ssw: 0, ssh: 0, planes: 1 }
+    mvu.vs.Info { format, fps_num: 1, fps_den: 1, width: l.geo.real_w, height: l.geo.real_h, frames: 1 }
+}
+
+test "rows whose vector changes at any pixel, between vectors up to the corners of the plane" {
+    provide { std.Unsafe } { provide { Pages } {
+        verify.property(.{ name: "runs", trials: 4000 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            defer d.release()
+            let n = 8 + d.below(34).to_i32()
+            let z = [1u64, 2, 4][d.below(3)]
+            // Planes hardly larger than the row, some without any padding
+            let p = mvu.pyramid.Plane { w: n + d.below(4).to_i32(), h: 1 + d.below(3).to_i32(), hpad: d.below(10).to_i32(), vpad: d.below(3).to_i32(), pel: [1i32, 2, 4][d.below(3)], bytes: z.to_i32() }
+            let pitch = p.full_w().to_u64() + d.below(20)
+            p.pitch = pitch * z
+            p.sub = p.pitch * p.full_h().to_u64()
+            p.at = d.plane(z, pitch * ((p.full_h() * p.pel * p.pel).to_u64() - 1) + p.full_w().to_u64(), 0)
+            let y = d.below(p.h.to_u64()).to_i32()
+            // One change or two
+            let a = d.below(n.to_u64()).to_i32()
+            let b = if d.below(2) == 0 { a } else { a + d.below((n - a).to_u64()).to_i32() }
+            let ways: Vec<(i32, i32)> = []
+            for run in [(0i32, a), (a, b), (b, n)] {
+                // Its first and its last pixel hold the vector of a run back.
+                let (from, end) = (run.0, std.num.max(run.1, run.0 + 1))
+                let how = d.below(2)
+                let way = (d.leap(from + p.hpad, p.full_w() - (end - 1 - from), p.pel, how), d.leap(y + p.vpad, p.full_h(), p.pel, d.below(2)))
+                for _ in run.0..run.1 { ways.push(way) }
+            }
+            // Behind its last pixel the row leads out of the plane.
+            let r = d.row(y, n.to_u64(), 2) { k, x => if x >= n.to_u64() { 0.0 } else { 32768.0 + (if k == 0 { ways[x].0 } else { ways[x].1 }).to_f32() } }
+            let to = d.room(n.to_u64() * z)
+            mvu.flow.fetch(z, p, r, mvu.flow.Way { layer: 0, part: 256, half: 0 }, to)
+            let good = true
+            for x in 0..n {
+                let (vx, vy) = ways[x.to_u64()]
+                good = good && get(z, to, x.to_u64()) == get(z, p.at + plain_place(p, ((x + p.hpad) * p.pel + vx).to_i64(), ((y + p.vpad) * p.pel + vy).to_i64()).to_u64(), 0)
+            }
+            good
+        }
+    } }
+}
+
+test "planes that take more than 32 bits to address are fetched from, too" {
+    provide { std.Unsafe } { provide { Pages, mvu.vs.Libc } {
+        let d = Dice { state: 1 }
+        let v = d.vast()
+        let f = d.vectors(v.0, 0)
+        let layers = mvu.flow.Layers.new(v.0)
+        layers.add_vectors(f)
+        for part in [256i32, 77] {
+            let way = mvu.flow.Way { layer: 0, part, half: 128 }
+            layers.each_row(v.0.gray()) { _p, r =>
+                let to = d.room(64)
+                mvu.flow.fetch(2, v.1, r, way, to)
+                for x in 0u64..32u64 { assert get(2, to, x) == plain_fetch(f, (1, 1), v.1, way, x.to_i32(), r.y) }
+            }
+        }
+        d.release()
+    } }
+}
+
+test "a pixel never moves farther than the blocks around it" {
+    // With this and `Field.validate` no dense vector leaves the padded plane. It holds because a weight stays below 1 by more
+    // than the rounding can add, at every distance `j` between two blocks: so all of these, with the vectors where floats
+    // are coarsest, finest, and farthest apart.
+    provide { std.Unsafe } { provide { Pages } {
+        let ends = [0i32, 1, 32767, 32768, 65534, 65535]
+        for step in 1i32..=128i32 {
+            for size in [step, step + 1] {
+                let a = mvu.enlarge.Axis { n: 2, size, step }
+                let values: Vec<f32> = []
+                for up in ends { for v in ends { for low in [0i32, 32768, 65535] {
+                    values.push(up.to_f32())
+                    values.push(v.to_f32())
+                    values.push(low.to_f32())
+                    values.push((65535 - up).to_f32())
+                } } }
+                let layers = values.len() / 4
+                let d = Dice { state: 1 }
+                defer d.release()
+                let n = step + size
+                let wrong = 0i32
+                mvu.enlarge.each_row_at(d.room(mvu.enlarge.room(layers, a, n)), values, layers, a, a, n, n, 0.5) { r =>
+                    for k in 0..layers {
+                        let v = values[4 * k..4 * k + 4]
+                        let low = std.num.min(std.num.min(v[0], v[1]), std.num.min(v[2], v[3])).to_i32()
+                        let high = std.num.max(std.num.max(v[0], v[1]), std.num.max(v[2], v[3])).to_i32()
+                        // Negative where a value is too low or too high
+                        for i in 0..(r.w + 7) / 8 { for got in std.simd.i32x8.to_array(r.whole8(k, 8 * i)) { wrong = wrong | (got - low) | (high - got) } }
+                    }
+                }
+                assert wrong >= 0
+            }
+        }
+    } }
+}
+
+test "the blocks of every clip that Analyse can make cover the picture" {
+    for size in SIZES {
+        for ox in 0..=size.0 / 2 {
+            for w in 1i32..700i32 {
+                let g = mvu.pyramid.Geometry { w: 4096, h: 4096, real_w: w, real_h: 700 - w, hpad: 16, vpad: 16, pel: 1, levels: 1, chroma: 0, xr: 1, yr: 1, bits: 8 }
+                let l = mvu.field.lay_out(g, mvu.pyramid.Grid { bx: size.0, by: size.1, ox, oy: std.num.min(ox, size.1 / 2) }, false, 1) catch { mvu.vs.Bad { why } => {
+                    assert why == ""
+                    return
+                } }
+                assert l.covers()
+            }
+        }
+    }
+}
+
+/// Whether `call` ends with a broken `requires`.
+fn stopped(call: () -> ()) needs { std.r#test.TrapChild, std.r#test.Asserts } { std.r#test.expect_trap_kind(.RequiresViolation) { call() } }
+
+/// A picture of 32 x 16 pixels with sub-pel planes and little padding.
+fn small() -> mvu.field.Layout {
+    mvu.field.Layout { geo: mvu.pyramid.Geometry { w: 32, h: 16, real_w: 32, real_h: 16, hpad: 8, vpad: 4, pel: 2, levels: 1, xr: 1, yr: 1, bits: 8 }, grid: mvu.pyramid.Grid { bx: 8, by: 8 }, nx: 4, ny: 2, delta: 1 }
+}
+
+test "positions outside of the plane run into a contract before anything is read" {
+    // Hidden from the compiler, which refuses to build calls it knows to be wrong.
+    let one = std.i32.black_box(1)
+    let l = small()
+    provide { std.r#test.TrapChild } { provide { std.Unsafe } { provide { Pages, mvu.vs.Libc } {
+        let d = Dice { state: 1 }
+        defer d.release()
+        let p = d.pictured(l, (1, 1), 1)
+        let to = d.room(9)
+        let way = mvu.flow.Way { layer: 0, part: 256, half: 0 }
+        // Rows of one pixel, and of nine that are taken eight at a time
+        for w in [1i32, 9] {
+            // The last vectors that stay inside, and the first that don't
+            for (x, y) in [(-16i32, -8i32), ((40 - w) * 2 + 1, 19 * 2 + 1)] { mvu.flow.fetch(1, p, d.row(0, w.to_u64(), 2) { k, _x => 32768.0 + (if k == 0 { x } else { y }).to_f32() }, way, to) }
+            for (x, y) in [(-17i32, 0i32), (0, -9), ((40 - w) * 2 + 2, 0), (0, 40), (-32768, 0), (0, 32767)] {
+                let r = d.row(0, w.to_u64(), 2) { k, _x => 32768.0 + (if k == 0 { x } else { y }).to_f32() }
+                stopped(|| { mvu.flow.fetch(1, p, r, way, to) })
+            }
+        }
+        let r = d.row(0, 8, 2) { _k, _x => 32768.0 }
+        stopped(|| { mvu.flow.fetch(1, p, r, mvu.flow.Way { part: 257 * one, ..way }, to) })
+        stopped(|| { mvu.flow.fetch(1, p, r, mvu.flow.Way { part: -one, ..way }, to) })
+        stopped(|| { mvu.between.blend(1, to, 0, to, to, 257 * one) })
+        let a = mvu.enlarge.Axis { n: 1, size: 8, step: 8 }
+        let values: Vec<f32> = [1.0]
+        stopped(|| { mvu.enlarge.each_row(values, 1, a, mvu.enlarge.Axis { step: 0 * one, ..a }, 8, 8, 0.0) { _r => () } })
+        stopped(|| { mvu.enlarge.each_row(values, 1, mvu.enlarge.Axis { step: 129 * one, ..a }, a, 8, 8, 0.0) { _r => () } })
+        stopped(|| {
+            let layers = mvu.flow.Layers.new(l)
+            layers.add(values)
+        })
+    } } }
+}

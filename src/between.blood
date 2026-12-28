@@ -1,0 +1,324 @@
+/// Pictures between two others, for `FlowInter` and `FlowFPS`: rows of pixels fetched along the vectors in both directions,
+/// blended by the time between them and by how much moving things cover each other.
+namespace mvu.between
+
+/// What a picture between two frames of a clip is drawn from. The second frame is the one the vectors of the first lead to.
+@derive(Copy)
+pub struct Recipe {
+    pub from: mvu.flow.Source
+    /// 1 / `ml`
+    norm: f32
+    /// Whether frames without usable vectors fade into each other. If not, the first is taken as it is.
+    blend: bool
+    /// Whether the vectors that lead to the first frame and on from the second help where a pixel is covered.
+    more: bool
+}
+/// Takes the arguments that the two filters share.
+pub fn mvu.filter.Making.recipe(mut m: mvu.filter.Making, more: bool) -> Recipe needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let norm = m.norm()?
+    let from = m.flow(true, "super clip is not compatible with source clip")?
+    for clip in [from.clip, from.super, from.vectors[0], from.vectors[1]] { m.uses(clip, mvu.vs.GENERAL) }
+    Recipe { from, norm, blend: m.args.flag("blend", true), more }
+}
+
+/// How many frames ahead the vectors lead.
+pub fn Recipe.ahead(r: Recipe) -> i32 { -r.from.layout.delta }
+/// The second frame to frame `n`, and whether there is one. Where the clip ends before it, the last frame stands in.
+@overflow(wrap)
+pub fn Recipe.second(r: Recipe, n: i32) -> (i32, bool) {
+    let last = r.from.vi.frames - 1
+    // Compared like this because `n + ahead` may not fit in 32 bits.
+    if r.ahead() <= last - n { (n + r.ahead(), true) } else { (last, false) }
+}
+
+/// Asks for all that the picture between frame `n` and its second may need.
+pub fn Recipe.request(r: Recipe, c: mvu.filter.Call, n: i32) needs { mvu.vs.Sys } {
+    let s = r.from
+    let (to, exists) = r.second(n)
+    c.request(n, s.clip)
+    if r.blend { c.request(to, s.clip) }
+    if !exists { return }
+    for k in [n, to] {
+        c.request(k, s.super)
+        if r.more || k == n { c.request(k, s.vectors[0]) }
+        if r.more || k == to { c.request(k, s.vectors[1]) }
+    }
+}
+
+/// The forward vectors of frame `fore` and the backward ones of frame `back`, or none if not both are usable.
+fn Recipe.vectors(r: Recipe, c: mvu.filter.Call, fore: i32, back: i32) -> Vec<mvu.field.Field> needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let s = r.from
+    let both: Vec<mvu.field.Field> = [c.field(fore, s.vectors[1], s.layout)?, c.field(back, s.vectors[0], mvu.field.Layout { delta: r.ahead(), ..s.layout })?]
+    if both[0].usable(s.cut) && both[1].usable(s.cut) { both } else { [] }
+}
+fn mvu.filter.Call.field(c: mvu.filter.Call, n: i32, vectors: u64, layout: mvu.field.Layout) -> mvu.field.Field needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let f = c.fetch(n, vectors)
+    defer c.vs.free_frame(f)
+    mvu.field.load_like(c.vs, f, c.prefix(), true, layout)?
+}
+
+/// The picture `time` 256ths of the way from frame `n` to its second: a frame of its own, or `n` itself.
+@overflow(wrap)
+pub fn Recipe.picture(r: Recipe, c: mvu.filter.Call, n: i32, time: i32) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad }
+    requires time >= 0 && time <= 256
+{
+    let v = c.vs
+    let s = r.from
+    let (to, exists) = r.second(n)
+    if exists {
+        let ways = r.vectors(c, to, n)?
+        if !ways.is_empty() { return r.moved(c, n, to, time, ways)? }
+    }
+    let src = c.fetch(n, s.clip)
+    if !r.blend { return src }
+    defer v.free_frame(src)
+    let ref = c.fetch(to, s.clip)
+    defer v.free_frame(ref)
+    let dst = v.new_frame(s.vi.format, s.vi.width, s.vi.height, src)
+    for p in 0..s.vi.format.planes {
+        let a = mvu.mosaic.area(v, dst, p)
+        for y in 0..a.h.to_u64() { blend(s.vi.format.bytes.to_u64(), a.at + y * a.pitch, a.w.to_u64(), v.read_ptr(src, p) + y * v.stride(src, p), v.read_ptr(ref, p) + y * v.stride(ref, p), time) }
+    }
+    dst
+}
+
+/// The same from pixels moved along the vectors `ways`.
+fn Recipe.moved(r: Recipe, c: mvu.filter.Call, n: i32, to: i32, time: i32, ways: Vec<mvu.field.Field>) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let v = c.vs
+    let s = r.from
+    let f1 = c.fetch(n, s.super)
+    defer v.free_frame(f1)
+    let f2 = c.fetch(to, s.super)
+    defer v.free_frame(f2)
+    let first = mvu.pyramid.load_like(v, f1, c.prefix(), 1, s.geo)?
+    let second = mvu.pyramid.load_like(v, f2, c.prefix(), 1, s.geo)?
+    let others = if r.more { r.vectors(c, n, to)? } else { [] }
+    let layers = mvu.flow.Layers.new(s.layout)
+    for f in ways { layers.add_vectors(f) }
+    for f in others { layers.add_vectors(f) }
+    layers.add(covered(ways[0], r.norm, time))
+    layers.add(covered(ways[1], r.norm, 256 - time))
+    let src = c.fetch(n, s.clip)
+    defer v.free_frame(src)
+    let dst = v.new_frame(s.vi.format, s.vi.width, s.vi.height, src)
+    let sheets: Vec<Sheet> = []
+    for p in 0..s.vi.format.planes { sheets.push(Sheet { to: mvu.mosaic.area(v, dst, p), first: first.plane(0, p), second: second.plane(0, p) }) }
+    draw(layers, s.vi, time, sheets)
+    dst
+}
+
+/// A plane to draw on, and those of the two frames.
+@derive(Copy)
+struct Sheet {
+    to: mvu.mosaic.Area
+    first: mvu.pyramid.Plane
+    second: mvu.pyramid.Plane
+}
+/// Whether it has the size of plane `p` of a picture, and the other two are no smaller.
+fn Sheet.fits(s: Sheet, vi: mvu.vs.Info, p: i32) -> bool {
+    let w = if p == 0 { vi.width } else { vi.width >> vi.format.ssw }
+    let h = if p == 0 { vi.height } else { vi.height >> vi.format.ssh }
+    s.to.w == w && s.to.h == h && w <= std.num.min(s.first.w, s.second.w) && h <= std.num.min(s.first.h, s.second.h)
+}
+fn all_fit(sheets: [Sheet], vi: mvu.vs.Info) -> bool {
+    let p = 0i32
+    for s in sheets {
+        if !s.fits(vi, p) { return false }
+        p += 1
+    }
+    p == vi.format.planes
+}
+
+/// Draws all planes of a picture. The layers are the forward and the backward vectors, perhaps those of the neighbouring frames,
+/// and how much the first two cover.
+@overflow(wrap)
+fn draw(l: mvu.flow.Layers, vi: mvu.vs.Info, time: i32, sheets: [Sheet]) needs { std.Unsafe, mvu.vs.Libc }
+    requires time >= 0 && time <= 256 && (l.moves == 4 || l.moves == 8) && l.values.len() == (l.moves + 2) * l.blocks && all_fit(sheets, vi)
+{
+    let z = vi.format.bytes.to_u64()
+    let fore = mvu.flow.Way { layer: 0, part: time, half: 0 }
+    let back = mvu.flow.Way { layer: 2, part: 256 - time, half: 0 }
+    // Six rows of samples or masks. `Row.bytes` writes up to 31 more than there are pixels.
+    let size = (vi.width.to_u64() + 32) * z
+    let room = mvu.vs.Libc.malloc(6 * size)
+    defer mvu.vs.Libc.free(room)
+    let x = Rows { fore: room, back: room + size, fore2: room + 2 * size, back2: room + 3 * size, fore_mask: room + 4 * size, back_mask: room + 5 * size }
+    l.each_row(vi) { p, r =>
+        let s = sheets[p.to_u64()]
+        let y = r.y.to_u64()
+        let to = s.to.at + y * s.to.pitch
+        mvu.flow.fetch(z, s.first, r, fore, x.fore)
+        mvu.flow.fetch(z, s.second, r, back, x.back)
+        r.bytes(l.moves, x.fore_mask)
+        r.bytes(l.moves + 1, x.back_mask)
+        if l.moves == 4 { plain(z, to, r.w, Rows { fore2: s.first.inner() + y * s.first.pitch, back2: s.second.inner() + y * s.second.pitch, ..x }, time) } else {
+            mvu.flow.fetch(z, s.first, r, mvu.flow.Way { layer: 4, ..fore }, x.fore2)
+            mvu.flow.fetch(z, s.second, r, mvu.flow.Way { layer: 6, ..back }, x.back2)
+            median(z, to, r.w, x, time)
+        }
+    }
+}
+
+/// The rows that a row between two frames is blended from. "Fore" is what the forward vectors lead to in the frame before,
+/// "back" what the backward ones lead to in the frame after.
+@derive(Copy)
+pub struct Rows {
+    pub fore: u64
+    pub back: u64
+    /// Two more to choose from. For `plain` the pixels of both frames that have not moved, for `median` what the vectors of
+    /// the neighbouring frames lead to.
+    pub fore2: u64
+    pub back2: u64
+    /// How much of each pixel is covered, in 256ths: bytes, as `Row.bytes` writes them.
+    pub fore_mask: u64
+    pub back_mask: u64
+}
+
+/// The layer that tells how much each block is covered `part` 256ths of the way along these vectors. `norm` is 1 / `ml`.
+pub fn covered(f: mvu.field.Field, norm: f32, part: i32) -> Vec<f32> {
+    mvu.mask.occlusions(f, mvu.mask.Shade { norm, gamma: 1.0, max: 255.0, whole: true }, part)
+}
+
+/// Blends rows of `n` samples of `z` bytes, `time` 256ths of the way from the first frame to the second.
+/// Where a pixel is covered in one frame, the other's counts, and where in both, those that have not moved.
+@overflow(wrap)
+pub fn plain(z: u64, to: u64, n: u64, s: Rows, time: i32) needs { std.Unsafe }
+    requires time >= 0 && time <= 256
+{
+    let t = time.to_u32()
+    match z {
+        1 => mix<u8>(to, 0, n, s) { f, b, f0, b0, mf, mb => {
+            let a = f.to_u16() * (256 - mf.to_u16())
+            let c = b.to_u16() * (256 - mb.to_u16())
+            fade8(a + share8(mf, c + mb.to_u16() * f0.to_u16()) + 1, c + share8(mb, a + mf.to_u16() * b0.to_u16()) + 1, t)
+        } }
+        2 => mix<u16>(to, 0, n, s) { f, b, f0, b0, mf, mb => {
+            let a = f.to_u32() * (256 - mf.to_u32())
+            let c = b.to_u32() * (256 - mb.to_u32())
+            fade16(a + (mf.to_u32() * (c + mb.to_u32() * f0.to_u32()) >> 8) + 1, c + (mb.to_u32() * (a + mf.to_u32() * b0.to_u32()) >> 8) + 1, t)
+        } }
+        _ => {
+            mix<f32>(to, 0, wide(n), s) { f, b, f0, b0, mf, mb => {
+                let x = mf.to_f32()
+                let y = mb.to_f32()
+                let a = f * (256.0 - x)
+                let c = b * (256.0 - y)
+                let fore = (a + x * std.f32.fma(y, f0, c) / 256.0) / 256.0
+                let back = (c + y * std.f32.fma(x, b0, a) / 256.0) / 256.0
+                fade(fore, back, time)
+            } }
+            // The original's plain code, which it ends such rows with, rounds in other places.
+            mix<f32>(to, wide(n), n, s) { f, b, f0, b0, mf, mb => {
+                let x = mf.to_f32()
+                let y = mb.to_f32()
+                let fore = std.f32.fma(f, 256.0 - x, x * std.f32.fma(b, 256.0 - y, y * f0) / 256.0) / 256.0
+                let back = std.f32.fma(b, 256.0 - y, y * std.f32.fma(f, 256.0 - x, x * b0) / 256.0) / 256.0
+                fade(fore, back, time)
+            } }
+        }
+    }
+}
+
+/// The same with the vectors of the neighbouring frames: where a pixel is covered, theirs counts, but no farther than from
+/// one direction's pixel to the other's.
+@overflow(wrap)
+pub fn median(z: u64, to: u64, n: u64, s: Rows, time: i32) needs { std.Unsafe }
+    requires time >= 0 && time <= 256
+{
+    let t = time.to_u32()
+    match z {
+        1 => mix<u8>(to, 0, n, s) { f, b, ff, bb, mf, mb => {
+            let low = std.num.min(f, b)
+            let high = std.num.max(f, b)
+            let inner_b = std.num.max(low, std.num.min(bb, high)).to_u16()
+            let inner_f = std.num.max(low, std.num.min(ff, high)).to_u16()
+            fade8(f.to_u16() * (256 - mf.to_u16()) + inner_b * mf.to_u16(), b.to_u16() * (256 - mb.to_u16()) + inner_f * mb.to_u16(), t)
+        } }
+        2 => mix<u16>(to, 0, n, s) { f, b, ff, bb, mf, mb => {
+            let low = std.num.min(f, b)
+            let high = std.num.max(f, b)
+            let inner_b = std.num.max(low, std.num.min(bb, high)).to_u32()
+            let inner_f = std.num.max(low, std.num.min(ff, high)).to_u32()
+            fade16(f.to_u32() * (256 - mf.to_u32()) + inner_b * mf.to_u32(), b.to_u32() * (256 - mb.to_u32()) + inner_f * mb.to_u32(), t)
+        } }
+        _ => {
+            mix<f32>(to, 0, wide(n), s) { f, b, ff, bb, mf, mb => {
+                let low = lower(b, f)
+                let high = upper(b, f)
+                chosen(f, b, upper(low, lower(ff, high)), upper(low, lower(bb, high)), mf, mb, time)
+            } }
+            mix<f32>(to, wide(n), n, s) { f, b, ff, bb, mf, mb => {
+                let low = lower(f, b)
+                let high = upper(f, b)
+                chosen(f, b, upper(lower(high, ff), low), upper(lower(high, bb), low), mf, mb, time)
+            } }
+        }
+    }
+}
+@inline(always)
+fn chosen(f: f32, b: f32, ff: f32, bb: f32, mf: u8, mb: u8, time: i32) -> f32 {
+    let x = mf.to_f32()
+    let y = mb.to_f32()
+    fade(std.f32.fma(bb, x, f * (256.0 - x)) / 256.0, std.f32.fma(ff, y, b * (256.0 - y)) / 256.0, time)
+}
+/// The lower and the higher of two samples. Where they don't compare, the second.
+@inline(always) fn lower(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always) fn upper(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// The same without any vectors, for frames that have no usable ones: row `a` of the first frame fades into `b` of the second.
+@overflow(wrap)
+pub fn blend(z: u64, to: u64, n: u64, a: u64, b: u64, time: i32) needs { std.Unsafe }
+    requires time >= 0 && time <= 256
+{
+    // Only these two count.
+    let s = Rows { fore: a, back: b, fore2: a, back2: b, fore_mask: a, back_mask: b }
+    let t = time.to_u32()
+    match z {
+        1 => mix<u8>(to, 0, n, s) { a, b, _c, _d, _m, _k => fade8(a.to_u16() << 8, b.to_u16() << 8, t) }
+        2 => mix<u16>(to, 0, n, s) { a, b, _c, _d, _m, _k => fade16(a.to_u32() << 8, b.to_u32() << 8, t) }
+        _ => mix<f32>(to, 0, n, s) { a, b, _c, _d, _m, _k => fade(a, b, time) }
+    }
+}
+
+/// `m` 256ths of `x`
+@inline(always) @overflow(wrap)
+fn share8(m: u8, x: u16) -> u16 { (((m.to_u16() << 8).to_u32() * x.to_u32()) >> 16).to_u16() }
+/// Both sides, still 256 times as large, blended by time. The original has them 1 larger, and takes 1 from the result.
+@inline(always) @overflow(wrap)
+fn fade8(fore: u16, back: u16, t: u32) -> u8 { (((fore >> 8) * (256 - t.to_u16()) + (back >> 8) * t.to_u16()) >> 8).to_u8() }
+@inline(always) @overflow(wrap)
+fn fade16(fore: u32, back: u32, t: u32) -> u16 { (((fore >> 8) * (256 - t) + (back >> 8) * t) >> 8).to_u16() }
+@inline(always)
+fn fade(fore: f32, back: f32, time: i32) -> f32 { std.f32.fma(fore, (256 - time).to_f32(), back * time.to_f32()) / 256.0 }
+
+/// How many samples of a row the original blends eight at a time. It works in tiles of 64 pixels, and one of less than eight
+/// it does with plain code.
+fn wide(n: u64) -> u64 { if n % 64 < 8 { n - n % 64 } else { n } }
+
+/// Goes through the samples from `from` to `end` of all rows.
+@inline(always) @overflow(wrap)
+fn mix<T: mvu.px.Px + std.Copy>(to: u64, from: u64, end: u64, s: Rows, f: (T, T, T, T, u8, u8) -> T) needs { std.Unsafe } {
+    let z = std.mem.size_of<T>()
+    let x = from
+    while x < end {
+        let k = std.num.min(end - x, 32u64)
+        let a = take<T>(s.fore + x * z, k)
+        let b = take<T>(s.back + x * z, k)
+        let c = take<T>(s.fore2 + x * z, k)
+        let d = take<T>(s.back2 + x * z, k)
+        let m = take<u8>(s.fore_mask + x, k)
+        let n = take<u8>(s.back_mask + x, k)
+        let o = [mvu.px.Px.of_int<T>(0); 32]
+        for i in 0u64..32u64 { o[i] = f(a[i], b[i], c[i], d[i], m[i], n[i]) }
+        if k == 32 { mvu.px.wr<[T; 32]>(to + x * z, o) } else { for i in 0..k { mvu.px.wr<T>(to + (x + i) * z, o[i].clone()) } }
+        x += 32
+    }
+}
+/// The first `k` samples of 32.
+@inline(always) @overflow(wrap)
+fn take<T: mvu.px.Px + std.Copy>(a: u64, k: u64) -> [T; 32] needs { std.Unsafe } {
+    if k == 32 { return mvu.px.rd<[T; 32]>(a) }
+    let o = [mvu.px.Px.of_int<T>(0); 32]
+    for i in 0..k { o[i] = mvu.px.rd<T>(a + i * std.mem.size_of<T>()) }
+    o
+}

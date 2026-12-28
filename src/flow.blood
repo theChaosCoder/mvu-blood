@@ -1,0 +1,280 @@
+/// What the flow filters share: a vector for every pixel, made from those of the blocks, and the pixels they lead to. And
+/// `Flow`, the plainest of them, which takes every pixel of a frame from where its vector leads to in another one.
+namespace mvu.flow
+
+/// What every flow filter starts from.
+@derive(Copy)
+pub struct Source {
+    pub clip: u64
+    pub super: u64
+    pub vi: mvu.vs.Info
+    pub geo: mvu.pyramid.Geometry
+    /// The backward and the forward vectors, or twice the only ones, and the layout of the latter.
+    pub vectors: [u64; 2]
+    pub layout: mvu.field.Layout
+    pub cut: mvu.field.Cut
+}
+/// Takes and checks the clips. `both` tells whether the filter needs vectors in both directions, `misfit` what it says to a
+/// super clip of another picture.
+pub fn mvu.filter.Making.flow(mut m: mvu.filter.Making, both: bool, misfit: str) -> Source needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let super = m.node("super")?
+    let geo = mvu.pyramid.describe(m.vs, super, m.prefix)?.geo
+    let clip = m.node("clip")?
+    let vi = m.vs.info(clip)
+    mvu.filter.check(geo.fits(vi), misfit)?
+    mvu.filter.check(!both || m.args.count("vectors") == 2, "vectors must have exactly 2 elements")?
+    let back = m.node("vectors")?
+    let fore = if both { m.node_at("vectors", 1)? } else { back }
+    m.lasts(super, "super", vi.frames, "clip")?
+    m.lasts(back, "vectors", vi.frames, "clip")?
+    m.lasts(fore, "vectors", vi.frames, "clip")?
+    let layout = mvu.field.describe(m.vs, fore, m.prefix)?.layout
+    let other = if both { mvu.field.describe(m.vs, back, m.prefix)?.layout } else { layout }
+    let cut = m.cut(layout)?
+    mvu.filter.check(layout.suits(geo), "wrong source or super clip frame size")?
+    mvu.filter.check(!both || (layout.matches(other) && other.delta >= 0 && layout.delta == -other.delta), "mvfw and mvbw must be compatible with each other and have opposite sign delta")?
+    mvu.enlarge.check_axes(layout.axes((1, 1)))?
+    mvu.enlarge.check_axes(layout.axes(geo.ratio(1)))?
+    // Vectors never lead a block out of the padded plane, and so no pixel between the blocks either. That is all that keeps
+    // the pixels in it: the blocks have to cover the picture, as those of every vector clip do that is not made up.
+    mvu.filter.check(layout.covers(), "the blocks of the vector clip don't cover the picture")?
+    Source { clip, super, vi, geo, vectors: [back, fore], layout, cut }
+}
+@overflow(wrap)
+fn mvu.field.Layout.covers(l: mvu.field.Layout) -> bool {
+    l.nx.to_i64() * l.step_x().to_i64() + l.grid.ox.to_i64() >= l.geo.real_w.to_i64() && l.ny.to_i64() * l.step_y().to_i64() + l.grid.oy.to_i64() >= l.geo.real_h.to_i64()
+}
+
+/// Vectors go up to 32767 in each direction. They are scaled up with this added, so that fractions of them are dropped downwards.
+const MIDDLE: i32 = 32768
+
+/// Properties of the blocks that every pixel needs, one layer after the other.
+pub struct Layers {
+    layout: mvu.field.Layout
+    blocks: u64
+    /// A value for every block of each layer.
+    values: Vec<f32>
+    /// How many layers hold vectors. They come first.
+    moves: u64
+}
+pub fn Layers.new(l: mvu.field.Layout) -> Layers { Layers { layout: l, blocks: l.blocks(), values: [], moves: 0 } }
+/// Adds two layers: how far each block's vector goes across, and down.
+pub fn Layers.add_vectors(mut l: Layers, f: mvu.field.Field)
+    requires f.mv.len() == l.blocks && l.values.len() == l.moves * l.blocks
+{
+    for m in f.mv { l.values.push(held(m.x)) }
+    for m in f.mv { l.values.push(held(m.y)) }
+    l.moves += 2
+}
+/// Adds a layer of other values. They have to come after all vectors.
+pub fn Layers.add(mut l: Layers, values: [f32])
+    requires values.len() == l.blocks
+{
+    for v in values { l.values.push(v) }
+}
+@overflow(wrap)
+fn held(v: i32) -> f32 { (std.num.clamp(v, -MIDDLE, MIDDLE - 1) + MIDDLE).to_f32() }
+
+/// The same for a subsampled plane, whose vectors are shorter. Halves are dropped towards zero.
+fn Layers.over(l: Layers, ratio: (i32, i32)) -> Layers {
+    let values = l.values.clone()
+    let middle = MIDDLE.to_f32()
+    for layer in 0..l.moves {
+        if (if layer % 2 == 0 { ratio.0 } else { ratio.1 }) == 2 {
+            let long = values.slice_mut(layer * l.blocks, (layer + 1) * l.blocks)
+            for v in mut long { v = std.f32.trunc((v - middle) / 2.0) + middle }
+        }
+    }
+    Layers { values, ..l }
+}
+
+/// Goes down the rows of all planes of a frame. `go` gets the number of a plane and one of its rows.
+pub fn Layers.each_row(l: Layers, vi: mvu.vs.Info, go: (i32, mvu.enlarge.Row) -> ()) needs { std.Unsafe, mvu.vs.Libc } {
+    let f = vi.format
+    let ratio = (1i32 << f.ssw, 1i32 << f.ssh)
+    // Planes of the same size are done side by side.
+    let alike = if ratio == (1, 1) { f.planes } else { 1 }
+    l.rows(vi, (1, 1), 0, alike, go)
+    if alike < f.planes { l.over(ratio).rows(vi, ratio, alike, f.planes, go) }
+}
+@overflow(wrap)
+fn Layers.rows(l: Layers, vi: mvu.vs.Info, ratio: (i32, i32), first: i32, end: i32, go: (i32, mvu.enlarge.Row) -> ()) needs { std.Unsafe, mvu.vs.Libc } {
+    let a = l.layout.axes(ratio)
+    mvu.enlarge.each_row(l.values, l.values.len() / l.blocks, a.0, a.1, vi.width / ratio.0, vi.height / ratio.1, 0.5) { r => for p in first..end { go(p, r) } }
+}
+
+/// How far along its vector a pixel is taken from.
+@derive(Copy)
+pub struct Way {
+    /// The first of the two layers with the vectors.
+    pub layer: u64
+    /// The share of the vector, in 256ths, and what is added to it before the rest is dropped.
+    pub part: i32
+    pub half: i32
+}
+
+/// Writes a row of samples of `z` bytes, each taken from where the vector of its pixel leads to in plane `p`.
+@overflow(wrap)
+pub fn fetch(z: u64, p: mvu.pyramid.Plane, r: mvu.enlarge.Row, way: Way, to: u64) needs { std.Unsafe }
+    requires way.part >= 0 && way.part <= 256
+{
+    // Eight at a time, with distances of 32 bits, unless the row is too short for that or the plane with its sub-pel planes too large.
+    if r.w < 8 || p.sub * (p.pel * p.pel).to_u64() > 1 << 32 { return fetch_singly(z, p, r, way, to) }
+    let seen = match (p.pel, way.part == 256) {
+        (1, false) => places(p, r, way, 0)
+        (1, true) => places(p, r, Way { part: 256, ..way }, 0)
+        (2, false) => places(p, r, way, 1)
+        (2, true) => places(p, r, Way { part: 256, ..way }, 1)
+        (_, false) => places(p, r, way, 2)
+        (_, true) => places(p, r, Way { part: 256, ..way }, 2)
+    }
+    match z {
+        1 => pick<u8>(p, seen, r, to)
+        2 => pick<u16>(p, seen, r, to)
+        _ => pick<u32>(p, seen, r, to)
+    }
+}
+
+/// The outermost of some positions in a plane, counted in sub-pel steps from the start of its padding: the lowest number in
+/// either direction, and the highest across and down.
+@derive(Copy)
+struct Seen {
+    low: i32
+    right: i32
+    bottom: i32
+}
+/// Whether all of them lie in the plane. Then what is read there does, too.
+fn Seen.inside(s: Seen, p: mvu.pyramid.Plane) -> bool { s.low >= 0 && s.right < (p.w + 2 * p.hpad) * p.pel && s.bottom < (p.h + 2 * p.vpad) * p.pel }
+
+/// Writes to the row's spare room how many bytes behind the start of the plane each of its pixels is to be taken from.
+@inline(always) @overflow(wrap)
+fn places(p: mvu.pyramid.Plane, r: mvu.enlarge.Row, way: Way, log: i32) -> Seen needs { std.Unsafe } {
+    let low = all(0)
+    let right = all(0)
+    let bottom = all(0)
+    let to = mvu.px.solid(r.spare)
+    let w = mvu.px.span(r.w)
+    for i in 0..(w + 7) / 8 {
+        // The last eight may overlap the ones before: pixels behind the row could lead anywhere.
+        let from = std.num.min(8 * i, w - 8)
+        let x = way.go(r, 0, from) + ((std.simd.i32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7]) + all(from.to_i32() + p.hpad)) << all(log))
+        let y = way.go(r, 1, from) + all((r.y + p.vpad) << log)
+        low = std.simd.i32x8.min(low, std.simd.i32x8.min(x, y))
+        right = std.simd.i32x8.max(right, x)
+        bottom = std.simd.i32x8.max(bottom, y)
+        mvu.px.wr<[i32; 8]>(to + 4 * from, std.simd.i32x8.to_array(p.places8(log, x, y)))
+    }
+    let seen = Seen { low: 0, right: 0, bottom: 0 }
+    for i in 0u64..8u64 { seen = Seen { low: std.num.min(seen.low, std.simd.i32x8.lane(low, i)), right: std.num.max(seen.right, std.simd.i32x8.lane(right, i)), bottom: std.num.max(seen.bottom, std.simd.i32x8.lane(bottom, i)) } }
+    seen
+}
+/// How many bytes behind the start of the plane 8 positions lie, as 32-bit numbers without a sign.
+@inline(always) @overflow(wrap)
+pub fn mvu.pyramid.Plane.places8(p: mvu.pyramid.Plane, log: i32, x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> {
+    let at = (y >> all(log)) * all(p.pitch.to_i32()) + (x >> all(log)) * all(p.bytes)
+    if log == 0 { return at }
+    let mask = all((1i32 << log) - 1)
+    at + ((x & mask) | ((y & mask) << all(log))) * all(p.sub.to_i32())
+}
+@inline(always)
+fn all(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
+/// How far 8 pixels go in one direction, from pixel `x` of the row on.
+@inline(always) @overflow(wrap)
+fn Way.go(w: Way, r: mvu.enlarge.Row, down: u64, x: u64) -> simd<i32, 8> needs { std.Unsafe } {
+    let v = r.whole8(w.layer + down, x) - all(MIDDLE)
+    if w.part == 256 { v } else { (v * all(w.part) + all(w.half)) >> all(8) }
+}
+
+/// Copies the samples from the places in the row's spare room, once it is known that they lie in the plane.
+@overflow(wrap)
+fn pick<T: std.Copy>(p: mvu.pyramid.Plane, seen: Seen, r: mvu.enlarge.Row, to0: u64) needs { std.Unsafe }
+    requires seen.inside(p)
+{
+    let z = std.mem.size_of<T>()
+    let from = mvu.px.solid(p.at)
+    let at = mvu.px.solid(r.spare)
+    let to = mvu.px.solid(to0)
+    let w = mvu.px.span(r.w)
+    let steps = std.simd.i32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7]) * all(z.to_i32())
+    for x in 0..w / 8 {
+        let places = std.simd.i32x8.from_array(mvu.px.rd<[i32; 8]>(at + 32 * x)) - steps
+        let first = std.simd.i32x8.lane(places, 0)
+        // Where the vectors are the same, and that is so in much of a frame, all are moved at once.
+        if std.simd.boolx8.all(places == all(first)) { mvu.px.wr<[T; 8]>(to + 8 * x * z, mvu.px.rd<[T; 8]>(from + first.to_u32().to_u64())) } else { for k in 0u64..8u64 { step<T>(to, from, at, 8 * x + k) } }
+    }
+    for x in w / 8 * 8..w { step<T>(to, from, at, x) }
+}
+@inline(always) @overflow(wrap)
+fn step<T: std.Copy>(to: u64, from: u64, at: u64, x: u64) needs { std.Unsafe } { mvu.px.wr<T>(to + x * std.mem.size_of<T>(), mvu.px.rd<T>(from + mvu.px.rd<u32>(at + 4 * x).to_u64())) }
+
+@overflow(wrap)
+fn fetch_singly(z: u64, p: mvu.pyramid.Plane, r: mvu.enlarge.Row, way: Way, to: u64) needs { std.Unsafe } {
+    for x in 0..r.w {
+        // The row has values for whole groups.
+        let i = x % 8
+        let px = (x.to_i32() + p.hpad) * p.pel + std.simd.i32x8.lane(way.go(r, 0, x - i), i)
+        let py = (r.y + p.vpad) * p.pel + std.simd.i32x8.lane(way.go(r, 1, x - i), i)
+        let from = p.place(Seen { low: std.num.min(px, py), right: px, bottom: py })
+        match z {
+            1 => mvu.px.wr<u8>(to + x, mvu.px.rd<u8>(from))
+            2 => mvu.px.wr<u16>(to + 2 * x, mvu.px.rd<u16>(from))
+            _ => mvu.px.wr<u32>(to + 4 * x, mvu.px.rd<u32>(from))
+        }
+    }
+}
+/// The address of a single position.
+fn mvu.pyramid.Plane.place(p: mvu.pyramid.Plane, at: Seen) -> u64
+    requires at.inside(p)
+{
+    p.reach(p.at, mvu.pyramid.log2(p.pel), at.right, at.bottom)
+}
+
+pub const ARGS: str = "clip:vnode;super:vnode;vectors:vnode;time:float:opt;thscd1:int:opt;thscd2:float:opt;prefix:data:opt;"
+
+@derive(Copy)
+struct Spec {
+    from: Source
+    part: i32
+}
+
+pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
+    let part = m.part("time", "0 and 100%")?
+    let from = m.flow(false, "source clip isn't compatible with super clip")?
+    m.uses(from.clip, mvu.vs.STRICT_SPATIAL)
+    m.uses(from.super, mvu.vs.GENERAL)
+    m.uses(from.vectors[0], mvu.vs.STRICT_SPATIAL)
+    m.finish<Spec>(Spec { from, part }, from.vi)
+}
+
+/// Frames without usable vectors are passed on unchanged.
+@overflow(wrap)
+pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let v = c.vs
+    let spec = c.spec<Spec>()
+    let s = spec.from
+    let to = c.n + s.layout.delta
+    let inside = to >= 0 && to < s.vi.frames
+    if !c.ready {
+        c.request(c.n, s.clip)
+        c.request(c.n, s.vectors[0])
+        if inside { c.request(to, s.super) }
+        return 0
+    }
+    let vf = c.fetch(c.n, s.vectors[0])
+    defer v.free_frame(vf)
+    let field = mvu.field.load_like(v, vf, c.prefix(), true, s.layout)?
+    let src = c.fetch(c.n, s.clip)
+    if !(inside && field.usable(s.cut)) { return src }
+    defer v.free_frame(src)
+    let ref = c.fetch(to, s.super)
+    defer v.free_frame(ref)
+    let other = mvu.pyramid.load_like(v, ref, c.prefix(), 1, s.geo)?
+    let dst = v.new_frame(s.vi.format, s.vi.width, s.vi.height, src)
+    let layers = Layers.new(s.layout)
+    layers.add_vectors(field)
+    layers.each_row(s.vi) { p, r =>
+        let to = mvu.mosaic.area(v, dst, p)
+        fetch(s.vi.format.bytes.to_u64(), other.plane(0, p), r, Way { layer: 0, part: spec.part, half: 128 }, to.at + r.y.to_u64() * to.pitch)
+    }
+    dst
+}

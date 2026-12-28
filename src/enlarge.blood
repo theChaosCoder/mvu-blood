@@ -1,0 +1,148 @@
+/// Scaling values of blocks up to pixels: linearly between the centres of the blocks, constant beyond the outer ones.
+namespace mvu.enlarge
+
+/// Farthest that the centres of neighbouring blocks may be apart: the largest block without overlap.
+const MAX_STEP: i32 = 128
+
+/// The blocks along one side of a plane. The value of block `b` is that of pixel `b * step + size / 2`, or for even sizes of
+/// the edge before it.
+@derive(Copy)
+pub struct Axis {
+    pub n: i32
+    pub size: i32
+    pub step: i32
+}
+pub fn Axis.center(a: Axis, b: i32) -> i32 { b * a.step + a.size / 2 }
+/// How much the next block weighs `j` pixels after a block's centre.
+fn Axis.weight(a: Axis, j: i32) -> f32 { (2 * j + 1 - a.size % 2).to_f32() * (0.5 / a.step.to_f32()) }
+fn Axis.fits(a: Axis) -> bool { a.n >= 1 && a.step >= 1 && a.step <= MAX_STEP }
+
+/// The blocks across and down a plane with the given subsampling. It may leave a rest, which is dropped.
+pub fn mvu.field.Layout.axes(l: mvu.field.Layout, ratio: (i32, i32)) -> (Axis, Axis) { (axis(l.nx, l.grid.bx, l.grid.ox, ratio.0), axis(l.ny, l.grid.by, l.grid.oy, ratio.1)) }
+fn axis(n: i32, blk: i32, overlap: i32, ratio: i32) -> Axis {
+    let size = blk / ratio
+    Axis { n, size, step: size - overlap / ratio }
+}
+pub fn check_axes(a: (Axis, Axis)) fails { mvu.vs.Bad } { mvu.filter.check(a.0.fits() && a.1.fits(), "unsupported block grid for mask resizing")? }
+
+/// One row of pixels, in every layer.
+@derive(Copy)
+pub struct Row {
+    pub y: i32
+    /// Its pixels. The values go on for `MORE` pixels behind them, for whoever takes them in groups.
+    pub w: u64
+    /// The upper row of blocks scaled up across, what the lower one has more, and how much of that counts.
+    top: u64
+    change: u64
+    part: f32
+    /// Bytes from one layer to the next.
+    next: u64
+    /// Room for four bytes for each value, for whoever works on the row.
+    pub spare: u64
+}
+const MORE: u64 = 32
+
+@inline(always)
+fn get8(a: u64) -> simd<f32, 8> needs { std.Unsafe } { std.simd.f32x8.from_array(mvu.px.rd<[f32; 8]>(a)) }
+@inline(always)
+fn put8(a: u64, v: simd<f32, 8>) needs { std.Unsafe } { mvu.px.wr<[f32; 8]>(a, std.simd.f32x8.to_array(v)) }
+/// 8 values of a layer, from pixel `x` on.
+@inline(always) @overflow(wrap)
+pub fn Row.at8(r: Row, layer: u64, x: u64) -> simd<f32, 8> needs { std.Unsafe } {
+    let top = mvu.px.solid(r.top + layer * r.next)
+    let change = mvu.px.solid(r.change + layer * r.next)
+    std.simd.f32x8.fma(get8(change + 4 * x), std.simd.f32x8.splat(r.part), get8(top + 4 * x))
+}
+/// The same without the fractions, for layers with values from 0 to 65535.
+@inline(always) @overflow(wrap)
+pub fn Row.whole8(r: Row, layer: u64, x: u64) -> simd<i32, 8> needs { std.Unsafe } {
+    whole8(r.at8(layer, x))
+}
+/// Numbers from 0 to 2^23 without their fractions.
+@inline(always) @overflow(wrap)
+pub fn whole8(x: simd<f32, 8>) -> simd<i32, 8> {
+    // From 2^23 on the last bit of a float counts ones. That spares the checks of `to_i32`.
+    let v = std.simd.f32x8.to_array(x)
+    let o = [0i32; 8]
+    for i in 0u64..8u64 { o[i] = (std.f32.floor(v[i]) + 8388608.0).to_bits().to_i32() - 0x4B000000 }
+    std.simd.i32x8.from_array(o)
+}
+/// 32 of them as samples of an integer format.
+@inline(always)
+pub fn Row.whole32<T: mvu.px.Px + std.Copy>(r: Row, layer: u64, x: u64) -> [T; 32] needs { std.Unsafe } {
+    let v = [0i32; 32]
+    for k in 0u64..4u64 { std.simd.i32x8.store_slice(r.whole8(layer, x + 8 * k), mut v, 8 * k) }
+    let o = [mvu.px.Px.of_int<T>(0); 32]
+    for i in 0u64..32u64 { o[i] = mvu.px.Px.of_int<T>(v[i]) }
+    o
+}
+/// Writes a layer as bytes, and up to 31 more behind them.
+@overflow(wrap)
+pub fn Row.bytes(r: Row, layer: u64, to: u64) needs { std.Unsafe } { for i in 0..(r.w + 31) / 32 { mvu.px.wr<[u8; 32]>(to + 32 * i, r.whole32<u8>(layer, 32 * i)) } }
+
+/// The values that a row holds in each layer.
+@overflow(wrap)
+fn reach(across: Axis, w: i32) -> u64 { std.num.max(across.center(across.n), w).to_u64() + MORE }
+/// The bytes `each_row_at` works in: the rows of blocks above and below, their difference, the spare room and the weights.
+@overflow(wrap)
+fn room(layers: u64, across: Axis, w: i32) -> u64 { (3 * layers + 1) * reach(across, w) * 4 + (MAX_STEP + 8).to_u64() * 4 }
+
+/// Goes down `h` rows of `w` pixels. `values` holds `layers` layers of a value for every block; `half` is added to all, for
+/// whole numbers to be rounded.
+@inline @overflow(wrap)
+pub fn each_row(values: [f32], layers: u64, across: Axis, down: Axis, w: i32, h: i32, half: f32, go: Row -> ()) needs { std.Unsafe, mvu.vs.Libc } {
+    let rows = mvu.vs.Libc.malloc(room(layers, across, w))
+    defer mvu.vs.Libc.free(rows)
+    each_row_at(rows, values, layers, across, down, w, h, half, go)
+}
+@inline @overflow(wrap)
+fn each_row_at(rows: u64, values: [f32], layers: u64, across: Axis, down: Axis, w: i32, h: i32, half: f32, go: Row -> ()) needs { std.Unsafe }
+    requires across.fits() && down.fits() && values.len() == layers * (across.n * down.n).to_u64()
+{
+    let nx = across.n.to_u64()
+    let blocks = nx * down.n.to_u64()
+    let n = reach(across, w)
+    let next = 4 * n
+    let top = rows
+    let bottom = rows + layers * next
+    let change = bottom + layers * next
+    let spare = change + layers * next
+    let weights = spare + next
+    for j in 0..across.step { mvu.px.wr<f32>(weights + 4 * j.to_u64(), across.weight(j)) }
+    let have = -1i32
+    for y in 0..h {
+        let past = y - down.center(0)
+        let above = if past < 0 { 0 } else { std.num.min(past / down.step, down.n - 1) }
+        let below = std.num.min(above + 1, down.n - 1)
+        if above != have {
+            // The lower row becomes the upper one as we go down.
+            let t = top
+            top = bottom
+            bottom = t
+            for i in 0..layers {
+                let layer = values[i * blocks..(i + 1) * blocks]
+                if have < 0 { widen(top + i * next, n, layer[0..nx], across, weights, half) }
+                widen(bottom + i * next, n, layer[below.to_u64() * nx..(below.to_u64() + 1) * nx], across, weights, half)
+                for x in 0..n / 8 { put8(change + i * next + 32 * x, std.simd.f32x8.sub(get8(bottom + i * next + 32 * x), get8(top + i * next + 32 * x))) }
+            }
+            have = above
+        }
+        go(Row { y, w: w.to_u64(), top, change, part: if past < 0 { 0.0 } else { down.weight(y - down.center(above)) }, next, spare })
+    }
+}
+
+/// One row of blocks scaled up across to `n` pixels, plus `half`.
+@overflow(wrap)
+fn widen(to: u64, n: u64, values: [f32], a: Axis, weights: u64, half: f32) needs { std.Unsafe } {
+    let step = a.step.to_u64()
+    let first = a.center(0).to_u64()
+    let last = values.len() - 1
+    mvu.px.fill<f32>(to, first, values[0] + half)
+    for b in 0..last {
+        let at = to + 4 * (first + b * step)
+        let base = std.simd.f32x8.splat(values[b] + half)
+        let rise = std.simd.f32x8.splat(values[b + 1] - values[b])
+        for k in 0..(step + 7) / 8 { put8(at + 32 * k, std.simd.f32x8.fma(rise, get8(weights + 32 * k), base)) }
+    }
+    mvu.px.fill<f32>(to + 4 * (first + last * step), n - first - last * step, values[last] + half)
+}

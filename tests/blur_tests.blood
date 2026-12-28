@@ -1,0 +1,216 @@
+/// The kernels of `FlowBlur` against its formula as one would write it down, between fences, and their divisions for every
+/// number that can come up.
+namespace mvu.tests
+
+/// The mean of a pixel and of the samples that two vectors pass.
+fn plain_smear(p: mvu.pyramid.Plane, x: i32, y: i32, vectors: [[i64; 2]; 2], part: i64, prec: i64) -> f64 needs { std.Unsafe } {
+    let z = p.bytes.to_u64()
+    let pel = p.pel.to_i64()
+    let own = ((x + p.hpad).to_i64() * pel, (y + p.vpad).to_i64() * pel)
+    let sum = get(z, p.at + plain_place(p, own.0, own.1).to_u64(), 0)
+    let n = 1i64
+    for v in vectors {
+        let samples = std.num.max(std.i64.abs(v[0]), std.i64.abs(v[1])) * part / (256 * prec)
+        for k in 1..=samples { sum += get(z, p.at + plain_place(p, own.0 + floored(k * (v[0] * part / samples), 256), own.1 + floored(k * (v[1] * part / samples), 256)).to_u64(), 0) }
+        n += samples
+    }
+    if z == 4 { (sum / n.to_f64()).to_f32().to_f64() } else { (sum.to_i64() / n).to_f64() }
+}
+
+/// A desk between fences.
+fn Dice.desk(mut d: Dice, w: u64) -> mvu.blur.Desk needs { Pages } { mvu.blur.Desk.over(d.room(mvu.blur.Desk.size(w)), w) }
+
+test "every pixel is the mean of those that its vectors pass, and nothing is read outside of the plane" {
+    provide { std.Unsafe } { provide { Pages, mvu.vs.Libc } {
+        verify.property(.{ name: "smear", trials: 500 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            defer d.release()
+            let ratio = RATIOS[d.below(4)]
+            let l = d.scene(ratio)
+            let z = [1u64, 2, 4][d.below(3)]
+            // Any, the longest, or mostly the same; not always alike in both directions
+            let how = t.pick(4)
+            let fore = d.vectors(l, std.num.min(how, 2u64))
+            let back = d.vectors(l, if how == 3 { 1 } else { how })
+            let prec = [1i32, 1 + d.below(5).to_i32(), 1 + d.below(400).to_i32()][d.below(3)]
+            let s = mvu.blur.Shutter { part: [256i32, 64, d.below(257).to_i32()][d.below(3)], gap: 256 * prec }
+            let layers = mvu.flow.Layers.new(l)
+            layers.add_vectors(fore)
+            layers.add_vectors(back)
+            let planes = [d.pictured(l, (1, 1), z), d.pictured(l, ratio, z), d.pictured(l, ratio, z)]
+            let format = mvu.vs.Format { family: mvu.vs.YUV, sample: 0, bits: 8, bytes: 1, ssw: mvu.pyramid.log2(ratio.0), ssh: mvu.pyramid.log2(ratio.1), planes: if d.below(2) == 0 { 1 } else { 3 } }
+            let desk = d.desk(l.geo.real_w.to_u64())
+            let seen = mvu.flow.Seen { low: 0, right: 0, bottom: 0 }
+            let ways = [(dense(fore, (1, 1)), dense(back, (1, 1))), (dense(fore, ratio), dense(back, ratio))]
+            let good = true
+            layers.each_row(mvu.vs.Info { format, fps_num: 1, fps_den: 1, width: l.geo.real_w, height: l.geo.real_h, frames: 1 }) { p, r =>
+                let plane = planes[p.to_u64()]
+                let k = std.num.min(p, 1).to_u64()
+                if p < 2 { seen = mvu.blur.trace(plane, r, desk) }
+                // The formula takes its time, so not every row is looked at.
+                if r.y % 3 == 0 || r.y > l.geo.real_h - 3 {
+                    let to = d.room(r.w * z)
+                    mvu.blur.smear(z, plane, r.y, r.w, desk, seen, s, to)
+                    for x in 0..r.w.to_i32() { good = good && get(z, to, x.to_u64()) == plain_smear(plane, x, r.y, [ways[k].0.at(x, r.y), ways[k].1.at(x, r.y)], s.part.to_i64(), prec.to_i64()) }
+                }
+            }
+            good
+        }
+    } }
+}
+
+test "planes that take more than 32 bits to address are blurred, too" {
+    provide { std.Unsafe } { provide { Pages, mvu.vs.Libc } {
+        let d = Dice { state: 1 }
+        let v = d.vast()
+        let l = v.0
+        let p = v.1
+        let desk = d.desk(32)
+        let good = true
+        for part in [256i32, 77] {
+            let fore = d.vectors(l, 0)
+            let back = d.vectors(l, 1)
+            let layers = mvu.flow.Layers.new(l)
+            layers.add_vectors(fore)
+            layers.add_vectors(back)
+            let ways = (dense(fore, (1, 1)), dense(back, (1, 1)))
+            layers.each_row(l.gray()) { _p, r =>
+                let to = d.room(64)
+                mvu.blur.smear(2, p, r.y, 32, desk, mvu.blur.trace(p, r, desk), mvu.blur.Shutter { part, gap: 256 }, to)
+                for x in 0i32..32i32 { good = good && get(2, to, x.to_u64()) == plain_smear(p, x, r.y, [ways.0.at(x, r.y), ways.1.at(x, r.y)], part.to_i64(), 1) }
+            }
+        }
+        assert good
+        d.release()
+    } }
+}
+
+/// Whether `mvu.blur.ratio` is exact for a divisor and every number from 0 to 2^23. The quotient of floats never falls while the
+/// number grows, so it is enough to look where the result steps up: at the multiples of the divisor and right before them.
+@overflow(wrap)
+fn exact(by: i32) -> bool {
+    let end = 1i32 << 23
+    let wrong = mvu.blur.all(0)
+    let b = mvu.blur.all(by)
+    for run in 0..end / by / 8 + 1 {
+        // Past the end, once more the first
+        let q = std.simd.i32x8.from_array([1, 2, 3, 4, 5, 6, 7, 8]) + mvu.blur.all(8 * run)
+        q = std.simd.i32x8.select(q > mvu.blur.all(end / by), mvu.blur.all(0), q)
+        let a = q * b
+        wrong = wrong | (mvu.blur.ratio(a, b) ^ q) | (std.simd.i32x8.select(q == mvu.blur.all(0), q, mvu.blur.ratio(a - mvu.blur.all(1), b) + mvu.blur.all(1)) ^ q)
+    }
+    std.simd.boolx8.all(wrong == mvu.blur.all(0))
+}
+test "steps are divided exactly, whatever the vector, its share and the number of samples" {
+    // A vector of up to 32768 times 256, by up to 32768 samples, and by the gap between them
+    for n in 1i32..=32768i32 { assert exact(n) }
+    for prec in 1i32..=32769i32 { assert exact(256 * prec) }
+}
+
+test "eight pixels go the steps that divisions give, and never farther than their vectors" {
+    let ends = [-32768i32, -32767, -4096, -1, 0, 1, 255, 32767]
+    for part in [0i32, 1, 63, 64, 128, 255, 256] {
+        for prec in [1i32, 2, 3, 100, 32768, 32769] {
+            let s = mvu.blur.Shutter { part, gap: 256 * prec }
+            for across in [true, false] {
+                for run in -4096i32..4096i32 {
+                    let mv = [0i32; 8]
+                    for i in 0i32..8i32 { mv[i.to_u64()] = if across { packed(8 * run + i, ends[i.to_u64()]) } else { packed(ends[i.to_u64()], 8 * run + i) } }
+                    let got = s.steps8(std.simd.i32x8.from_array(mv))
+                    for i in 0i32..8i32 {
+                        let k = i.to_u64()
+                        let v = if across { (8 * run + i, ends[k]) } else { (ends[k], 8 * run + i) }
+                        let n = std.num.max(std.i32.abs(v.0), std.i32.abs(v.1)) * part / (256 * prec)
+                        let one = s.steps(mv[k])
+                        assert one.n == n && std.simd.i32x8.lane(got.n, k) == n
+                        if n > 0 {
+                            assert one.x == v.0 * part / n && one.y == v.1 * part / n
+                            assert std.simd.i32x8.lane(got.x, k) == one.x && std.simd.i32x8.lane(got.y, k) == one.y
+                            // The last sample is the farthest one.
+                            assert between_0_and(n * one.x >> 8, v.0) && between_0_and(n * one.y >> 8, v.1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+@overflow(wrap)
+fn packed(x: i32, y: i32) -> i32 { (x & 65535) | (y << 16) }
+fn between_0_and(x: i32, end: i32) -> bool { if end < 0 { x >= end && x <= 0 } else { x >= 0 && x <= end } }
+
+test "the mean of as many samples as are added up side by side is what a division gives, for every sum" {
+    provide { std.Unsafe } { provide { Pages, mvu.vs.Libc } {
+        for z in [1u64, 2] {
+            let d = Dice { state: 1 }
+            defer d.release()
+            // As above: where the result steps up, and right before
+            let w = 2 * top(z)
+            let desk = d.desk(w)
+            let to = d.room(w * z)
+            for n in 1i32..=mvu.blur.MOST {
+                mvu.px.fill<i32>(desk.counts, w, n)
+                for x in 0..w { mvu.px.wr<i32>(desk.sums + 4 * x, (x.to_i32() + 2) / 2 * n - 1 + x.to_i32() % 2) }
+                if z == 1 { mvu.blur.means<u8>(desk, w, to) } else { mvu.blur.means<u16>(desk, w, to) }
+                let wrong = 0u64
+                for x in 0..w { wrong = wrong | ((x + 1) / 2 ^ (if z == 1 { mvu.px.rd<u8>(to + x).to_u64() } else { mvu.px.rd<u16>(to + 2 * x).to_u64() })) }
+                assert wrong == 0
+            }
+        }
+    } }
+}
+
+test "a picture of negative zeros stays one, however many samples a pixel gets" {
+    provide { std.Unsafe } { provide { Pages, mvu.vs.Libc } {
+        let d = Dice { state: 1 }
+        defer d.release()
+        let p = d.pictured(small(), (1, 1), 4)
+        for row in 0..(p.full_h() * 4).to_u64() { mvu.px.fill<i32>(p.at + row * p.pitch, p.full_w().to_u64(), 1 << 31) }
+        let desk = d.desk(17)
+        let to = d.room(17 * 4)
+        // Eight pixels with different vectors, eight with the same, and one more
+        let seen = mvu.blur.trace(p, d.row(0, 17, 4) { _k, x => 32768.0 + std.num.min(x, 8u64).to_f32() }, desk)
+        mvu.blur.smear(4, p, 0, 17, desk, seen, mvu.blur.Shutter { part: 256, gap: 256 }, to)
+        for x in 0u64..17u64 { assert mvu.px.rd<i32>(to + 4 * x) == 1 << 31 }
+    } }
+}
+
+test "a path that leaves the plane, or a wrong share of one, runs into a contract before anything is read" {
+    let one = std.i32.black_box(1)
+    provide { std.r#test.TrapChild } { provide { std.Unsafe } { provide { Pages, mvu.vs.Libc } {
+        let d = Dice { state: 1 }
+        defer d.release()
+        let p = d.pictured(small(), (1, 1), 1)
+        let desk = d.desk(9)
+        let to = d.room(9)
+        let whole = mvu.blur.Shutter { part: 256, gap: 256 }
+        // Rows of one pixel, and of nine; first the vectors of one direction, then those of the other
+        for w in [1u64, 9] {
+            for side in [0u64, 2] {
+                let last = ((40 - w.to_i32()) * 2 + 1, 39i32)
+                for (x, y) in [(-16i32, -8i32), last] {
+                    mvu.blur.smear(1, p, 0, w, desk, mvu.blur.trace(p, d.paths(w, side, x, y), desk), whole, to)
+                    assert get(1, to, 0) == plain_smear(p, 0, 0, [[x.to_i64(), y.to_i64()], [0, 0]], 256, 1)
+                }
+                for (x, y) in [(-17i32, 0i32), (0, -9), (last.0 + 1, 0), (0, last.1 + 1), (-32768, 0), (0, 32767)] {
+                    let seen = mvu.blur.trace(p, d.paths(w, side, x, y), desk)
+                    stopped(|| { mvu.blur.smear(1, p, 0, w, desk, seen, whole, to) })
+                }
+            }
+        }
+        let seen = mvu.blur.trace(p, d.paths(9, 0, 1, 1), desk)
+        for s in [mvu.blur.Shutter { part: 257 * one, gap: 256 }, mvu.blur.Shutter { part: -one, gap: 256 }, mvu.blur.Shutter { part: 256, gap: 0 * one }] { stopped(|| { mvu.blur.smear(1, p, 0, 9, desk, seen, s, to) }) }
+    } } }
+}
+/// A row of `w` pixels with a vector in the two layers from `side` on, and none in the others.
+fn Dice.paths(mut d: Dice, w: u64, side: u64, x: i32, y: i32) -> mvu.enlarge.Row needs { std.Unsafe, Pages } { d.row(0, w, 4) { k, _x => 32768.0 + (if k == side { x } else { if k == side + 1 { y } else { 0 } }).to_f32() } }
+
+test "every shutter that the filter lets through is one that the kernel takes" {
+    // The contracts of both are what is tested here.
+    for step in 0i32..=20000i32 {
+        let s = mvu.blur.Shutter.new(step.to_f32() / 100.0, 1 + step)
+        assert s.part == step * 256 / 20000 || s.part == (step * 256 - 1) / 20000
+        assert s.gap == 256 * std.num.min(1 + step, 32769i32)
+    }
+    assert mvu.blur.Shutter.new(200.0, 2147483647).gap == 256 * 32769
+}

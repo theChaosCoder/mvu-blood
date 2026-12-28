@@ -257,9 +257,6 @@ test "formulas for many pixels at once agree with those for one" {
     } }
 }
 
-/// The largest whole number up to `a` / `b`.
-fn floored(a: i32, b: i32) -> i32 { (a - (a % b + b) % b) / b }
-
 test "vectors lead where plain divisions say" {
     for pel in [1i32, 2, 4] {
         for bytes in [1i32, 2, 4] {
@@ -271,8 +268,8 @@ test "vectors lead where plain divisions say" {
                 for (x, y) in [(0i32, 0i32), (2, 4), (6, 2), (64, 32)] {
                     for vx in -70i32..=70i32 {
                         for vy in -70i32..=70i32 {
-                            assert v.target(x, y, vx, vy) == plain_target(p, first, floored(x * pel + vx, r.0), floored(y * pel + vy, r.1))
-                            assert p.reach(first + x.to_u64(), mvu.pyramid.log2(pel), vx, vy) == plain_target(p, first + x.to_u64(), vx, vy)
+                            assert v.target(x, y, vx, vy) == plain_target(p, first, floored((x * pel + vx).to_i64(), r.0.to_i64()), floored((y * pel + vy).to_i64(), r.1.to_i64()))
+                            assert p.reach(first + x.to_u64(), mvu.pyramid.log2(pel), vx, vy) == plain_target(p, first + x.to_u64(), vx.to_i64(), vy.to_i64())
                         }
                     }
                 }
@@ -281,10 +278,11 @@ test "vectors lead where plain divisions say" {
     }
 }
 /// The place `x`, `y` sub-pixels from `from`.
-fn plain_target(p: mvu.pyramid.Plane, from: u64, x: i32, y: i32) -> u64 {
-    let whole = (floored(x, p.pel), floored(y, p.pel))
-    let part = (y - whole.1 * p.pel) * p.pel + x - whole.0 * p.pel
-    (from.to_i64() + part.to_i64() * p.sub.to_i64() + whole.1.to_i64() * p.pitch.to_i64() + (whole.0 * p.bytes).to_i64()).to_u64()
+fn plain_target(p: mvu.pyramid.Plane, from: u64, x: i64, y: i64) -> u64 {
+    let pel = p.pel.to_i64()
+    let whole = (floored(x, pel), floored(y, pel))
+    let part = (y - whole.1 * pel) * pel + x - whole.0 * pel
+    (from.to_i64() + part * p.sub.to_i64() + whole.1 * p.pitch.to_i64() + whole.0 * p.bytes.to_i64()).to_u64()
 }
 
 test "a level has half the size of the one below, and needs no more than its padding" {

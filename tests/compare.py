@@ -110,6 +110,52 @@ def rename(node, a, b):
     return node.std.ModifyFrame(node, move)
 
 
+def altered(vectors, **props):
+    """The same clip with other analysis properties. A function gets the frame's properties, without their prefix."""
+    prefix = "MVUtensilsAnalysis"
+    def change(n, f):
+        g = f.copy()
+        old = {k[len(prefix):]: x for k, x in f.props.items() if k.startswith(prefix)}
+        for k, x in props.items():
+            if not callable(x): g.props[prefix + k] = x
+            elif k in old: g.props[prefix + k] = x(old)
+        return g
+    return keep(vectors.std.ModifyFrame(vectors, change))
+
+
+def strewn(vectors, seed=5):
+    """The same clip with vectors anywhere between the farthest that lead a block to the edges of the padded plane."""
+    rng = np.random.default_rng(seed)
+    def move(n, f):
+        p = {k[len("MVUtensilsAnalysis"):]: x for k, x in f.props.items() if k.startswith("MVUtensilsAnalysis")}
+        if "Vectors" not in p: return f
+        def axis(size, pad, blk, overlap, count):
+            at = pad + (blk - overlap) * np.arange(count)
+            return -at * p["Pel"], (size + 2 * pad - at - blk) * p["Pel"]
+        x0, x1 = (np.tile(a, p["NBlkY"]) for a in axis(p["Width"], p["HPad"], p["BlkSizeX"], p["OverlapX"], p["NBlkX"]))
+        y0, y1 = (np.repeat(a, p["NBlkX"]) for a in axis(p["Height"], p["VPad"], p["BlkSizeY"], p["OverlapY"], p["NBlkY"]))
+        # Many right at an edge, some short, the others anywhere
+        def pick(low, high):
+            kind = rng.integers(0, 5, len(low))
+            return np.select([kind == 0, kind == 1, kind == 2], [low, high - 1, np.clip(rng.integers(-9, 10, len(low)), low, high - 1)], rng.integers(low, high))
+        g = f.copy()
+        g.props["MVUtensilsAnalysisVectors"] = [int(x & 0xFFFFFFFF | y << 32) for x, y in zip(pick(x0, x1), pick(y0, y1))]
+        return g
+    return keep(vectors.std.ModifyFrame(vectors, move))
+
+
+def any_bits(node, seed=6):
+    """The same float clip with samples of any bit pattern."""
+    rng = np.random.default_rng(seed)
+    def fill(n, f):
+        g = f.copy()
+        for p in range(g.format.num_planes):
+            a = np.asarray(g[p])
+            np.copyto(a, np.frombuffer(rng.bytes(a.size * 4), np.float32).reshape(a.shape))
+        return g
+    return keep(node.std.ModifyFrame(node, fill))
+
+
 class Report:
     def __init__(self, tol):
         self.tol, self.cases, self.bad, self.worst = tol, 0, 0, 0.0
@@ -168,7 +214,8 @@ class Report:
             try:
                 c = make()
                 clips = c if isinstance(c, list) else [c]
-                return [c.get_frame(i) for c in clips for i in (frames if frames is not None else range(c.num_frames))]
+                infos = [f"{c.num_frames} frames of {c.width}x{c.height} {c.format.name} at {c.fps}" for c in clips]
+                return infos + [c.get_frame(i) for c in clips for i in (frames if frames is not None else range(c.num_frames)) if i < c.num_frames]
             except vs.Error as e:
                 return str(e)
         a, b = run(make_a), run(make_b)
@@ -176,11 +223,25 @@ class Report:
             r = None if a == b else f"{a if isinstance(a, str) else 'works'} | {b if isinstance(b, str) else 'works'}"
         else:
             r = f"{len(a)} against {len(b)} frames" if len(a) != len(b) else None
-            for i, (x, y) in enumerate(zip(a, b)):
-                r = r or self.frames(f"frame {i}", x, y)
+            infos = sum(isinstance(x, str) for x in a)
+            for i, (x, y) in enumerate(zip(a, b), -infos):
+                r = r or (self.frames(f"frame {i}", x, y) if i >= 0 else None if x == y else f"{x} against {y}")
         if r:
             self.bad += 1
             if self.bad <= 25: print(f"DIFF {name}: {r}", flush=True)
+
+
+    def refused(self, name, make, why):
+        """The port alone must refuse this. The original would read whatever lies behind its planes."""
+        self.cases += 1
+        try:
+            make().get_frame(0)
+            got = "works"
+        except vs.Error as e:
+            got = str(e)
+        if why not in got:
+            self.bad += 1
+            print(f"DIFF {name}: {got}", flush=True)
 
 
 def test_super(t, A, B, fmt):
@@ -424,6 +485,249 @@ def test_scdetection(t, A, B, fmt):
     both("errors short", change=lambda s, v: v[:3])
     both("errors source", change=lambda s, v: src)
     both("errors super", change=lambda s, v: s)
+
+
+def test_flow(t, A, B, fmt):
+    src = source(fmt, *even(fmt), 5)
+    def both(name, sup={}, first={}, clip=None, of=src, over=lambda s, v: {}, **kw):
+        s = keep(A.Super(of, **{"blksize": 8, "overlap": 4, "pad": 16, **sup}))
+        v = keep(A.Analyse(s, **first))
+        args = {"clip": clip or of, "super": s, "vectors": v, "thscd1": 5000, **kw, **over(s, v)}
+        t.case(f"{fmt} Flow {name} {sup} {first} {kw}", *(lambda X=X: X.Flow(**args) for X in (A, B)))
+    for (blk, ov), pel in itertools.product(GRIDS + ((128, 0),), (1, 2, 4)):
+        sup = dict(blksize=blk, overlap=ov, pel=pel)
+        both("grid", sup)
+        both("strewn", sup, over=lambda s, v: dict(vectors=strewn(v)))
+        both("strewn", sup, over=lambda s, v: dict(vectors=strewn(v, 7)), time=62.5)
+    for pel, time, delta in itertools.product((1, 2, 4), (0, 0.2, 33.3, 50, 99.7, 100), (-1, 2)):
+        both("time", dict(pel=pel), dict(delta=delta), time=time)
+    for w, h in ((4, 4), (16, 16), (8, 70), (66, 20), (34, 66), (130, 72), (200, 134)):
+        for blk, ov in ((4, 2), (16, 0), (64, 32)):
+            if blk <= min(w, h): both("size", dict(blksize=blk, overlap=ov), of=source(fmt, w, h, 3), over=lambda s, v: dict(vectors=strewn(v)))
+    for pad in ([4, 8], [32, 2], 2):
+        both("pad", dict(pad=pad), over=lambda s, v: dict(vectors=strewn(v)))
+    for kw in (dict(), dict(thscd1=0), dict(thscd1=300), dict(thscd1=300, thscd2=20.5), dict(thscd2=0), dict(thscd2=100), dict(time=-1), dict(time=100.1), dict(time=float("nan")),
+               dict(time=float("inf")), dict(time=[1, 2]), dict(thscd1=-1), dict(thscd1=16321), dict(thscd2=101), dict(thscd2=-1), dict(prefix="Other")):
+        both("option", **kw)
+    both("prefix", dict(prefix="Other"), dict(prefix="Other"), prefix="Other")
+    both("scene change", of=keep(source(fmt, 64, 48, 3) + source(fmt, 64, 48, 3, seed=9)), thscd1=400)
+    both("luma", first=dict(chroma=False))
+    both("satd", first=dict(satd=True))
+    for delta in (-5, 4, 5, 9): both("far", first=dict(delta=delta))
+    both("other clip", clip=src.std.FlipVertical())
+    both("longer clips", over=lambda s, v: dict(clip=src[:3]))
+    if fmt.endswith("S"):
+        for pel in (1, 2): both("wild", over=lambda s, v: dict(super=keep(A.Super(any_bits(src), blksize=8, overlap=4, pad=16, pel=pel)), vectors=strewn(keep(A.Analyse(A.Super(src, blksize=8, overlap=4, pad=16, pel=pel))))))
+    both("errors clip", clip=src.resize.Point(64, 64))
+    both("errors format", clip=src.std.ShufflePlanes(0, vs.GRAY) if "GRAY" not in fmt else src.resize.Point(format=vs.GRAY12))
+    both("errors super", over=lambda s, v: dict(super=src))
+    both("errors other super", over=lambda s, v: dict(super=A.Super(src, blksize=8, overlap=4, pad=16, pel=1)))
+    both("errors spliced super", over=lambda s, v: dict(super=s[:2] + A.Super(src, blksize=8, overlap=4, pad=16, pel=1)[2:]))
+    both("errors spliced vectors", over=lambda s, v: dict(vectors=v[:2] + A.Analyse(s, overlap=0)[2:]))
+    both("errors missing vectors", over=lambda s, v: dict(vectors=v[:2] + s[2:]))
+    both("errors vectors", over=lambda s, v: dict(vectors=s))
+    both("errors short super", over=lambda s, v: dict(super=s[:3]))
+    both("errors short", over=lambda s, v: dict(vectors=v[:3]))
+    for props in (dict(DeltaFrame=0), dict(DeltaFrame=2**31 - 1), dict(DeltaFrame=-2**31), dict(Levels=9), dict(NBlkX=0), dict(OverlapX=3), dict(Pel=1),
+                  dict(BlkSizeX=256, BlkSizeY=256, OverlapX=0, OverlapY=0)):
+        both(f"altered {props}", over=lambda s, v: dict(vectors=altered(v, **props)))
+    s = keep(A.Super(src, blksize=8, overlap=4, pad=16))
+    fewer = {k: lambda p, k=k: p[k][:p["NBlkX"] * (p["NBlkY"] - 3)] for k in ("Vectors", "SAD")}
+    t.refused(f"{fmt} Flow with too few blocks", lambda: B.Flow(src, s, altered(A.Analyse(s), **fewer, NBlkY=lambda p: p["NBlkY"] - 3)), "the blocks of the vector clip don't cover the picture")
+
+
+def test_flowblur(t, A, B, fmt):
+    src = source(fmt, *even(fmt), 5)
+    def both(name, sup={}, delta=1, first={}, clip=None, of=src, over=lambda s, v: {}, **kw):
+        s = keep(A.Super(of, **{"blksize": 8, "overlap": 4, "pad": 16, **sup}))
+        v = [keep(A.Analyse(s, delta=d, **first)) for d in (delta, -delta)]
+        args = {"clip": clip or of, "super": s, "vectors": v, "thscd1": 5000, **kw, **over(s, v)}
+        t.case(f"{fmt} FlowBlur {name} {sup} {delta} {first} {kw}", *(lambda X=X: X.FlowBlur(**args) for X in (A, B)))
+    far = lambda s, v: dict(vectors=[strewn(v[0]), strewn(v[1], 7)])
+    for (blk, ov), pel in itertools.product(GRIDS + ((128, 0),), (1, 2, 4)):
+        sup = dict(blksize=blk, overlap=ov, pel=pel)
+        both("grid", sup)
+        both("strewn", sup, over=far, blur=200)
+        both("strewn", sup, over=far, blur=61.7, prec=3)
+    for pel, blur, prec in itertools.product((1, 2, 4), (0, 0.78, 0.79, 25, 50, 133.3, 199.9, 200), (1, 2, 5)):
+        both("blur", dict(pel=pel), 2 - prec % 2, blur=blur, prec=prec)
+    for w, h in ((4, 4), (16, 16), (8, 70), (66, 20), (34, 66), (130, 72), (200, 134)):
+        for blk, ov in ((4, 2), (16, 0), (64, 32)):
+            if blk <= min(w, h): both("size", dict(blksize=blk, overlap=ov), of=source(fmt, w, h, 3), over=far, blur=100)
+    for pad in ([4, 8], [32, 2], 2):
+        both("pad", dict(pad=pad), over=far, blur=200)
+    for kw in (dict(), dict(prec=100), dict(prec=1000), dict(prec=2**23), dict(prec=2**31 - 1), dict(prec=2**40), dict(prec=0), dict(prec=-1), dict(blur=-1), dict(blur=200.1), dict(blur=1e300),
+               dict(blur=-1e-30), dict(blur=float("nan")), dict(blur=float("inf")), dict(blur=[1, 2]), dict(blur=-1, prec=0), dict(thscd1=0), dict(thscd1=300), dict(thscd1=300, thscd2=20.5),
+               dict(thscd2=0), dict(thscd2=100), dict(thscd1=-1), dict(thscd1=16321), dict(thscd2=101), dict(thscd2=-1), dict(prefix="Other")):
+        both("option", **kw)
+    both("prefix", dict(prefix="Other"), first=dict(prefix="Other"), prefix="Other")
+    both("scene change", of=keep(source(fmt, 64, 48, 3) + source(fmt, 64, 48, 3, seed=9)), thscd1=400)
+    both("scene change", of=keep(source(fmt, 64, 48, 3) + source(fmt, 64, 48, 3, seed=9)), delta=2, thscd1=400)
+    both("luma", first=dict(chroma=False))
+    both("satd", first=dict(satd=True))
+    for delta in (2, 3, 5, 9): both("far", delta=delta)
+    both("other clip", clip=src.std.FlipVertical().std.SetFrameProps(Mark=7))
+    both("longer clips", over=lambda s, v: dict(clip=src[:3]))
+    # Thousands of samples for a pixel, more than are added up side by side
+    wide = source(fmt, 640, 64, 3)
+    for pel in (1, 4):
+        both("long", dict(blksize=16, overlap=8, pel=pel), of=wide, over=far, blur=200)
+        both("long", dict(blksize=16, overlap=8, pel=pel), of=wide, over=far, blur=40, prec=2)
+    if fmt.endswith("S"):
+        rough = lambda pel: keep(A.Super(any_bits(src), blksize=8, overlap=4, pad=16, pel=pel))
+        for pel, blur in itertools.product((1, 2), (50, 200)):
+            both("wild", dict(pel=pel), over=lambda s, v: dict(super=rough(pel)), blur=blur)
+            both("wild", dict(pel=pel), over=lambda s, v: {**far(s, v), "super": rough(pel)}, blur=blur)
+    both("errors clip", clip=src.resize.Point(64, 64))
+    both("errors format", clip=src.std.ShufflePlanes(0, vs.GRAY) if "GRAY" not in fmt else src.resize.Point(format=vs.GRAY12))
+    both("errors super", over=lambda s, v: dict(super=src))
+    both("errors other super", over=lambda s, v: dict(super=A.Super(src, blksize=8, overlap=4, pad=16, pel=1)))
+    both("errors spliced super", over=lambda s, v: dict(super=s[:2] + A.Super(src, blksize=8, overlap=4, pad=16, pel=1)[2:]))
+    for i in (0, 1):
+        def one(s, v, x): return dict(vectors=[x if k == i else v[k] for k in (0, 1)])
+        both(f"errors spliced vectors {i}", over=lambda s, v: one(s, v, v[i][:2] + A.Analyse(s, delta=1 - 2 * i, overlap=0)[2:]))
+        both(f"errors missing vectors {i}", over=lambda s, v: one(s, v, v[i][:2] + s[2:]))
+        both(f"errors other vectors {i}", over=lambda s, v: one(s, v, A.Analyse(s, delta=1 - 2 * i, overlap=0)))
+        both(f"errors delta {i}", over=lambda s, v: one(s, v, A.Analyse(s, delta=2 - 4 * i)))
+        both(f"errors no vectors {i}", over=lambda s, v: one(s, v, s))
+        both(f"errors short {i}", over=lambda s, v: one(s, v, v[i][:3]))
+        for props in (dict(DeltaFrame=0), dict(DeltaFrame=2**31 - 1), dict(DeltaFrame=-2**31), dict(Levels=9), dict(NBlkX=0), dict(OverlapX=3), dict(Pel=1)):
+            both(f"altered {i} {props}", over=lambda s, v: one(s, v, altered(v[i], **props)))
+    both("errors swapped", over=lambda s, v: dict(vectors=v[::-1]))
+    both("errors few", over=lambda s, v: dict(vectors=v[:1]))
+    both("errors many", over=lambda s, v: dict(vectors=v + v[:1]))
+    both("errors short super", over=lambda s, v: dict(super=s[:3]))
+    both("altered both", over=lambda s, v: dict(vectors=[altered(x, DeltaFrame=0) for x in v]))
+    s = keep(A.Super(src, blksize=8, overlap=4, pad=16))
+    fewer = {k: lambda p, k=k: p[k][:p["NBlkX"] * (p["NBlkY"] - 3)] for k in ("Vectors", "SAD")}
+    t.refused(f"{fmt} FlowBlur with too few blocks", lambda: B.FlowBlur(src, s, [altered(A.Analyse(s, delta=d), **fewer, NBlkY=lambda p: p["NBlkY"] - 3) for d in (1, -1)]),
+              "the blocks of the vector clip don't cover the picture")
+
+def between(t, A, B, fmt, f, src):
+    """A function that compares `f`, which draws between two frames, for one set of arguments."""
+    def both(name, sup={}, first={}, clip=None, of=src, over=lambda s, v: {}, frames=None, **kw):
+        s = keep(A.Super(of, **{"blksize": 8, "overlap": 4, "pad": 16, **sup}))
+        d = first.get("delta", 1)
+        v = [keep(A.Analyse(s, **{**first, "delta": x})) for x in (d, -d)]
+        args = {"clip": clip or of, "super": s, "vectors": v, "thscd1": 5000, **kw, **over(s, v)}
+        t.case(f"{fmt} {f} {name} {sup} {first} {kw}", *(lambda X=X: getattr(X, f)(**args) for X in (A, B)), frames=frames)
+    return both
+
+
+def test_flowinter(t, A, B, fmt):
+    src = source(fmt, *even(fmt), 5)
+    both = between(t, A, B, fmt, "FlowInter", src)
+    far = lambda s, v: dict(vectors=[strewn(v[0], 11), strewn(v[1], 12)])
+    for (blk, ov), pel in itertools.product(GRIDS + ((128, 0),), (1, 2, 4)):
+        sup = dict(blksize=blk, overlap=ov, pel=pel)
+        both("grid", sup)
+        both("strewn", sup, over=far)
+        both("strewn", sup, over=far, time=71.3, ml=8)
+    for pel, time, delta in itertools.product((1, 2, 4), (0, 0.2, 0.4, 33.3, 50, 99.7, 100), (1, 2)):
+        both("time", dict(pel=pel), dict(delta=delta), time=time, ml=30)
+    # The original works in tiles of 64 pixels and the port in parts of 256. Some of these leave a narrow one at the end.
+    for w, h in ((4, 4), (16, 16), (8, 70), (66, 20), (70, 66), (130, 72), (200, 134), (260, 34), (512, 32), (590, 66)):
+        for blk, ov in ((4, 2), (16, 0), (64, 32)):
+            if blk <= min(w, h): both("size", dict(blksize=blk, overlap=ov), of=source(fmt, w, h, 4), over=far, ml=10)
+    for pad in ([4, 8], [32, 2], 2):
+        both("pad", dict(pad=pad), over=far)
+    for ml, time in itertools.product((1e-44, 1e-30, 0.5, 4, 20, 3000, 1e38), (25, 80)):
+        both("ml", ml=ml, time=time)
+        both("ml", over=far, ml=ml, time=time)
+    for kw in (dict(), dict(thscd1=0), dict(thscd1=300), dict(thscd1=300, thscd2=20.5), dict(thscd1=0, thscd2=100), dict(thscd1=16320)):
+        for blend in (False, True, 7): both("cut", blend=blend, time=40, **kw)
+    for kw in (dict(time=-1), dict(time=100.1), dict(time=100.000001), dict(time=100.00001), dict(time=-1e-50), dict(time=float("nan")), dict(time=float("inf")), dict(time=[1, 2]),
+               dict(ml=0), dict(ml=-1), dict(ml=float("nan")), dict(ml=float("inf")), dict(ml=1e39), dict(ml=1e-50), dict(ml=-1, time=101),
+               dict(thscd1=-1), dict(thscd1=16321), dict(thscd2=101), dict(thscd2=-1), dict(prefix="Other")):
+        both("errors", **kw)
+    between_more(t, A, B, fmt, "FlowInter", src, dict(ml=10))
+
+
+def test_flowfps(t, A, B, fmt):
+    src = source(fmt, *even(fmt), 6)
+    both = between(t, A, B, fmt, "FlowFPS", src)
+    far = lambda s, v: dict(vectors=[strewn(v[0], 11), strewn(v[1], 12)])
+    # The source has 24 frames per second.
+    rates = [dict(num=n, den=d) for n, d in ((24, 1), (48, 1), (60, 1), (60000, 1001), (24000, 1001), (1, 1), (100, 7), (12, 1), (36, 1), (0, 1), (25, 0), (0, 0), (250, 10), (24 * 256, 1), (24 * 512, 2))]
+    for kw in [dict(), dict(num=50), dict(den=2)] + rates:
+        both("rate", frames=None if kw.get("num", 0) < 1000 or "den" in kw and kw["den"] > 1000 else [*range(40), *range(1230, 1290)], **kw)
+    for rate, kw in itertools.product(((25, 1), (30000, 1001), (1001, 1000), (10**9 + 7, 10**9 + 9)), (dict(num=50), dict(num=0), dict(num=24000, den=1001), dict(num=77, den=2))):
+        both(f"from {rate}", of=src.std.AssumeFPS(fpsnum=rate[0], fpsden=rate[1]), frames=[*range(12), 1000], **kw)
+    for delta, extramask, blend, num in itertools.product((1, 2, 3), (0, 1, 2**40), (0, 1), (60, 96)):
+        both("options", first=dict(delta=delta), extramask=extramask, blend=blend, num=num, ml=30)
+    for pel, extramask in itertools.product((1, 2, 4), (0, 1)):
+        for blk, ov in ((4, 2), (8, 0), ([16, 8], [8, 4]), (32, 16)):
+            sup = dict(pel=pel, blksize=blk, overlap=ov)
+            both("grid", sup, extramask=extramask, num=60)
+            both("strewn", sup, over=far, extramask=extramask, num=60, ml=10)
+    for kw in (dict(thscd1=0), dict(thscd1=300), dict(thscd1=300, thscd2=20.5), dict(thscd1=0, thscd2=100)):
+        for blend in (False, True): both("cut", blend=blend, num=40, **kw)
+    for kw in (dict(ml=0), dict(ml=float("nan")), dict(ml=1e39), dict(num=-1), dict(den=-1), dict(num=0, den=-1), dict(num=1, den=1000), dict(num=[1, 2]), dict(time=1),
+               dict(thscd1=-1), dict(thscd2=101), dict(prefix="Other")):
+        both("errors", **kw)
+    # As many frames as 32 bits can count, and more: then the number is cut.
+    for num in (2**31, 2**34 - 1, 2**36 + 48): both("many", num=num, frames=[0, 1, 2**20 + 1, 2**28 + 2**19 + 7])
+    for kw in (dict(), dict(num=-1)): both("errors rate", of=keep(src.std.BlankClip(fpsnum=0, fpsden=1)), **kw)
+    between_more(t, A, B, fmt, "FlowFPS", src, dict(num=60, ml=10))
+    # Where 64 bits are too few, the original crashes or makes clips of a wrong length.
+    s = keep(A.Super(src, blksize=8, overlap=4, pad=16))
+    v = [A.Analyse(s, delta=d) for d in (1, -1)]
+    for of, kw in ((2**32, dict(num=1, den=2**32)), (2**62 + 1, dict(num=0)), (24, dict(num=2**62 + 1))):
+        t.refused(f"{fmt} FlowFPS from {of} to {kw}", lambda: B.FlowFPS(src.std.AssumeFPS(fpsnum=of, fpsden=1), s, v, **kw), "the numbers of the frame rates are too large")
+
+
+def between_more(t, A, B, fmt, f, src, kw):
+    """What concerns the clips, and is the same for `FlowInter` and `FlowFPS`."""
+    both = between(t, A, B, fmt, f, src)
+    far = lambda s, v: dict(vectors=[strewn(v[0], 11), strewn(v[1], 12)])
+    both("prefix", dict(prefix="Other"), dict(prefix="Other"), prefix="Other", **kw)
+    both("scene change", of=keep(source(fmt, 64, 48, 3) + source(fmt, 64, 48, 3, seed=9)), **{**kw, "thscd1": 400})
+    both("luma", first=dict(chroma=False), **kw)
+    # From a delta of 2^31 - 5 on, the original's frame numbers overflow.
+    for delta in (4, 5, 9, 2**31 - 6): both("far", first=dict(delta=delta), **kw)
+    both("other clip", clip=src.std.FlipVertical().std.SetFrameProps(mark=5), **kw)
+    both("longer clips", over=lambda s, v: dict(clip=src[:3]), **kw)
+    # Vectors that some frames lack: both ways have to be there, for the pixels as for what helps where they are covered
+    for lack in itertools.product((0, 1), range(5)):
+        def without(s, v):
+            v = list(v)
+            i, n = lack
+            bare = v[i].std.RemoveFrameProps(["MVUtensilsAnalysisVectors", "MVUtensilsAnalysisSAD"])
+            v[i] = core.std.Splice([bare[k] if k == n else v[i][k] for k in range(v[i].num_frames)])
+            return dict(vectors=v)
+        both(f"without vectors {lack}", over=without, **kw)
+    if fmt.endswith("S"):
+        rough = lambda pel: lambda s, v: dict(clip=any_bits(src, 7), super=keep(A.Super(any_bits(src), blksize=8, overlap=4, pad=16, pel=pel)))
+        for pel in (1, 2): both("wild", dict(pel=pel), over=lambda s, v: {**rough(pel)(s, v), **far(s, v)}, **kw)
+        both("wild blend", over=rough(2), **{**kw, "thscd1": 0})
+    both("errors clip", clip=src.resize.Point(64, 64), **kw)
+    both("errors format", clip=src.std.ShufflePlanes(0, vs.GRAY) if "GRAY" not in fmt else src.resize.Point(format=vs.GRAY12), **kw)
+    both("errors super", over=lambda s, v: dict(super=src), **kw)
+    other = lambda: A.Super(src, blksize=8, overlap=4, pad=16, pel=1)
+    both("errors other super", over=lambda s, v: dict(super=other()), **kw)
+    n = src.num_frames
+    # Each clip in turn is another from some frame on. Which error comes first is part of the behaviour.
+    for cut in range(1, n):
+        both(f"errors spliced super {cut}", over=lambda s, v: dict(super=s[:cut] + other()[cut:]), **kw)
+        for i in (0, 1):
+            def spliced(s, v, w):
+                v = list(v)
+                v[i] = v[i][:cut] + w(s)[cut:]
+                return v
+            both(f"errors spliced vectors {i} {cut}", over=lambda s, v: dict(vectors=spliced(s, v, lambda s: A.Analyse(s, overlap=0, delta=1 - 2 * i))), **kw)
+            both(f"errors spliced all {i} {cut}", over=lambda s, v: dict(super=s[:cut] + other()[cut:], vectors=spliced(s, v, lambda s: A.Analyse(s, overlap=0, delta=1 - 2 * i))), **kw)
+            both(f"errors wrong vectors {i} {cut}", over=lambda s, v: dict(vectors=spliced(s, v, lambda s: altered(A.Analyse(s, delta=1 - 2 * i), Vectors=lambda p: [2**30] * len(p["Vectors"])))), **kw)
+    for name, pick in dict(swapped=lambda s, v: v[::-1], one=lambda s, v: v[:1], three=lambda s, v: v + v[:1], twice=lambda s, v: [v[0], v[0]], forward=lambda s, v: [v[1], v[1]],
+                           plain=lambda s, v: [s, s], source=lambda s, v: [src, src], short=lambda s, v: [v[0], v[1][:3]], shorter=lambda s, v: [v[0][:3], v[1]],
+                           apart=lambda s, v: [v[0], A.Analyse(s, delta=-2)], grids=lambda s, v: [v[0], A.Analyse(s, delta=-1, overlap=0)]).items():
+        both(f"errors vectors {name}", over=lambda s, v: dict(vectors=pick(s, v)), **kw)
+    both("errors short super", over=lambda s, v: dict(super=s[:3]), **kw)
+    for props in (dict(DeltaFrame=0), dict(DeltaFrame=-2**31), dict(Levels=9), dict(NBlkX=0), dict(OverlapX=3), dict(Pel=1), dict(BlkSizeX=256, BlkSizeY=256, OverlapX=0, OverlapY=0)):
+        both(f"altered {props}", over=lambda s, v: dict(vectors=[altered(x, **props) for x in v]), **kw)
+        both(f"altered one {props}", over=lambda s, v: dict(vectors=[v[0], altered(v[1], **props)]), **kw)
+    s = keep(A.Super(src, blksize=8, overlap=4, pad=16))
+    fewer = {k: lambda p, k=k: p[k][:p["NBlkX"] * (p["NBlkY"] - 3)] for k in ("Vectors", "SAD")}
+    t.refused(f"{fmt} {f} with too few blocks", lambda: getattr(B, f)(src, s, [altered(A.Analyse(s, delta=d), **fewer, NBlkY=lambda p: p["NBlkY"] - 3) for d in (1, -1)]), "the blocks of the vector clip don't cover the picture")
 
 
 def test_harsh(t, A, B, fmt):

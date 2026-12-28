@@ -34,7 +34,11 @@ pub const LENGTH_MASK: u64 = 31
 pub const SAD_MASK: u64 = 32
 pub const OCCLUSION_MASK: u64 = 33
 pub const SCDETECTION: u64 = 34
-const FILTERS: u64 = 35
+pub const FLOW: u64 = 35
+pub const FLOW_BLUR: u64 = 36
+pub const FLOW_INTER: u64 = 37
+pub const FLOW_FPS: u64 = 38
+const FILTERS: u64 = 39
 
 /// A filter's name and its signature in VapourSynth's notation.
 pub struct Entry {
@@ -58,6 +62,10 @@ pub fn entry(id: u64) -> Entry {
         SAD_MASK => Entry { name: "SADMask", args: mvu.mask.ARGS, ret: one }
         OCCLUSION_MASK => Entry { name: "OcclusionMask", args: mvu.mask.ARGS, ret: one }
         SCDETECTION => Entry { name: "SCDetection", args: mvu.scdetection.ARGS, ret: one }
+        FLOW => Entry { name: "Flow", args: mvu.flow.ARGS, ret: one }
+        FLOW_BLUR => Entry { name: "FlowBlur", args: mvu.blur.ARGS, ret: one }
+        FLOW_INTER => Entry { name: "FlowInter", args: mvu.flowinter.ARGS, ret: one }
+        FLOW_FPS => Entry { name: "FlowFPS", args: mvu.flowfps.ARGS, ret: one }
         _ => Entry { name: "Degrain${id - DEGRAIN}", args: mvu.degrain.ARGS, ret: one }
     }
 }
@@ -70,6 +78,10 @@ fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, Callbacks } fails { mvu.vs
         COMPENSATE => mvu.compensate.make(mut m)?
         LENGTH_MASK | SAD_MASK | OCCLUSION_MASK => mvu.mask.make(mut m)?
         SCDETECTION => mvu.scdetection.make(mut m)?
+        FLOW => mvu.flow.make(mut m)?
+        FLOW_BLUR => mvu.blur.make(mut m)?
+        FLOW_INTER => mvu.flowinter.make(mut m)?
+        FLOW_FPS => mvu.flowfps.make(mut m)?
         _ => mvu.degrain.make(mut m)?
     }
 }
@@ -82,6 +94,10 @@ fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
         COMPENSATE => mvu.compensate.frame(c)?
         LENGTH_MASK | SAD_MASK | OCCLUSION_MASK => mvu.mask.frame(c)?
         SCDETECTION => mvu.scdetection.frame(c)?
+        FLOW => mvu.flow.frame(c)?
+        FLOW_BLUR => mvu.blur.frame(c)?
+        FLOW_INTER => mvu.flowinter.frame(c)?
+        FLOW_FPS => mvu.flowfps.frame(c)?
         _ => mvu.degrain.frame(c)?
     }
 }

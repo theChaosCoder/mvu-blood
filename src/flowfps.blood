@@ -1,0 +1,89 @@
+/// `FlowFPS`: another frame rate, with pictures drawn where the clip has no frame.
+namespace mvu.flowfps
+
+pub const ARGS: str = "clip:vnode;super:vnode;vectors:vnode[];num:int:opt;den:int:opt;extramask:int:opt;ml:float:opt;blend:int:opt;thscd1:int:opt;thscd2:float:opt;prefix:data:opt;"
+
+@derive(Copy)
+struct Spec {
+    recipe: mvu.between.Recipe
+    pace: Pace
+    /// The new frame rate.
+    rate: (i64, i64)
+}
+
+pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
+    let recipe = m.recipe(m.args.flag("extramask", true))?
+    let vi = recipe.from.vi
+    let old = (vi.fps_num, vi.fps_den)
+    mvu.filter.check(old.0 != 0 && old.1 != 0, "input clip must have known framerate")?
+    let num = m.args.long("num") ?? 25
+    let den = m.args.long("den") ?? 1
+    mvu.filter.check(num >= 0 && den >= 0, "num and den must not be negative")?
+    // Twice the old rate if there is no new one.
+    let rate = if num != 0 && den != 0 { lowest(num, den) } else { lowest(times(old.0, 2)?, old.1) }
+    let pace = pace_of(old, rate)?
+    vi.fps_num = rate.0
+    vi.fps_den = rate.1
+    vi.frames = pace.frames(vi.frames)?
+    m.finish<Spec>(Spec { recipe, pace, rate }, vi)
+}
+
+/// Where the new frames lie among the old ones: frame `n` at `n * num / den`.
+@derive(Copy)
+struct Pace {
+    num: i64
+    den: i64
+}
+fn pace_of(old: (i64, i64), new: (i64, i64)) -> Pace fails { mvu.vs.Bad } {
+    // Shortened crosswise before they are multiplied, the numbers stay as small as they can be.
+    let a = lowest(old.0, new.0)
+    let b = lowest(new.1, old.1)
+    Pace { num: times(a.0, b.0)?, den: times(a.1, b.1)? }
+}
+/// How many new frames there are for `n` old ones. As in the original the number is cut to 32 bits.
+fn Pace.frames(p: Pace, n: i32) -> i32 fails { mvu.vs.Bad } { (times(n.to_i64(), p.den)? / p.num).to_i32() }
+/// The old frame that new frame `n` follows, and how far it is from that one to the next, in 256ths.
+fn Pace.at(p: Pace, n: i32) -> (i32, i32)
+    ensures { r => r.0 >= 0 && r.1 >= 0 && r.1 <= 256 }
+{
+    let left = n.to_i64() * p.num / p.den
+    // The original has this in doubles, which now and then round to another 256th than whole numbers would.
+    (left.to_i32(), ((n.to_f64() * p.num.to_f64() / p.den.to_f64() - left.to_f64()) * 256.0 + 0.5).to_i32())
+}
+
+/// The same fraction with the smallest numbers.
+fn lowest(num: i64, den: i64) -> (i64, i64) {
+    let a = num
+    let b = den
+    while b != 0 {
+        let rest = a % b
+        a = b
+        b = rest
+    }
+    (num / a, den / a)
+}
+/// A product of two such numbers. Where it passes 64 bits, the original goes on with what is left of it, or crashes.
+fn times(a: i64, b: i64) -> i64 fails { mvu.vs.Bad } { std.i64.checked_mul(a, b) catch { std.Overflow {} => fail mvu.vs.Bad { why: "the numbers of the frame rates are too large" } } }
+
+pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let v = c.vs
+    let s = c.spec<Spec>()
+    let r = s.recipe
+    let (n, time) = s.pace.at(c.n)
+    // The vectors may lead several frames ahead.
+    if r.ahead() > 1 { time = time / r.ahead() }
+    // Where the new frame lies on an old one, that is taken.
+    let whole = time == 0 || time == 256
+    let at = if time == 0 { n } else { r.second(n).0 }
+    if !c.ready {
+        if whole { c.request(at, r.from.clip) } else { r.request(c, n) }
+        return 0
+    }
+    let src = if whole { c.fetch(at, r.from.clip) } else { r.picture(c, n, time)? }
+    defer v.free_frame(src)
+    let dst = v.copy_frame(src)
+    let props = v.props_mut(dst)
+    props.set_int("_DurationNum", s.rate.1)
+    props.set_int("_DurationDen", s.rate.0)
+    dst
+}

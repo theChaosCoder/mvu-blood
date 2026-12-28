@@ -1,12 +1,12 @@
 # mvutensils in Blood
 
 A port of [mvutensils](https://github.com/myrsloik/mvutensils) v11, the motion vector filters for
-[VapourSynth](https://www.vapoursynth.com), from C++ to [Blood](https://github.com/anomalyco/blood). The Flow and Depan
+[VapourSynth](https://www.vapoursynth.com), from C++ to [Blood](https://github.com/anomalyco/blood). The Depan
 filters are not part of it.
 
 | Ported | Left out |
 |---|---|
-| `Super`, `Analyse`, `AnalyseMany`, `Recalculate` | `Flow`, `FlowInter`, `FlowFPS`, `FlowBlur` |
+| `Super`, `Analyse`, `AnalyseMany`, `Recalculate`, `Flow`, `FlowBlur` | `FlowInter`, `FlowFPS` |
 | `Degrain`, `Degrain1` … `Degrain25`, `Compensate` | `DepanEstimate`, `DepanAnalyse`, `DepanStabilise`, `DepanCompensate` |
 | `VectorLengthMask`, `SADMask`, `OcclusionMask`, `SCDetection` | |
 
@@ -39,6 +39,8 @@ For 8 to 16 bits the results are the same bit for bit, and so are the error mess
 - `Super` replaces the planes of an earlier `Super` instead of storing its own behind them.
 - The vertical sub-pel filter stays within planes of fewer than 6 rows.
 - `Degrain` does not copy planes that it does not process.
+- `Flow` and `FlowBlur` refuse vector clips whose blocks do not cover the picture. None of `Analyse` or `Recalculate` is like
+  that.
 - An unreadable vector clip is reported as a vector clip, not as a super clip.
 - Float SATD adds its coefficients in another order. The last digits differ, and a few blocks may settle on another vector.
   All other float results were equal in the tests.
@@ -49,10 +51,10 @@ Oddities of the original are kept. [UPSTREAM-FINDINGS.md](UPSTREAM-FINDINGS.md) 
 
 ```sh
 blood check && blood lint && blood test --release
-tests/run.sh $PWD/build/mvub.so super,analyse,recalculate,degrain,compensate,masks,scdetection,harsh
+tests/run.sh $PWD/build/mvub.so super,analyse,recalculate,degrain,compensate,masks,scdetection,flow,flowblur,harsh
 ```
 
-- `tests/compare.py` runs both plugins side by side, about 1300 cases in each of ten formats, and compares every pixel,
+- `tests/compare.py` runs both plugins side by side, about 1800 cases in each of ten formats, and compares every pixel,
   property and error message. It needs Python with VapourSynth, numpy and the original (`pip install vapoursynth-mvutensils`).
 - `blood test` does not know the original. It checks the vector kernels against plain formulas on random blocks, and
   properties that must hold in any case: the weights of overlapping blocks add up at every pixel, those of `Degrain` to 256,
@@ -105,6 +107,10 @@ that LLVM 19 turns into it. Another version of LLVM may not, which would show on
 | `block.blood`, `search.blood` | SAD and SATD, the block search |
 | `analyse.blood`, `recalculate.blood` | the filters around the search |
 | `mosaic.blood` | laying overlapping blocks into a plane |
+| `enlarge.blood` | scaling values of blocks up to pixels |
+| `flow.blood` | a vector for every pixel, what the flow filters share, and `Flow` |
+| `between.blood` | blending a picture between two others |
+| `blur.blood` | `FlowBlur`: the mean along two vectors |
 | `degrain.blood`, `compensate.blood`, `mask.blood`, `scdetection.blood` | the filters that use vectors |
 
 ## License

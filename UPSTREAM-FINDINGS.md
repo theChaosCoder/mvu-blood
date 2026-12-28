@@ -1,7 +1,7 @@
 # Findings in mvutensils
 
 Bugs, logic errors and oddities noticed in [mvutensils](https://github.com/myrsloik/mvutensils) v11 (commit `d7e0c54`)
-while porting it. The Flow and Depan filters were not looked at.
+while porting it. The Depan filters were not looked at.
 
 Everything marked *shown* can be repeated with the original plugin alone:
 
@@ -104,6 +104,38 @@ held before, so it differs from call to call. No block lies on such a level, and
 
 *The port fills these planes with 0.*
 
+### 20. The Flow filters trust the number of blocks (shown for `Flow`)
+
+`Flow.cpp:204`, `FlowBlur.cpp:331`, `FlowInter.cpp:335`, `FlowFPS.cpp:385`
+
+A pixel beyond the outer blocks takes the vector of the nearest one. `ValidateVectors` makes sure that no vector leads its own
+block out of the padded plane, and that holds for all pixels as long as the blocks cover the picture. Nothing checks that
+they do. A clip whose properties name one row of blocks, all with the longest vector allowed, makes `Flow` read a thousand
+rows behind the plane: in a picture of value 100 everywhere, ten rows came out with something else. Every clip of `Analyse`
+and `Recalculate` covers the picture, so it takes one that is made up.
+
+*The port refuses such clips.*
+
+## Overflows
+
+### 24. `FlowFPS` multiplies frame rates without a check (shown)
+
+`FlowFPS.cpp:408` and `:410`. `muldivRational` multiplies the old rate by the new one in 64 bits. From 2^32 frames per second to one
+frame in 2^32 seconds the product is 0, the division by it ends the process with `SIGFPE`. In `:410` the number of new frames is
+then cut to 32 bits: a clip of 100 frames at `fps=1` with `num=42949673` has 4 frames instead of 4294967300, and with
+`num=2147483648` the message is "The VSVideoInfo structure passed by FlowFPS is invalid". The same message appears where no
+frame is left, as with five frames and `num=1, den=1000`.
+
+*The port refuses rates whose product does not fit in 64 bits. It cuts the number of frames like the original.*
+
+### 25. `FlowInter` and `FlowFPS` add the delta without a check (shown for `FlowInter`)
+
+`FlowInter.cpp:74`, `:86`, `:93`, `:232`, `FlowFPS.cpp:92`, `:136`. `Analyse` takes any `delta` up to 2^31 - 1. `n + off` then turns
+negative from frame 1 on and passes the test `n + off < numFrames`. With frames of 50, 100 and 150 and `delta=1000`, all beyond the
+end, the last frame stands in for the missing one: 100, 125, 150. With `delta=2147483647` it is the first: 100, 75, 100.
+
+*The port treats all deltas that lead beyond the end alike.*
+
 ## Missing checks
 
 ### 7. `SCDetection` takes any clip for `vectors` (shown)
@@ -177,3 +209,40 @@ converts that to an integer, which is undefined in C++. It came out as 0 here.
 `MotionBlockPyramid.cpp:462` multiplies `mvlambda` by the square of `lsad / max(lsad + sad / 2, 1)` and converts the result to
 64 bits. With a negative `lsad` the divisor is 1, and from about `lsad=-96000000` on, with `mvlambda=1000`, the result does not
 fit, which is undefined in C++. The port takes the largest number instead, so vectors may differ there.
+
+### 21. The share of a vector is rounded in three ways (shown)
+
+For a `time` below 100 `Compensate` rounds it toward zero (`Compensate.cpp:164`), `Flow` to the nearest (`FlowShared.h:301`), and
+`FlowInter` and `FlowFPS` down (`FlowShared.h:184`). Down is a drift: both directions are rounded the same way, so with `pel=1`
+and an odd motion the picture between two frames lies half a pixel too far left or up, whichever way things move. With
+`pel=2` it is a quarter.
+
+### 22. `FlowInter` rounds floats differently at the right edge (shown)
+
+`FlowShared_AVX2.cpp:175` hands tiles of fewer than 8 columns to the plain code, which the compiler contracts to other fused
+multiplications than the vector code has. So the last digit of the last 1 to 7 columns depends on whether the width modulo 64
+is below 8.
+
+*The port does the same.*
+
+### 23. `FlowBlur` reaches farther left and up than right and down (shown)
+
+`FlowBlur.cpp:113`, `:125`
+
+The distances of the samples along a vector are cut off with `>> 8`, which rounds them down. With `pel=1` and the default `blur`
+a motion of 5 pixels makes them 1.25 long: that is 1 pixel to the right, but 2 to the left, whichever way things move. On
+average every sample but the pixel's own is taken half a sub-pel step too far left and up, so what is blurred moves right
+and down.
+
+### 26. `FlowInter` with `time=0` is not the frame itself (shown)
+
+`FlowInter.cpp:109`, `MotionBlockPyramid.cpp:1946`. The masks of covered pixels keep a width of one or two blocks however small `time`
+is, and where they are not 0 the other frame is mixed in. Between a frame of 50 and one of 200 the picture at `time=0` goes up to
+139. The same holds for `time=100`, and for the times close to them. `FlowFPS` hands on the frame itself where a new one falls on
+it, so around such frames covered pixels jump.
+
+### 27. `FlowInter` asks for a frame it does not need (read)
+
+`FlowInter.cpp:86` requests the second frame of `clip` even with `blend=False`, which never reads it. `FlowFPS.cpp` has the check.
+
+*The port asks for it only to blend.*

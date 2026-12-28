@@ -2,6 +2,7 @@
 
 The numbers are those of the document. Usage: findings.py [--port mvub.so] [numbers]; with --port the port is looked at instead.
 """
+import subprocess
 import sys
 import numpy as np
 import vapoursynth as vs
@@ -215,8 +216,99 @@ def n19():
         del junk, f
     print("    20 calls on the same clip gave", len(seen), "different planes")
 
+def n20():
+    "Flow takes vector clips whose blocks don't cover the picture, and reads outside of its planes"
+    c = core.std.BlankClip(width=1920, height=1080, format=vs.GRAY8, length=2, color=100)
+    s = X.Super(c, blksize=8, overlap=0, pel=1)
+    def one_row(n, f):
+        g = f.copy()
+        far = g.props[P + "AnalysisHeight"] + g.props[P + "AnalysisVPad"] - 9
+        g.props[P + "AnalysisNBlkY"] = 1
+        if P + "AnalysisSAD" in g.props:
+            g.props[P + "AnalysisVectors"], g.props[P + "AnalysisSAD"] = [far << 32] * g.props[P + "AnalysisNBlkX"], [0] * g.props[P + "AnalysisNBlkX"]
+        return g
+    v = X.Analyse(s)
+    v = v.std.ModifyFrame(v, one_row)
+    if error(lambda: X.Flow(c, s, v)) != "accepted": return print("   ", error(lambda: X.Flow(c, s, v)))
+    print("    rows with something else in a picture that is 100 everywhere:", int((luma(X.Flow(c, s, v)) != 100).any(1).sum()))
 
-if __name__ == "__main__":
+
+def n21():
+    "The share of a vector is rounded in three ways"
+    ramp = np.tile(np.arange(64, 192, 2, dtype=np.uint8), (64, 1))
+    c = clip([ramp] * 3)
+    s = X.Super(c, blksize=8, overlap=0, pel=1)
+    for x in (-1, 1):
+        v = [with_vectors(X.Analyse(s, delta=d), lambda bx, by, x=x * d: (x, 0)) for d in (1, -1)]
+        r = [(int(luma(f, 1)[32, 32]) - 128) / 2 for f in (X.Compensate(c, s, v[0], time=50), X.Flow(c, s, v[0], time=50), X.FlowInter(c, s, v, time=50))]
+        print(f"    half of a backward vector of {x:2d}: Compensate {r[0]:+} pixels, Flow {r[1]:+}; FlowInter, half way between two frames, {r[2]:+}")
+
+
+def n22():
+    "FlowInter rounds floats in other places where the last tile has fewer than 8 columns"
+    rows = np.random.default_rng(1).random((3, 64, 72), np.float32)
+    out = []
+    for w in (70, 72):
+        c = clip([r[:, :w].copy() for r in rows], vs.GRAYS)
+        s = X.Super(c, blksize=8, overlap=0, pel=1)
+        v = [with_vectors(X.Analyse(s, delta=d), lambda bx, by: (0, (bx * 3 + by * 2) % 5 - 2)) for d in (1, -1)]
+        # Without forward vectors on the first frame it is blended without those of the neighbouring frames.
+        v[1] = X.Analyse(s, delta=-1)[:1] + v[1][1:]
+        out.append(luma(X.FlowInter(c, s, v, ml=5), 0)[:, :70])
+    differ = (out[0] != out[1]).any(0)
+    print("    columns that differ between a picture 70 and one 72 pixels wide:", np.flatnonzero(differ).tolist(), "by up to", float(np.abs(out[0] - out[1]).max()))
+
+
+def n23():
+    "FlowBlur reaches farther left and up than right and down"
+    line = np.zeros((64, 64), np.uint8)
+    line[:, 32] = 255
+    c = clip([line] * 3)
+    s = X.Super(c, blksize=8, overlap=0, pel=1)
+    for x in (-5, 5):
+        v = [with_vectors(X.Analyse(s, delta=d), lambda bx, by, x=x * d: (x, 0)) for d in (1, -1)]
+        print(f"    motion of {x:2d} pixels: samples at", [32 - int(i) for i in np.flatnonzero(luma(X.FlowBlur(c, s, v), 1)[32])[::-1]])
+
+
+def still(fps):
+    c = core.std.BlankClip(width=64, height=64, format=vs.GRAY8, length=100, fpsnum=fps, fpsden=1)
+    s = X.Super(c, blksize=8, overlap=0)
+    return c, s, [X.Analyse(s, delta=d) for d in (1, -1)]
+
+
+def huge_rates(): print(error(lambda: X.FlowFPS(*still(2**32), num=1, den=2**32)))
+
+
+def n24():
+    "FlowFPS: rates whose products pass 64 bits end the process, or give another number of frames"
+    # In a process of its own, for it may not survive this.
+    r = subprocess.run([sys.executable, __file__, *(["--port", port] if port else []), "--huge-rates"], capture_output=True, text=True)
+    print("    2^32 frames per second to 2^-32:", r.stdout.strip() or f"the process ends with signal {-r.returncode}")
+    for num in (42949672, 42949673, 2**31):
+        try: r = f"{X.FlowFPS(*still(1), num=num).num_frames} frames"
+        except vs.Error as e: r = f"error: {e}"
+        print(f"    100 frames at 1 per second to {num} per second, {100 * num} frames: {r}")
+
+
+def n25():
+    "FlowInter: with a huge delta the number of the second frame overflows"
+    c = clip([np.full((64, 64), x, np.uint8) for x in (50, 100, 150)])
+    s = X.Super(c, blksize=8, overlap=0)
+    for delta in (1000, 2**31 - 1):
+        v = [X.Analyse(s, delta=d) for d in (delta, -delta)]
+        print(f"    frames of 50, 100 and 150, each half blended with the last one, delta={delta}:", [int(luma(X.FlowInter(c, s, v), n)[0, 0]) for n in range(3)])
+
+
+def n26():
+    "FlowInter with time=0 is not the frame itself where something is covered"
+    c = clip([np.full((64, 64), x, np.uint8) for x in (50, 200)])
+    s = X.Super(c, blksize=8, overlap=0, pel=1)
+    v = [with_vectors(X.Analyse(s, delta=d), lambda x, y: (6 if x < 4 else 0, 0)) for d in (1, -1)]
+    for t in (0, 100): print(f"    from a frame of 50 to one of 200: time={t} gives values from", *(f(luma(X.FlowInter(c, s, v, time=t, thscd1=16320), 0)) for f in (np.min, np.max)))
+
+
+if "--huge-rates" in sys.argv: huge_rates()
+elif __name__ == "__main__":
     tests = {int(k[1:]): v for k, v in list(globals().items()) if k[0] == "n" and k[1:].isdigit()}
     for n in [int(a) for a in sys.argv[1:]] or sorted(tests):
         print(f"{n}. {tests[n].__doc__}")

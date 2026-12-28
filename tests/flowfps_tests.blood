@@ -1,0 +1,72 @@
+/// Frame rates in whole numbers, against the formulas of `FlowFPS`.
+namespace mvu.tests
+
+/// The frame rates of video, and twice and half of them.
+const RATES: [(i64, i64); 16] = [(12, 1), (15, 1), (24000, 1001), (24, 1), (25, 1), (30000, 1001), (30, 1), (48000, 1001), (48, 1), (50, 1), (60000, 1001), (60, 1), (100, 1), (120000, 1001), (120, 1), (144, 1)]
+
+/// The old frame that a new one follows, and how many 256ths of the way to the next it lies, rounded to the nearest.
+fn plain_at(p: mvu.flowfps.Pace, n: i64) -> (i64, i64) { (n * p.num / p.den, (n * p.num % p.den * 512 + p.den) / (2 * p.den)) }
+
+test "every new frame lies where whole numbers put it, for the first three hours at all usual rates" {
+    for old in RATES {
+        for new in RATES {
+            let p = mvu.flowfps.pace_of(old, new) catch { mvu.vs.Bad { why } => {
+                assert why == ""
+                return
+            } }
+            assert p.num * old.1 * new.0 == p.den * old.0 * new.1
+            let wrong = 0i64
+            for n in 0i32..260000i32 {
+                let got = p.at(n)
+                let want = plain_at(p, n.to_i64())
+                wrong = wrong | (got.0.to_i64() ^ want.0) | (got.1.to_i64() ^ want.1)
+            }
+            assert wrong == 0
+        }
+    }
+}
+
+test "at other rates, too, as long as a double can tell the difference, and never by more than one 256th" {
+    verify.property(.{ name: "pace", trials: 200000 }) { mut t =>
+        let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+        let most = 1u64 << (1 + d.below(40))
+        let p = mvu.flowfps.Pace { num: 1 + d.below(most).to_i64(), den: 1 + d.below(most).to_i64() }
+        // As many frames as a clip can have
+        let n = d.below(std.num.min(1u64 << (1 + d.below(31)), (2147483647 * std.num.min(p.den, 1i64 << 31) / p.num).to_u64() + 1))
+        let got = p.at(n.to_i32())
+        let want = plain_at(p, n.to_i64())
+        let off = std.num.max(got.1.to_i64() - want.1, want.1 - got.1.to_i64())
+        // Whole numbers would round differently from a double only where the fraction is closer to a half than its last digit.
+        got.0.to_i64() == want.0 && (off == 0 || (off == 1 && n.to_i64() * p.num >= 1i64 << 44))
+    }
+}
+
+test "the new clip ends with the last frame that begins before the old one does" {
+    verify.property(.{ name: "frames", trials: 100000 }) { mut t =>
+        let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+        let most = 1u64 << (1 + d.below(20))
+        let p = mvu.flowfps.Pace { num: 1 + d.below(most).to_i64(), den: 1 + d.below(most).to_i64() }
+        let old = 1 + d.below(1u64 << (1 + d.below(20)))
+        let n = p.frames(old.to_i32()) catch { mvu.vs.Bad { why: _why } => return false }
+        if old.to_i64() * p.den / p.num > 2147483647 { return true }
+        n.to_i64() * p.num <= old.to_i64() * p.den && (n.to_i64() + 1) * p.num > old.to_i64() * p.den && (n == 0 || p.at(n - 1).0.to_i64() < old.to_i64())
+    }
+}
+
+test "rates whose numbers would not fit are refused, those that shorten to small ones are not" {
+    let big = 1i64 << 40
+    assert refused_pace((big, 1), (1, big))
+    assert refused_pace((1, big), (big, 1))
+    let p = mvu.flowfps.pace_of((big, 3), (big, 7)) catch { mvu.vs.Bad { why: _why } => mvu.flowfps.Pace { num: 0, den: 0 } }
+    assert p.num == 7 && p.den == 3
+    assert !refused_frames(mvu.flowfps.Pace { num: 1, den: 1 << 32 }, 2147483647)
+    assert refused_frames(mvu.flowfps.Pace { num: 1, den: (1 << 32) + 3 }, 2147483647)
+}
+fn refused_pace(old: (i64, i64), new: (i64, i64)) -> bool {
+    let _ = mvu.flowfps.pace_of(old, new) catch { mvu.vs.Bad { why: _why } => return true }
+    false
+}
+fn refused_frames(p: mvu.flowfps.Pace, n: i32) -> bool {
+    let _ = p.frames(n) catch { mvu.vs.Bad { why: _why } => return true }
+    false
+}

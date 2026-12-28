@@ -1,0 +1,314 @@
+/// Blending between two frames against the formulas as the original writes them down, and as one would.
+namespace mvu.tests
+
+/// The original's shift for integers, by 8 bits: up where `half` is 256, and down where it is 0.
+fn shifted(x: i64, half: i64) -> i64 { floored(x + half, 256) }
+
+/// `plain` and `median` for one pixel. `x` holds the samples in the order of `Rows`.
+fn plain_between(all: bool, x: [i64; 4], f: i64, b: i64, t: i64) -> i64 {
+    let fore = if all { shifted(x[0] * (256 - f) + shifted(f * (x[1] * (256 - b) + b * x[2]), 256), 256) } else { shifted(within(x[3], x[0], x[1]) * f + x[0] * (256 - f), 256) }
+    let back = if all { shifted(x[1] * (256 - b) + shifted(b * (x[0] * (256 - f) + f * x[3]), 256), 256) } else { shifted(within(x[2], x[0], x[1]) * b + x[1] * (256 - b), 256) }
+    shifted(fore * (256 - t) + back * t, 0) - 1
+}
+/// `x`, moved between `a` and `b`
+fn within(x: i64, a: i64, b: i64) -> i64 { std.num.clamp(x, std.num.min(a, b), std.num.max(a, b)) }
+/// The same without any rounding.
+fn exact_between(all: bool, x: [f64; 4], f: f64, b: f64, t: f64) -> f64 {
+    let low = std.f64.min(x[0], x[1])
+    let high = std.f64.max(x[0], x[1])
+    let fore = if all { x[1] * (1.0 - b) + b * x[2] } else { std.f64.max(low, std.f64.min(high, x[3])) }
+    let back = if all { x[0] * (1.0 - f) + f * x[3] } else { std.f64.max(low, std.f64.min(high, x[2])) }
+    (x[0] * (1.0 - f) + f * fore) * (1.0 - t) + (x[1] * (1.0 - b) + b * back) * t
+}
+
+/// Rows of their own rooms: four of `n` samples and two of `n` masks.
+fn Dice.rows(mut d: Dice, z: u64, n: u64, how: u64) -> mvu.between.Rows needs { std.Unsafe, Pages } {
+    mvu.between.Rows { fore: d.plane(z, n, how), back: d.plane(z, n, how), fore2: d.plane(z, n, how), back2: d.plane(z, n, how), fore_mask: d.plane(1, n, how), back_mask: d.plane(1, n, d.below(3)) }
+}
+fn between_row(all: bool, z: u64, to: u64, n: u64, s: mvu.between.Rows, t: i32) needs { std.Unsafe } { if all { mvu.between.plain(z, to, n, s, t) } else { mvu.between.median(z, to, n, s, t) } }
+/// Whether every sample of a row is what the formula gives.
+fn blended(all: bool, z: u64, to: u64, n: u64, s: mvu.between.Rows, t: i32) -> bool needs { std.Unsafe } {
+    let good = true
+    for i in 0..n {
+        let x = [get(z, s.fore, i), get(z, s.back, i), get(z, s.fore2, i), get(z, s.back2, i)]
+        let f = get(1, s.fore_mask, i)
+        let b = get(1, s.back_mask, i)
+        if z == 4 { good = good && near(get(z, to, i), exact_between(all, x, f / 256.0, b / 256.0, t.to_f64() / 256.0), 0.000001) } else {
+            good = good && get(z, to, i).to_i64() == plain_between(all, [x[0].to_i64(), x[1].to_i64(), x[2].to_i64(), x[3].to_i64()], f.to_i64(), b.to_i64(), t.to_i64())
+        }
+    }
+    good
+}
+
+test "pixels between two frames follow the original's formulas" {
+    provide { std.Unsafe } { provide { Pages } {
+        verify.property(.{ name: "between", trials: 3000 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            defer d.release()
+            let z = [1u64, 2, 4][t.pick(3)]
+            let n = 1 + d.below(200)
+            let time = [0i32, 256, 128, d.below(257).to_i32()][t.pick(4)]
+            let s = d.rows(z, n, t.pick(3))
+            let to = d.room(n * z)
+            let good = true
+            for all in [true, false] {
+                between_row(all, z, to, n, s, time)
+                good = good && blended(all, z, to, n, s, time)
+            }
+            good
+        }
+    } }
+}
+
+test "no sum of them overflows" {
+    // A sum of products is largest and smallest where every factor is at one of its ends. Between the ends lie those where
+    // a sign or a carry could go wrong.
+    provide { std.Unsafe } { provide { Pages } {
+        for z in [1u64, 2] {
+            let ends = edges_of(z)
+            let masks = edges_of(1)
+            let d = Dice { state: 1 }
+            defer d.release()
+            let n = 6u64 * 6 * 6 * 6 * 6 * 6
+            let s = d.rows(z, n, 2)
+            for i in 0..n {
+                put(z, s.fore, i, ends[i % 6])
+                put(z, s.back, i, ends[i / 6 % 6])
+                put(z, s.fore2, i, ends[i / 36 % 6])
+                put(z, s.back2, i, ends[i / 216 % 6])
+                put(1, s.fore_mask, i, masks[i / 1296 % 6])
+                put(1, s.back_mask, i, masks[i / 7776])
+            }
+            let to = d.room(n * z)
+            for t in [0i32, 1, 127, 128, 129, 255, 256] {
+                for all in [true, false] {
+                    between_row(all, z, to, n, s, t)
+                    assert blended(all, z, to, n, s, t)
+                }
+            }
+        }
+    } }
+}
+fn edges_of(z: u64) -> [u64; 6] { [0, 1, top(z) / 2, top(z) / 2 + 1, top(z) - 1, top(z)] }
+
+test "a share of a number is what a division gives, for all of them" {
+    let wrong = 0u16
+    for m in 0u32..256u32 { for x in 0u32..65536u32 { wrong = wrong | (mvu.between.share8(m.to_u8(), x.to_u16()) ^ (m * x / 256).to_u16()) } }
+    assert wrong == 0
+}
+
+test "frames fade into each other as a division gives it, for all pairs of bytes at all times" {
+    provide { std.Unsafe } { provide { Pages } {
+        for z in [1u64, 2] {
+            let d = Dice { state: 1 }
+            defer d.release()
+            let n = 65536u64
+            let a = d.room(n * z)
+            let b = d.room(n * z)
+            let to = d.room(n * z)
+            // Of the pairs of 16-bit samples there are too many: all of the first with random ones and the ends.
+            for i in 0..n {
+                put(z, a, i, if z == 1 { i % 256 } else { i })
+                put(z, b, i, if z == 1 { i / 256 } else { [0u64, 65535, 32768, d.below(65536)][d.below(4)] })
+            }
+            for t in 0i32..=256i32 {
+                mvu.between.blend(z, to, n, a, b, t)
+                let wrong = 0i64
+                for i in 0..n { wrong = wrong | (get(z, to, i).to_i64() ^ (get(z, a, i).to_i64() * (256 - t).to_i64() + get(z, b, i).to_i64() * t.to_i64()) / 256) }
+                assert wrong == 0
+            }
+        }
+    } }
+}
+
+/// A recipe of which nothing counts but the clip's length and how far the vectors lead.
+fn recipe(frames: i32, ahead: i32) -> mvu.between.Recipe {
+    let l = mvu.field.Layout { geo: mvu.pyramid.Geometry {}, grid: mvu.pyramid.Grid {}, nx: 1, ny: 1, delta: -ahead }
+    let vi = mvu.vs.Info { format: mvu.vs.Format { family: mvu.vs.GRAY, sample: 0, bits: 8, bytes: 1, ssw: 0, ssh: 0, planes: 1 }, fps_num: 1, fps_den: 1, width: 8, height: 8, frames }
+    mvu.between.Recipe { from: mvu.flow.Source { clip: 0, super: 0, vi, geo: l.geo, vectors: [0, 0], layout: l, cut: mvu.field.Cut { sad: 0, blocks: 0.0 } }, norm: 1.0, blend: true, more: true }
+}
+test "the second frame lies as far ahead as the vectors lead, or is the last one" {
+    let top = std.i32.MAX
+    for frames in [1i32, 2, 5, 70, top - 1, top] {
+        for ahead in [0i32, 1, 2, 4, 5, 69, 70, 71, top - 2, top - 1, top] {
+            let r = recipe(frames, ahead)
+            assert r.ahead() == ahead
+            for i in 0i32..70i32 {
+                for n in [i, frames - 1 - i] {
+                    if n >= 0 && n < frames {
+                        let to = n.to_i64() + ahead.to_i64()
+                        let got = r.second(n)
+                        assert got.1 == (to < frames.to_i64()) && got.0.to_i64() == std.num.min(to, frames.to_i64() - 1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How much each block is covered, in one direction after the other. Two neighbours whose vectors run into each other by `d`
+/// steps of 1 / pel pixels cover blocks around them, the more the larger `d` is.
+fn plain_cover(f: mvu.field.Field, norm: f32, part: i32) -> Vec<f32> {
+    let l = f.layout
+    let out: Vec<f32> = []
+    for by in 0..l.ny {
+        for bx in 0..l.nx {
+            let most = 0.0f32
+            for i in 0..l.nx - 1 { if within_reach(l.delta > 0, i, f.at(i, by).x - f.at(i + 1, by).x, part, l.step_x() * l.geo.pel, bx) { most = std.f32.max(most, darkness(f.at(i, by).x - f.at(i + 1, by).x, l.step_x() * l.geo.pel, norm)) } }
+            for i in 0..l.ny - 1 { if within_reach(l.delta > 0, i, f.at(bx, i).y - f.at(bx, i + 1).y, part, l.step_y() * l.geo.pel, by) { most = std.f32.max(most, darkness(f.at(bx, i).y - f.at(bx, i + 1).y, l.step_y() * l.geo.pel, norm)) } }
+            out.push(most)
+        }
+    }
+    out
+}
+fn darkness(d: i32, units: i32, norm: f32) -> f32 { std.f32.trunc(std.f32.min(255.0 * d.to_f32() * (80.0 * norm / units.to_f32()), 255.0)) }
+/// Whether blocks `i` and `i + 1` cover block `k`: backward vectors those before them, forward ones fewer the larger `d` is.
+fn within_reach(backward: bool, i: i32, d: i32, part: i32, units: i32, k: i32) -> bool {
+    let far = i + 1 - d * (part * 16 / units) / 4096
+    d > 0 && (if backward { k >= far && k <= i + 1 } else { k >= i && k <= far })
+}
+
+/// One sample of a picture between the frames `a` and `b`, all in one. `ways` are the vectors as `draw` has them in its layers,
+/// `covers` how much the first two of them cover each block.
+fn plain_picture(ways: [mvu.field.Field], covers: [Vec<f32>; 2], ratio: (i32, i32), a: mvu.pyramid.Plane, b: mvu.pyramid.Plane, time: i32, x: i32, y: i32) -> f64 needs { std.Unsafe } {
+    let z = a.bytes.to_u64()
+    let fore = mvu.flow.Way { layer: 0, part: time, half: 0 }
+    let back = mvu.flow.Way { layer: 0, part: 256 - time, half: 0 }
+    let axes = ways[0].layout.axes(ratio)
+    let mf = std.f64.floor(plain_value(covers[0], axes.0, axes.1, x, y, 0.5).to_f64())
+    let mb = std.f64.floor(plain_value(covers[1], axes.0, axes.1, x, y, 0.5).to_f64())
+    let still = ways.len() == 2
+    let s = [
+        plain_fetch(ways[0], ratio, a, fore, x, y),
+        plain_fetch(ways[1], ratio, b, back, x, y),
+        if still { get(z, a.inner() + y.to_u64() * a.pitch, x.to_u64()) } else { plain_fetch(ways[2], ratio, a, fore, x, y) },
+        if still { get(z, b.inner() + y.to_u64() * b.pitch, x.to_u64()) } else { plain_fetch(ways[3], ratio, b, back, x, y) },
+    ]
+    if z == 4 { return exact_between(still, s, mf / 256.0, mb / 256.0, time.to_f64() / 256.0) }
+    plain_between(still, [s[0].to_i64(), s[1].to_i64(), s[2].to_i64(), s[3].to_i64()], mf.to_i64(), mb.to_i64(), time.to_i64()).to_f64()
+}
+
+test "a whole picture between two frames is what the formula says, pixel by pixel" {
+    provide { std.Unsafe } { provide { Pages, mvu.vs.Libc } {
+        verify.property(.{ name: "picture", trials: 250 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            defer d.release()
+            let ratio = RATIOS[d.below(4)]
+            // Some wider than the original's tiles
+            let l = if d.below(6) == 0 { d.wide_scene(ratio) } else { d.scene(ratio) }
+            let z = [1u64, 2, 4][d.below(3)]
+            let format = mvu.vs.Format { family: mvu.vs.YUV, sample: 0, bits: 8 * z.to_i32(), bytes: z.to_i32(), ssw: mvu.pyramid.log2(ratio.0), ssh: mvu.pyramid.log2(ratio.1), planes: if d.below(3) == 0 { 1 } else { 3 } }
+            let vi = mvu.vs.Info { format, fps_num: 1, fps_den: 1, width: l.geo.real_w, height: l.geo.real_h, frames: 1 }
+            let time = [0i32, 256, 128, d.below(257).to_i32()][d.below(4)]
+            let norm = 1.0f32 / [100.0f32, 1.0, 7.0, 3000.0][d.below(4)]
+            // Half of them with vectors that are mostly the same, where most is not covered
+            let how = 2 * d.below(2)
+            let ways: Vec<mvu.field.Field> = []
+            for i in 0..2 * (1 + d.below(2)) { ways.push(d.vectors(mvu.field.Layout { delta: if i % 2 == 0 { -1 } else { 1 }, ..l }, how)) }
+            let covers = [plain_cover(ways[0], norm, time), plain_cover(ways[1], norm, 256 - time)]
+            let layers = mvu.flow.Layers.new(l)
+            for w in ways { layers.add_vectors(w) }
+            layers.add(mvu.between.covered(ways[0], norm, time))
+            layers.add(mvu.between.covered(ways[1], norm, 256 - time))
+            let sheets: Vec<mvu.between.Sheet> = []
+            for p in 0..format.planes { sheets.push(d.sheet(l, if p == 0 { (1, 1) } else { ratio }, z)) }
+            mvu.between.draw(layers, vi, time, sheets)
+            let good = true
+            for p in 0..format.planes {
+                let s = sheets[p.to_u64()]
+                for y in 0..s.to.h {
+                    let row = s.to.at + y.to_u64() * s.to.pitch
+                    for x in 0..s.to.w {
+                        let want = plain_picture(ways, covers, if p == 0 { (1, 1) } else { ratio }, s.first, s.second, time, x, y)
+                        good = good && (if z == 4 { near(get(z, row, x.to_u64()), want, 0.000001) } else { get(z, row, x.to_u64()) == want })
+                    }
+                    // Nothing is written between the rows.
+                    if y < s.to.h - 1 { for i in s.to.w.to_u64() * z..s.to.pitch { good = good && mvu.px.rd<u8>(row + i) == 77 } }
+                }
+            }
+            good
+        }
+    } }
+}
+/// A scene that is wide and low.
+fn Dice.wide_scene(mut d: Dice, ratio: (i32, i32)) -> mvu.field.Layout {
+    let l = d.scene(ratio)
+    let more = (250 + d.below(300).to_i32()) / l.step_x()
+    l.nx += more
+    l.geo.real_w += more * l.step_x()
+    l.geo.w += more * l.step_x()
+    if l.ny > 1 {
+        let less = (l.ny - 1) * l.step_y()
+        l.ny = 1
+        l.geo.real_h -= less
+        l.geo.h -= less
+    }
+    l
+}
+/// Random planes of two frames and one to draw on that is filled with 77.
+fn Dice.sheet(mut d: Dice, l: mvu.field.Layout, ratio: (i32, i32), z: u64) -> mvu.between.Sheet needs { std.Unsafe, Pages } {
+    let w = l.geo.real_w / ratio.0
+    let h = l.geo.real_h / ratio.1
+    let pitch = (w.to_u64() + d.below(20)) * z
+    let size = pitch * (h - 1).to_u64() + w.to_u64() * z
+    let at = d.room(size)
+    mvu.px.fill<u8>(at, size, 77)
+    mvu.between.Sheet { to: mvu.mosaic.Area { at, pitch, w, h }, first: d.pictured(l, ratio, z), second: d.pictured(l, ratio, z) }
+}
+
+test "how much two vectors cover each other grows with `ml` and distance as whole numbers say, up to 255" {
+    for units in [2i32, 4, 8, 16, 32, 64, 128, 256, 512] {
+        for ml in [1i32, 7, 100, 3000] {
+            let l = mvu.field.Layout { geo: mvu.pyramid.Geometry { w: 4096, h: 4096, hpad: 16384, vpad: 16, pel: 4, levels: 1, xr: 1, yr: 1, bits: 8 }, grid: mvu.pyramid.Grid { bx: units, by: 8 }, nx: 2, ny: 1, delta: 1 }
+            let before = 0.0f32
+            for way in 1i32..4096i32 {
+                let f = field(l, [mvu.field.Mv { x: way, y: 0 }, mvu.field.Mv {}])
+                let got = mvu.between.covered(f, 1.0 / ml.to_f32(), 256)
+                // 255 * 80 * way / (ml * units), where the rounding of floats may just miss a whole number
+                let up = 20400 * way.to_i64()
+                let down = ml.to_i64() * units.to_i64() * 4
+                let exact = std.num.min(up / down, 255)
+                // The second block is always covered, the first only once the vectors lead there.
+                assert got[1] >= before && got[1] <= 255.0 && got[0] == if way >= units * 4 { got[1] } else { 0.0 }
+                assert got[1].to_i64() == exact || (got[1].to_i64() == exact - 1 && up % down == 0)
+                before = got[1]
+            }
+        }
+    }
+}
+
+test "wrong sizes and times end in a contract before anything is drawn" {
+    let one = std.i32.black_box(1)
+    let l = mvu.field.Layout { geo: mvu.pyramid.Geometry { w: 32, h: 16, real_w: 32, real_h: 16, hpad: 8, vpad: 4, pel: 2, levels: 1, xr: 2, yr: 2, bits: 8 }, grid: mvu.pyramid.Grid { bx: 8, by: 8 }, nx: 4, ny: 2, delta: 1 }
+    let format = mvu.vs.Format { family: mvu.vs.YUV, sample: 0, bits: 8, bytes: 1, ssw: 1, ssh: 1, planes: 3 }
+    let vi = mvu.vs.Info { format, fps_num: 1, fps_den: 1, width: 32, height: 16, frames: 1 }
+    provide { std.r#test.TrapChild } { provide { std.Unsafe } { provide { Pages, mvu.vs.Libc } {
+        let d = Dice { state: 1 }
+        defer d.release()
+        let sheets = [d.sheet(l, (1, 1), 1), d.sheet(l, (2, 2), 1), d.sheet(l, (2, 2), 1)]
+        let layers = mvu.flow.Layers.new(l)
+        for _ in 0u64..2u64 { layers.add_vectors(d.vectors(l, 0)) }
+        stopped(|| { mvu.between.draw(layers, vi, 128, sheets) })
+        for _ in 0u64..2u64 { layers.add(Vec.filled<f32>(layers.blocks, 9.0)) }
+        assert mvu.between.all_fit(sheets, vi)
+        mvu.between.draw(layers, vi, 128, sheets)
+        for time in [-1i32, 257] { stopped(|| { mvu.between.draw(layers, vi, time * one, sheets) }) }
+        // A plane missing, one of luma's size for chroma, a picture larger than its planes
+        stopped(|| { mvu.between.draw(layers, vi, 128, sheets[0..2]) })
+        stopped(|| { mvu.between.draw(layers, vi, 128, [sheets[0], sheets[0], sheets[2]]) })
+        stopped(|| { mvu.between.draw(layers, mvu.vs.Info { height: 18 * one, ..vi }, 128, sheets) })
+        for i in 0u64..3u64 {
+            let short = sheets
+            short[i].first.h -= 1
+            stopped(|| { mvu.between.draw(layers, vi, 128, short) })
+            short = sheets
+            short[i].second.w -= 1
+            stopped(|| { mvu.between.draw(layers, vi, 128, short) })
+        }
+        // Vectors for three directions
+        let odd = mvu.flow.Layers.new(l)
+        for _ in 0u64..3u64 { odd.add_vectors(d.vectors(l, 0)) }
+        for _ in 0u64..2u64 { odd.add(Vec.filled<f32>(odd.blocks, 9.0)) }
+        stopped(|| { mvu.between.draw(odd, vi, 128, sheets) })
+    } } }
+}

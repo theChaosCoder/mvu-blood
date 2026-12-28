@@ -55,6 +55,7 @@ def pin(node):
     return node
 
 def timed(make, repeats):
+    """The shortest time, and how many frames a single clip had."""
     best = None
     for _ in range(repeats):
         node = make()
@@ -65,7 +66,7 @@ def timed(make, repeats):
             for fr in x.frames(close=True): pass
         dt = time.perf_counter() - t
         best = dt if best is None else min(best, dt)
-    return best
+    return best, None if isinstance(node, list) else node.num_frames
 
 def main():
     ap = argparse.ArgumentParser()
@@ -93,6 +94,11 @@ def main():
         "Degrain r1": lambda: m.Degrain(src, one, vec[:2]),
         "Degrain r2": lambda: m.Degrain(src, one, vec),
         "Compensate": lambda: m.Compensate(src, one, vec[0]),
+        "Flow": lambda: m.Flow(src, one, vec[0]),
+        "FlowBlur": lambda: m.FlowBlur(src, one, vec[:2]),
+
+        "FlowInter": lambda: m.FlowInter(src, one, vec[:2]),
+        "FlowFPS": lambda: m.FlowFPS(src, one, vec[:2], num=60),
         "SADMask": lambda: m.SADMask(vec[0]),
         "SCDetection": lambda: m.SCDetection(src, vec[0]),
         "Pipeline r2": lambda: (lambda s: m.Degrain(src, s, m.AnalyseMany(s, radius=2)))(m.Super(src, **kw)),
@@ -102,8 +108,8 @@ def main():
     for name, make in cases.items():
         if want and not any(x in name for x in want): continue
         try:
-            dt = timed(make, a.repeats); res[name] = a.frames / dt
-            print(f"{a.fmt:>10} t={a.threads} {name:<22}{a.frames / dt:9.2f} fps {dt / a.frames * 1000:9.2f} ms/frame", flush=True)
+            dt, frames = timed(make, a.repeats); frames = frames or a.frames; res[name] = frames / dt
+            print(f"{a.fmt:>10} t={a.threads} {name:<22}{frames / dt:9.2f} fps {dt / frames * 1000:9.2f} ms/frame", flush=True)
         except vs.Error as e:
             res[name] = None; print(f"{name}: {e}", flush=True)
     if a.json: json.dump(res, open(a.json, "w"), indent=1)

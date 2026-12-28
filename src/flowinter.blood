@@ -1,0 +1,24 @@
+/// `FlowInter`: a picture between each frame and the one its vectors lead to.
+namespace mvu.flowinter
+
+pub const ARGS: str = "clip:vnode;super:vnode;vectors:vnode[];time:float:opt;ml:float:opt;blend:int:opt;thscd1:int:opt;thscd2:float:opt;prefix:data:opt;"
+
+@derive(Copy)
+struct Spec {
+    recipe: mvu.between.Recipe
+    time: i32
+}
+
+pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
+    let time = m.args.float_at("time", 0) ?? 50.0
+    mvu.filter.check(time >= 0.0 && time <= 100.0, "time must be between 0 and 100%")?
+    let recipe = m.recipe(true)?
+    m.finish<Spec>(Spec { recipe, time: (time * 256.0 / 100.0).to_i32() }, recipe.from.vi)
+}
+
+pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let s = c.spec<Spec>()
+    if c.ready { return s.recipe.picture(c, c.n, s.time)? }
+    s.recipe.request(c, c.n)
+    0
+}

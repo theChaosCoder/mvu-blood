@@ -1,0 +1,391 @@
+/// `FlowBlur`: the blur that a shutter leaves behind. Every pixel becomes the mean of itself and of the samples that its two
+/// vectors pass on part of their way.
+namespace mvu.blur
+
+pub const ARGS: str = "clip:vnode;super:vnode;vectors:vnode[];blur:float:opt;prec:int:opt;thscd1:int:opt;thscd2:float:opt;prefix:data:opt;"
+
+/// Which samples along a vector count.
+@derive(Copy)
+struct Shutter {
+    /// The share of the vector that is passed, in 256ths.
+    part: i32
+    /// How far the samples are apart, in 256ths of a sub-pel step.
+    gap: i32
+}
+@derive(Copy)
+struct Spec {
+    from: mvu.flow.Source
+    shutter: Shutter
+}
+
+pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
+    let blur = m.args.float_at("blur", 0) ?? 50.0
+    let prec = m.args.int("prec", 1)
+    mvu.filter.check(blur >= 0.0 && blur <= 200.0, "blur must be between 0 and 200")?
+    mvu.filter.check(prec >= 1, "prec must be at least 1")?
+    let from = m.flow(true, "source clip isn't compatible with super clip")?
+    m.uses(from.clip, mvu.vs.STRICT_SPATIAL)
+    m.uses(from.super, mvu.vs.STRICT_SPATIAL)
+    m.uses(from.vectors[0], mvu.vs.GENERAL)
+    m.uses(from.vectors[1], mvu.vs.GENERAL)
+    m.finish<Spec>(Spec { from, shutter: Shutter.new(blur, prec) }, from.vi)
+}
+/// `blur` is a percentage of the way to both sides, `prec` a number of sub-pel steps.
+fn Shutter.new(blur: f32, prec: i32) -> Shutter
+    requires blur >= 0.0 && blur <= 200.0 && prec >= 1
+    ensures { s => s.fits() }
+{
+    // No vector is longer than 32768 steps, so gaps beyond that are all the same.
+    Shutter { part: (blur * 256.0 / 200.0).to_i32(), gap: 256 * std.num.min(prec, 32769i32) }
+}
+
+/// Whether all numbers on the way stay below 2^23, which is as far as `ratio` goes, and no sample lies behind the end of its vector.
+fn Shutter.fits(s: Shutter) -> bool { s.part >= 0 && s.part <= 256 && s.gap >= 256 }
+
+/// Frames without usable vectors in both directions are passed on unchanged.
+@overflow(wrap)
+pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let v = c.vs
+    let spec = c.spec<Spec>()
+    let s = spec.from
+    let off = -s.layout.delta
+    let inside = c.n - off >= 0 && c.n + off < s.vi.frames
+    if !c.ready {
+        if inside {
+            c.request(c.n - off, s.vectors[0])
+            c.request(c.n + off, s.vectors[1])
+        }
+        c.request(c.n, s.super)
+        c.request(c.n, s.clip)
+        return 0
+    }
+    if !inside { return c.fetch(c.n, s.clip) }
+    let ff = c.fetch(c.n + off, s.vectors[1])
+    defer v.free_frame(ff)
+    let bf = c.fetch(c.n - off, s.vectors[0])
+    defer v.free_frame(bf)
+    let fore = mvu.field.load_like(v, ff, c.prefix(), true, s.layout)?
+    let back = mvu.field.load_like(v, bf, c.prefix(), true, mvu.field.Layout { delta: off, ..s.layout })?
+    let src = c.fetch(c.n, s.clip)
+    if !(fore.usable(s.cut) && back.usable(s.cut)) { return src }
+    defer v.free_frame(src)
+    let sf = c.fetch(c.n, s.super)
+    defer v.free_frame(sf)
+    let super = mvu.pyramid.load_like(v, sf, c.prefix(), 1, s.geo)?
+    let dst = v.new_frame(s.vi.format, s.vi.width, s.vi.height, src)
+    let layers = mvu.flow.Layers.new(s.layout)
+    layers.add_vectors(fore)
+    layers.add_vectors(back)
+    let desk = Desk.new(s.vi.width.to_u64())
+    defer mvu.vs.Libc.free(desk.at)
+    let seen = mvu.flow.Seen { low: 0, right: 0, bottom: 0 }
+    layers.each_row(s.vi) { p, r =>
+        let to = mvu.mosaic.area(v, dst, p)
+        let plane = super.plane(0, p)
+        // Planes of the same size have the same vectors.
+        if p < 2 { seen = trace(plane, r, desk) }
+        smear(s.vi.format.bytes.to_u64(), plane, r.y, r.w, desk, seen, spec.shutter, to.at + r.y.to_u64() * to.pitch)
+    }
+    dst
+}
+
+/// Room to work on a row: four numbers for every pixel, and the way along a pair of vectors.
+@derive(Copy)
+struct Desk {
+    at: u64
+    /// The vectors in both directions, 4 bytes each: how far down above how far across.
+    fore: u64
+    back: u64
+    /// How many samples a pixel gets, and their sum in 4 or 8 bytes.
+    counts: u64
+    sums: u64
+    way: u64
+}
+/// The numbers go on behind the row, for whoever takes them in groups.
+const MORE: u64 = 32
+@overflow(wrap)
+fn Desk.new(w: u64) -> Desk needs { mvu.vs.Libc } { Desk.over(mvu.vs.Libc.malloc(Desk.size(w)), w) }
+@overflow(wrap)
+fn Desk.size(w: u64) -> u64 { 20 * (w + MORE) + 8 * MOST.to_u64() }
+@overflow(wrap)
+fn Desk.over(at: u64, w: u64) -> Desk {
+    let n = 4 * (w + MORE)
+    Desk { at, fore: at, back: at + n, counts: at + 2 * n, sums: at + 3 * n, way: at + 5 * n }
+}
+
+@inline(always)
+fn all(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
+@inline(always)
+fn get8(a: u64) -> simd<i32, 8> needs { std.Unsafe } { std.simd.i32x8.from_array(mvu.px.rd<[i32; 8]>(a)) }
+@inline(always)
+fn put8(a: u64, v: simd<i32, 8>) needs { std.Unsafe } { mvu.px.wr<[i32; 8]>(a, std.simd.i32x8.to_array(v)) }
+
+/// Puts the vectors of a row on the desk, the forward ones out of the first two layers. Tells where they lead.
+@overflow(wrap)
+fn trace(p: mvu.pyramid.Plane, r: mvu.enlarge.Row, d: Desk) -> mvu.flow.Seen needs { std.Unsafe } {
+    let low = all(0)
+    let right = all(0)
+    let bottom = all(0)
+    let y = all((r.y + p.vpad) * p.pel)
+    for i in 0..(mvu.px.span(r.w) + 7) / 8 {
+        let lanes = all(8 * i.to_i32()) + std.simd.i32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+        let x = (lanes + all(p.hpad)) * all(p.pel)
+        // Pixels behind the row could lead anywhere.
+        let in_row = lanes < all(r.w.to_i32())
+        for (layer, to) in [(0u64, d.fore), (2, d.back)] {
+            let vx = r.whole8(layer, 8 * i) - all(32768)
+            let vy = r.whole8(layer + 1, 8 * i) - all(32768)
+            put8(mvu.px.solid(to) + 32 * i, (vx & all(65535)) | (vy << all(16)))
+            let ex = std.simd.i32x8.select(in_row, x + vx, all(0))
+            let ey = std.simd.i32x8.select(in_row, y + vy, all(0))
+            low = std.simd.i32x8.min(low, std.simd.i32x8.min(ex, ey))
+            right = std.simd.i32x8.max(right, ex)
+            bottom = std.simd.i32x8.max(bottom, ey)
+        }
+    }
+    mvu.flow.Seen { low: -highest(all(0) - low), right: highest(right), bottom: highest(bottom) }
+}
+fn highest(v: simd<i32, 8>) -> i32 {
+    let most = std.simd.i32x8.lane(v, 0)
+    for x in std.simd.i32x8.to_array(v) { most = std.num.max(most, x) }
+    most
+}
+
+/// The samples along a vector: how many there are, and how far each is from the one before, in 256ths of a sub-pel step.
+@derive(Copy)
+struct Steps {
+    n: i32
+    x: i32
+    y: i32
+}
+@inline(always) @overflow(wrap)
+fn Shutter.steps(s: Shutter, mv: i32) -> Steps {
+    let x = (mv << 16 >> 16) * s.part
+    let y = (mv >> 16) * s.part
+    let n = std.num.max(std.i32.abs(x), std.i32.abs(y)) / s.gap
+    if n == 0 { Steps { n, x: 0, y: 0 } } else { Steps { n, x: x / n, y: y / n } }
+}
+/// The same for 8 pixels. Where there are no samples the distances mean nothing.
+@derive(Copy)
+struct Steps8 {
+    n: simd<i32, 8>
+    x: simd<i32, 8>
+    y: simd<i32, 8>
+}
+@inline(always) @overflow(wrap)
+fn Shutter.steps8(s: Shutter, mv: simd<i32, 8>) -> Steps8 {
+    let x = (mv << all(16) >> all(16)) * all(s.part)
+    let y = (mv >> all(16)) * all(s.part)
+    let n = ratio(std.simd.i32x8.max(size(x), size(y)), all(s.gap))
+    Steps8 { n, x: signed(ratio(size(x), n), x), y: signed(ratio(size(y), n), y) }
+}
+@inline(always) @overflow(wrap)
+fn size(x: simd<i32, 8>) -> simd<i32, 8> { signed(x, x) }
+/// `x`, or -`x` where `y` is negative.
+@inline(always) @overflow(wrap)
+fn signed(x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> { (x ^ (y >> all(31))) - (y >> all(31)) }
+/// `a` / `b`, rounded down, for numbers from 0 to 2^23. A `b` of 0 gives anything.
+@inline(always)
+fn ratio(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { mvu.enlarge.whole8(std.simd.f32x8.div(std.simd.i32x8.to_f32(a), std.simd.i32x8.to_f32(b))) }
+
+/// The most samples that are added up side by side: for so many a float holds the sum of 16-bit samples.
+const MOST: i32 = 256
+
+/// The bits of a sample of `z` bytes, and of 8 samples side by side.
+@inline(always)
+fn bits(z: u64, a: u64) -> i32 needs { std.Unsafe } {
+    match z {
+        1 => mvu.px.rd<u8>(a).to_i32()
+        2 => mvu.px.rd<u16>(a).to_i32()
+        _ => mvu.px.rd<i32>(a)
+    }
+}
+@inline(always)
+fn bits8(z: u64, a: u64) -> simd<i32, 8> needs { std.Unsafe } {
+    match z {
+        1 => widened<u8>(a)
+        2 => widened<u16>(a)
+        _ => get8(a)
+    }
+}
+@inline(always)
+fn widened<T: mvu.px.Px + std.Copy>(a: u64) -> simd<i32, 8> needs { std.Unsafe } {
+    let v = mvu.px.rd<[T; 8]>(a)
+    let o = [0i32; 8]
+    for i in 0u64..8u64 { o[i] = mvu.px.Px.int<T>(v[i]) }
+    std.simd.i32x8.from_array(o)
+}
+
+/// Eight sums: of whole numbers, or of floats with twice the digits.
+@derive(Copy)
+struct Sums {
+    whole: simd<i32, 8>
+    low: simd<f64, 4>
+    high: simd<f64, 4>
+}
+/// Adds 8 samples of `z` bytes, given by their bits, where `on` is -1, and nothing where it is 0.
+@inline(always) @overflow(wrap)
+fn Sums.add(mut s: Sums, z: u64, v: simd<i32, 8>, on: simd<i32, 8>) {
+    if z < 4 { s.whole = s.whole + (v & on) } else {
+        // Nothing is a negative zero here: a positive one would change the sign of others.
+        let b = [0u8; 32]
+        std.simd.i32x8.store((v & on) | (~on << all(31)), mut b, 0)
+        let x = std.simd.f32x8.to_array(std.simd.f32x8.load(b, 0))
+        s.low = std.simd.f64x4.add(s.low, std.simd.f64x4.from_array([x[0].to_f64(), x[1].to_f64(), x[2].to_f64(), x[3].to_f64()]))
+        s.high = std.simd.f64x4.add(s.high, std.simd.f64x4.from_array([x[4].to_f64(), x[5].to_f64(), x[6].to_f64(), x[7].to_f64()]))
+    }
+}
+
+/// Writes a row of samples of `z` bytes, each the mean of those that its vectors on the desk pass in plane `p`.
+@overflow(wrap)
+fn smear(z: u64, p: mvu.pyramid.Plane, y: i32, w: u64, d: Desk, seen: mvu.flow.Seen, s: Shutter, to: u64) needs { std.Unsafe, mvu.vs.Libc }
+    requires seen.inside(p) && s.fits()
+{
+    match (z, p.pel) {
+        (1, 1) => collect(1, 0, p, y, w, d, s)
+        (1, 2) => collect(1, 1, p, y, w, d, s)
+        (1, _) => collect(1, 2, p, y, w, d, s)
+        (2, 1) => collect(2, 0, p, y, w, d, s)
+        (2, 2) => collect(2, 1, p, y, w, d, s)
+        (2, _) => collect(2, 2, p, y, w, d, s)
+        (_, 1) => collect(4, 0, p, y, w, d, s)
+        (_, 2) => collect(4, 1, p, y, w, d, s)
+        (_, _) => collect(4, 2, p, y, w, d, s)
+    }
+    match z {
+        1 => means<u8>(d, w, to)
+        2 => means<u16>(d, w, to)
+        _ => means_real(d, w, to)
+    }
+}
+/// Adds up the samples of every pixel of a row, and counts them.
+@inline(always) @overflow(wrap)
+fn collect(z: u64, log: i32, p: mvu.pyramid.Plane, y: i32, w0: u64, d: Desk, s: Shutter) needs { std.Unsafe } {
+    let w = mvu.px.span(w0)
+    let fore = mvu.px.solid(d.fore)
+    let back = mvu.px.solid(d.back)
+    let counts = mvu.px.solid(d.counts)
+    let sums = mvu.px.solid(d.sums)
+    let way = mvu.px.solid(d.way)
+    let row = mvu.px.solid(p.inner() + y.to_u64() * p.pitch)
+    // Eight at a time, with distances of 32 bits, unless the plane with its sub-pel planes is too large for that.
+    let groups = if p.sub * (p.pel * p.pel).to_u64() <= 1 << 32 { w / 8 } else { 0 }
+    // The vectors that the way on the desk is for, and how many samples it has.
+    let same = (0i32, 0i32, 0i32)
+    for i in 0..groups {
+        let x = 8 * i
+        let f = get8(fore + 4 * x)
+        let b = get8(back + 4 * x)
+        let f0 = std.simd.i32x8.lane(f, 0)
+        let b0 = std.simd.i32x8.lane(b, 0)
+        let sum = Sums { whole: all(0), low: std.simd.f64x4.splat(-0.0), high: std.simd.f64x4.splat(-0.0) }
+        sum.add(z, bits8(z, row + x * z), all(-1))
+        let n = all(1)
+        if std.simd.boolx8.all(((f ^ all(f0)) | (b ^ all(b0))) == all(0)) {
+            // Where all vectors are the same, and that is so in much of a frame, all pixels go the same way.
+            if same.2 == 0 || same.0 != f0 || same.1 != b0 { same = (f0, b0, lay(way, p, log, s, f0, b0)) }
+            n = all(same.2)
+            if same.2 <= MOST { for k in 0..(same.2 - 1).to_u64() { sum.add(z, bits8(z, row + x * z + mvu.px.rd<u64>(way + 8 * k)), all(-1)) } }
+        } else {
+            let a = s.steps8(f)
+            let c = s.steps8(b)
+            n = n + a.n + c.n
+            if !std.simd.boolx8.any(n > all(MOST)) {
+                let start = all((row - p.at + x * z).to_i32()) + std.simd.i32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7]) * all(z.to_i32())
+                sum.walk(z, log, p, start, a)
+                sum.walk(z, log, p, start, c)
+            }
+        }
+        if std.simd.boolx8.any(n > all(MOST)) { alone(z, log, p, row, x, x + 8, d, s) } else {
+            put8(counts + 4 * x, n)
+            if z < 4 { put8(sums + 4 * x, sum.whole) } else {
+                mvu.px.wr<[f64; 4]>(sums + 8 * x, std.simd.f64x4.to_array(sum.low))
+                mvu.px.wr<[f64; 4]>(sums + 8 * x + 32, std.simd.f64x4.to_array(sum.high))
+            }
+        }
+    }
+    alone(z, log, p, row, 8 * groups, w, d, s)
+}
+
+/// Lists how many bytes the samples along two vectors lie from their pixel. Returns how many samples that are, with the pixel's
+/// own; if there are more than `MOST` the list is not complete.
+@overflow(wrap)
+fn lay(way: u64, p: mvu.pyramid.Plane, log: i32, s: Shutter, fore: i32, back: i32) -> i32 needs { std.Unsafe } {
+    let n = 1i32
+    for mv in [fore, back] {
+        let v = s.steps(mv)
+        for k in 1..=std.num.min(v.n, MOST - n) { mvu.px.wr<u64>(way + 8 * (n + k - 2).to_u64(), p.reach(0, log, k * v.x >> 8, k * v.y >> 8)) }
+        n += v.n
+    }
+    n
+}
+
+/// Adds the samples that 8 pixels have along one of their vectors. `start` is where the pixels lie in the plane.
+@inline(always) @overflow(wrap)
+fn Sums.walk(mut s: Sums, z: u64, log: i32, p: mvu.pyramid.Plane, start: simd<i32, 8>, v: Steps8) needs { std.Unsafe } {
+    let from = mvu.px.solid(p.at)
+    let x = all(0)
+    let y = all(0)
+    let left = v.n
+    while std.simd.boolx8.any(left > all(0)) {
+        // Those that are at the end of their way stay there.
+        let on = (all(0) - left) >> all(31)
+        left = left - all(1)
+        x = x + (v.x & on)
+        y = y + (v.y & on)
+        let at = std.simd.i32x8.to_array(start + mvu.pyramid.Plane { bytes: z.to_i32(), ..p }.places8(log, x >> all(8), y >> all(8)))
+        let o = [0i32; 8]
+        for i in 0u64..8u64 { o[i] = bits(z, from + at[i].to_u32().to_u64()) }
+        s.add(z, std.simd.i32x8.from_array(o), on)
+    }
+}
+
+/// Some pixels of the row one by one, sample by sample. Leaves their means as if they were sums of one.
+@inline(never) @overflow(wrap)
+fn alone(z: u64, log: i32, p: mvu.pyramid.Plane, row: u64, first: u64, end: u64, d: Desk, s: Shutter) needs { std.Unsafe } {
+    for x in first..end {
+        let from = row + x * z
+        let own = bits(z, from)
+        let whole = own.to_i64()
+        let real = std.f32.from_bits(own.to_u32()).to_f64()
+        let n = 1i32
+        for vectors in [d.fore, d.back] {
+            let v = s.steps(mvu.px.rd<i32>(vectors + 4 * x))
+            n += v.n
+            for k in 1..=v.n {
+                let b = bits(z, p.reach(from, log, k * v.x >> 8, k * v.y >> 8))
+                whole += b.to_i64()
+                real += std.f32.from_bits(b.to_u32()).to_f64()
+            }
+        }
+        mvu.px.wr<i32>(d.counts + 4 * x, 1)
+        if z < 4 { mvu.px.wr<i32>(d.sums + 4 * x, (whole / n.to_i64()).to_i32()) } else { mvu.px.wr<f64>(d.sums + 8 * x, (real / n.to_f64()).to_f32().to_f64()) }
+    }
+}
+
+/// Writes a row of samples out of their sums and counts.
+@overflow(wrap)
+fn means<T: mvu.px.Px + std.Copy>(d: Desk, w: u64, to: u64) needs { std.Unsafe, mvu.vs.Libc } {
+    let z = std.mem.size_of<T>()
+    let counts = mvu.px.solid(d.counts)
+    let sums = mvu.px.solid(d.sums)
+    mvu.px.row32(z, to, w, d.way) { a, x =>
+        let s = mvu.px.rd<[i32; 32]>(sums + 4 * x)
+        let n = mvu.px.rd<[i32; 32]>(counts + 4 * x)
+        let o = [mvu.px.Px.of_int<T>(0); 32]
+        for i in 0u64..32u64 { o[i] = mvu.px.Px.of_int<T>((std.f32.floor(s[i].to_f32() / n[i].to_f32()) + 8388608.0).to_bits().to_i32()) }
+        mvu.px.wr<[T; 32]>(a, o)
+    }
+}
+@overflow(wrap)
+fn means_real(d: Desk, w: u64, to: u64) needs { std.Unsafe, mvu.vs.Libc } {
+    let counts = mvu.px.solid(d.counts)
+    let sums = mvu.px.solid(d.sums)
+    mvu.px.row32(4, to, w, d.way) { a, x =>
+        let s = mvu.px.rd<[f64; 32]>(sums + 8 * x)
+        let n = mvu.px.rd<[i32; 32]>(counts + 4 * x)
+        let o = [0.0f32; 32]
+        for i in 0u64..32u64 { o[i] = (s[i] / n[i].to_f64()).to_f32() }
+        mvu.px.wr<[f32; 32]>(a, o)
+    }
+}

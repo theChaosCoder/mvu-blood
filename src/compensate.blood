@@ -20,7 +20,7 @@ struct Spec {
 }
 
 pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
-    let part = m.part("time")?
+    let part = m.part("time", "0.0 and 100.0")?
     let super = m.node("super")?
     let geo = mvu.pyramid.describe(m.vs, super, m.prefix)?.geo
     let vectors = m.node("vectors")?
