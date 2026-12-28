@@ -64,8 +64,9 @@ pub struct Search {
     around: [[[u64; 16]; 3]; 16]
     /// The same for the eight chroma vectors next to one.
     beside: [[u64; 16]; 16]
-    /// Whether chroma has half of the pixels both ways, the usual case. Then the vectors of `AROUND` lead to nine chroma
-    /// vectors: to which, depends on where the vector in their middle lies between those of chroma, by `side` of `x` and `y`.
+    /// Whether chroma has half of the pixels both ways, the usual case, and is not `tight`. Then the vectors of `AROUND` lead to
+    /// nine chroma vectors: to which, depends on where the vector in their middle lies between those of chroma, by `side` of
+    /// `x` and `y`.
     quarter: bool
     cells: [[[[u8; 16]; 3]; 8]; 8]
 
@@ -76,8 +77,9 @@ pub struct Search {
     max_x: i32
     min_y: i32
     max_y: i32
-    /// The last chroma vectors that stay within the padded plane. With a padding of 2 pixels some coarse levels have less of
-    /// it for chroma than for luma, and a vector may be allowed that leads past it.
+    /// Whether a vector that is allowed may lead past the padded chroma plane. With a padding of 2 pixels some coarse levels
+    /// have less of it for chroma than for luma. Then these are the last chroma vectors that do not.
+    tight: bool
     last_x: i32
     last_y: i32
     /// Price of a vector's distance from the predictor.
@@ -127,6 +129,7 @@ pub fn Search.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i
         max_x: 0
         min_y: 0
         max_y: 0
+        tight: false
         last_x: 0
         last_y: 0
         lambda: 0
@@ -188,6 +191,27 @@ fn gap(u: mvu.pyramid.Plane, v: mvu.pyramid.Plane) -> u64
 
 fn Search.planes(s: Search) -> u64 { if s.chroma { 3 } else { 1 } }
 
+/// Finds out whether chroma is `tight` for any of `nx` x `ny` blocks whose vectors may leave the picture by `hpad` and `vpad`
+/// pixels.
+@overflow(wrap)
+fn Search.measure(mut s: Search, nx: i32, ny: i32, hpad: i32, vpad: i32) {
+    let c = s.other[1]
+    let g = s.grid
+    s.tight = s.chroma && (short(c.w + c.hpad, s.cur[0].w + hpad, (nx - 1) * (g.bx - g.ox) + g.bx, s.lxr) || short(c.h + c.vpad, s.cur[0].h + vpad, (ny - 1) * (g.by - g.oy) + g.by, s.lyr))
+    s.quarter = s.quarter && !s.tight
+}
+/// Whether chroma has too little `room` for blocks that end at `end` or before in luma, which has room up to `luma`. Less than
+/// a pixel of chroma may be missing, since vectors are rounded toward zero. One pixel has to be left behind the last block,
+/// for next to a vector of -1 the search looks at a chroma vector of 1.
+@overflow(wrap)
+fn short(room: i32, luma: i32, end: i32, log: i32) -> bool { (room << log) < luma - ((1i32 << log) - 1) || room <= end >> log }
+@inline(never) @overflow(wrap)
+fn Search.find_last(mut s: Search, x: i32, y: i32) {
+    let c = s.other[1]
+    s.last_x = ((c.w + c.hpad - (x >> s.lxr) + 1) << s.log) - 1
+    s.last_y = ((c.h + c.vpad - (y >> s.lyr) + 1) << s.log) - 1
+}
+
 /// Moves on to block `bx`, `by`, whose vectors may leave the picture by `hpad` and `vpad` pixels.
 @overflow(wrap)
 fn Search.enter(mut s: Search, bx: i32, by: i32, hpad: i32, vpad: i32) {
@@ -197,9 +221,7 @@ fn Search.enter(mut s: Search, bx: i32, by: i32, hpad: i32, vpad: i32) {
     s.min_y = -((y + vpad) << s.log)
     s.max_x = (s.cur[0].w - x - s.grid.bx + hpad) << s.log
     s.max_y = (s.cur[0].h - y - s.grid.by + vpad) << s.log
-    let c = s.other[1]
-    s.last_x = ((c.w + c.hpad - ((x + s.grid.bx) >> s.lxr) + 1) << s.log) - 1
-    s.last_y = ((c.h + c.vpad - ((y + s.grid.by) >> s.lyr) + 1) << s.log) - 1
+    if s.tight { s.find_last(x + s.grid.bx, y + s.grid.by) }
     for p in 0u64..2u64 {
         let over = bx.to_u64() * s.across[p]
         s.here[p].s = s.first[p].s + by.to_u64() * s.down[p].0 + over
@@ -216,7 +238,9 @@ fn Search.clipped(s: Search, m: mvu.field.Mv) -> mvu.field.Mv {
 fn Search.offset(s: Search, p: u64, x: i32, y: i32) -> u64 { s.other[p].reach(0, s.log, x, y) }
 /// The same for a vector of luma in chroma, where it is rounded toward zero and kept within the plane.
 @inline(always)
-fn Search.offset_in_chroma(s: Search, x: i32, y: i32) -> u64 { s.offset(1, std.num.min(shrunk(x, s.lxr), s.last_x), std.num.min(shrunk(y, s.lyr), s.last_y)) }
+fn Search.offset_in_chroma(s: Search, x: i32, y: i32) -> u64 { if s.tight { s.last_offset(x, y) } else { s.offset(1, shrunk(x, s.lxr), shrunk(y, s.lyr)) } }
+@inline(never)
+fn Search.last_offset(s: Search, x: i32, y: i32) -> u64 { s.offset(1, std.num.min(shrunk(x, s.lxr), s.last_x), std.num.min(shrunk(y, s.lyr), s.last_y)) }
 @inline(always) @overflow(wrap)
 fn shrunk(v: i32, log: i32) -> i32 { (v + (if v < 0 { (1i32 << log) - 1 } else { 0 })) >> log }
 
@@ -417,8 +441,7 @@ fn Search.look_around<T: std.Copy>(mut s: Search, set: u64, n: u64, x: i32, y: i
     let least = std.i64.MAX
     for i in 0..n { least = std.num.min(least, s.lumas[i]) }
     if s.beaten(least, s.pnew, 0) { return false }
-    // Around a vector of -1 there is one that no luma vector here leads to; it may lie past the plane, too.
-    if !s.quarter || shrunk(x, 1) >= s.last_x || shrunk(y, 1) >= s.last_y { return true }
+    if !s.quarter { return true }
     if !s.tinted { s.tint_around<T>(x, y) }
     let cells = s.cells[side(y)][side(x)][set]
     least = std.i64.MAX
@@ -831,6 +854,7 @@ fn Search.search_level<T: std.Copy>(mut s: Search, mut l: Level, r: Rules, level
     // Coarse levels may leave the picture by less.
     let hpad = s.cur[0].hpad >> level
     let vpad = s.cur[0].vpad >> level
+    s.measure(l.nx, l.ny, hpad, vpad)
     let bad: i64 = 0
     for by in 0..l.ny {
         // Every other row runs backwards, so the previous block is always a neighbour.
@@ -986,6 +1010,7 @@ pub fn redo<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, o
     ensures { r => r.len() == (l.nx * l.ny).to_u64() }
 {
     let s = Search.new(cur, other, 0, l.grid, l.geo.chroma != 0, r.satd, r.kind, r.param, r.pnew)
+    s.measure(l.nx, l.ny, l.geo.hpad, l.geo.vpad)
     let from = mvu.pyramid.log2(old.layout.geo.pel)
     let base = r.lambda / (1i64 << (2 * s.log).to_i64())
     let out = Level { mv: Vec.filled(l.blocks(), mvu.field.Mv {}), nx: l.nx, ny: l.ny }
