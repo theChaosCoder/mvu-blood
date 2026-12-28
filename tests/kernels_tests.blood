@@ -64,31 +64,34 @@ test "SAD is the sum of absolute differences" {
         } }, { z, s, r, pitch, w, h => plain_sad(z, s, r, pitch, w, h) })
     } }
 }
-test "SADs at four places are those of each" {
+test "four SADs at once are those of four calls" {
     provide { std.Unsafe } { provide { Pages } {
-        verify.property(.{ name: "sad4", trials: 1500 }) { mut t =>
+        verify.property(.{ name: "sad4", trials: 3000 }) { mut t =>
             let d = Dice { state: t.uint_span(1, 1u64 << 60) }
             defer d.release()
             let z = [1u64, 2, 4][t.pick(3)]
-            let size = d.size()
-            let pitch = (size.0 + 3 + d.below(40)) * z
-            let s = d.plane(z, size.0 * size.1, t.pick(3))
-            let r = d.plane(z, pitch / z * (size.1 + 1), t.pick(3))
-            let at = [r, r + z, r + 3 * z, r + pitch]
-            let same = match z {
-                1 => four_like_one<u8>(s, at, pitch, size.0, size.1)
-                2 => four_like_one<u16>(s, at, pitch, size.0, size.1)
-                _ => four_like_one<f32>(s, at, pitch, size.0, size.1)
+            let how = t.pick(3)
+            let other = t.pick(3)
+            let (w, h) = d.size()
+            let pitch = w + 1 + d.below(40)
+            let s = d.plane(z, w * h, how)
+            let r = d.plane(z, pitch * (h + 3), other)
+            if other == 2 && how == 2 { for i in 0..pitch * (h + 3) { put(z, r, i, 0) } }
+            let at = [0u64; 4]
+            for i in 0u64..4u64 { at[i] = r + (d.below(4) * pitch + d.below(pitch - w + 1)) * z }
+            let got = match z {
+                1 => mvu.block.sad4<u8>(s, at, pitch, w, h)
+                2 => mvu.block.sad4<u16>(s, at, 2 * pitch, w, h)
+                _ => mvu.block.sad4<f32>(s, at, 4 * pitch, w, h)
             }
-            same
+            let good = true
+            for i in 0u64..4u64 {
+                let want = plain_sad(z, s, at[i], pitch, w, h)
+                good = good && if z == 4 { got[i] == mvu.block.sad<f32>(s, at[i], 4 * pitch, w, h) && near(got[i].to_f64(), want * 65535.0, want * 65.5 + 1.0) } else { got[i].to_f64() == want }
+            }
+            good
         }
     } }
-}
-fn four_like_one<T: std.Copy>(s: u64, at: [u64; 4], pitch: u64, w: u64, h: u64) -> bool needs { std.Unsafe } {
-    let four = mvu.block.sad4<T>(s, at, pitch, w, h)
-    let same = true
-    for i in 0u64..4u64 { same = same && four[i] == mvu.block.sad<T>(s, at[i], pitch, w, h) }
-    same
 }
 test "SATD is half the sum of the Hadamard coefficients" {
     provide { std.Unsafe } { provide { Pages } {
