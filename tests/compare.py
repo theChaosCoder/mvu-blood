@@ -53,6 +53,18 @@ def source(fmt, w, h, n, seed=3):
     return drawn(fmt, w, h, n, draw)
 
 
+def drifting(fmt, w, h, n):
+    """Waves that move by one and a half and three quarters of a pixel from frame to frame, so whole pixels match badly."""
+    f = core.get_video_format(getattr(vs, fmt))
+    rng = np.random.default_rng(6)
+    waves = [[(rng.uniform(-0.7, 0.7), rng.uniform(-0.7, 0.7), rng.uniform(0, 6)) for _ in range(12)] for _ in range(f.num_planes)]
+    def draw(i, p, ph, pw):
+        sx, sy = (1 << f.subsampling_w, 1 << f.subsampling_h) if p else (1, 1)
+        y, x = np.mgrid[:ph, :pw]
+        return sum(12 * np.cos(a * (x + 1.5 * i / sx) + b * (y + 0.75 * i / sy) + c) for a, b, c in waves[p]).astype(np.float32) + 128
+    return drawn(fmt, w, h, n, draw)
+
+
 def tiled(fmt, w, h, n):
     """Small tiles of a few values, others in each plane, that move: many vectors cost the same in luma, and some in all planes."""
     rng = np.random.default_rng(5)
@@ -325,6 +337,9 @@ def test_analyse(t, A, B, fmt):
                dict(badsad=100, badrange=6), dict(badsad=50, badrange=0), dict(meander=False), dict(levels=1), dict(levels=2), dict(levels=-1),
                dict(blksize=16, overlap=[4, 8]), dict(blksize=[8, 4])):
         both("option", **kw)
+    drift = drifting(fmt, *even(fmt), 3)
+    for pel, blk in itertools.product((2, 4), (8, 16)):
+        both("between pixels", dict(pel=pel, blksize=blk, overlap=blk // 2), clip=drift)
     # What is tried first wins a tie.
     ties = tiled(fmt, *even(fmt), 3)
     for search, mvlambda, more in itertools.product(range(6), (0, 300), (dict(), dict(trymany=2), dict(pnew=0, pzero=0, badsad=0, badrange=-4), dict(satd=True, pelsearch=3))):
