@@ -6,8 +6,32 @@ const SIZES: [(i32, i32); 12] = [(4, 4), (8, 4), (8, 8), (16, 2), (16, 8), (16, 
 /// Every subsampling.
 const RATIOS: [(i32, i32); 4] = [(1, 1), (2, 1), (1, 2), (2, 2)]
 
-/// A small random number generator, so that a tape needs to hold only its seed.
-struct Dice { state: u64 }
+/// Every size a block can have, in luma or in chroma, once.
+fn shapes() -> Vec<(u64, u64)> {
+    let all: Vec<(u64, u64)> = []
+    for s in SIZES {
+        for r in RATIOS {
+            let size = ((s.0 / r.0).to_u64(), (s.1 / r.1).to_u64())
+            if !all.contains(size) { all.push(size) }
+        }
+    }
+    all
+}
+
+/// What fences are made of. For the tests alone: the plugin never calls these.
+extern service Pages {
+    fn mmap(at: u64, n: u64, access: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap";
+    fn mprotect(at: u64, n: u64, access: i32) -> i32 = "mprotect";
+    fn munmap(at: u64, n: u64) -> i32 = "munmap";
+}
+const PAGE: u64 = 4096
+
+/// A small random number generator, so that a tape needs to hold only its seed. It hands out the memory of a test, too.
+struct Dice {
+    state: u64
+    /// Address and size of everything `room` has mapped.
+    mapped: Vec<(u64, u64)> = []
+}
 @overflow(wrap)
 fn Dice.next(mut d: Dice) -> u64 {
     d.state = d.state ^ (d.state << 13)
@@ -51,10 +75,53 @@ fn put(z: u64, at: u64, i: u64, v: u64) needs { std.Unsafe } {
 /// The largest sample `put` takes.
 fn top(z: u64) -> u64 { if z == 1 { 255 } else { 65535 } }
 
-/// Fresh memory for `n` random samples.
-fn Dice.plane(mut d: Dice, z: u64, n: u64, how: u64) -> u64 needs { std.Unsafe, mvu.vs.Libc } {
-    let at = mvu.vs.Libc.malloc(n * z)
-    for i in 0..n { put(z, at, i, d.sample(how, top(z))) }
+/// `n` bytes between two pages that nobody may touch, so that a kernel which leaves them crashes its test. As the dice
+/// fall they end right at the upper page, and may then start anywhere, as rows in a plane do, or begin right at the lower.
+fn Dice.room(mut d: Dice, n: u64) -> u64 needs { Pages } { d.rooms(n, 1).0 }
+/// The same `count` times, and how far one is from the next.
+fn Dice.rooms(mut d: Dice, n: u64, count: u64) -> (u64, u64) needs { Pages } {
+    let inside = (n + PAGE - 1) / PAGE * PAGE
+    let step = inside + PAGE
+    // To be read and written; private, and backed by no file.
+    let at = Pages.mmap(0, count * step + PAGE, 3, 34, -1, 0)
+    assert at % PAGE == 0
+    for i in 0..=count { assert Pages.mprotect(at + i * step, PAGE, 0) == 0 }
+    d.mapped.push((at, count * step + PAGE))
+    (at + PAGE + (if d.below(2) == 0 { inside - n } else { 0 }), step)
+}
+/// Gives back all the memory.
+fn Dice.release(d: Dice) needs { Pages } { for m in d.mapped { let _ = Pages.munmap(m.0, m.1) } }
+
+/// A room full of random samples: `n` of them.
+fn Dice.plane(mut d: Dice, z: u64, n: u64, how: u64) -> u64 needs { std.Unsafe, Pages } {
+    let at = d.room(n * z)
+    d.strew(z, at, n, how)
     at
 }
+fn Dice.strew(mut d: Dice, z: u64, at: u64, n: u64, how: u64) needs { std.Unsafe } { for i in 0..n { put(z, at, i, d.sample(how, top(z))) } }
+/// A room for a block in a plane, with random samples also between its rows, but none behind its last pixel.
+fn Dice.block(mut d: Dice, z: u64, pitch: u64, w: u64, h: u64, how: u64) -> u64 needs { std.Unsafe, Pages } { d.plane(z, pitch * (h - 1) + w, how) }
 fn near(a: f64, b: f64, by: f64) -> bool { a - b <= by && b - a <= by }
+
+/// Hands every sample of `z` bytes to a vector kernel together with every number `k` from 0 to `most`, `lanes` samples a
+/// call: `kernel` gets the address of the samples, `k`, and the address for the results, of `size` bytes each. Tells where
+/// a result is not what `plain` makes of the sample and `k`.
+@inline
+fn every_pair(z: u64, most: u64, size: u64, lanes: u64, kernel: (u64, u64, u64) -> (), plain: (u64, u64) -> u64) -> str needs { std.Unsafe, Pages } {
+    let d = Dice { state: 1 }
+    defer d.release()
+    let samples = d.room((top(z) + 1) * z)
+    for p in 0..=top(z) { put(z, samples, p, p) }
+    let to = d.room(lanes * size)
+    for k in 0..=most {
+        for run in 0..(top(z) + 1) / lanes {
+            kernel(samples + run * lanes * z, k, to)
+            for i in 0..lanes {
+                let got = get(size, to, i)
+                let want = plain(run * lanes + i, k)
+                if got != want.to_f64() { return "$got instead of $want for ${run * lanes + i} and $k" }
+            }
+        }
+    }
+    ""
+}

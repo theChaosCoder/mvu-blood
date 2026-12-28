@@ -57,8 +57,10 @@ pub fn Layout.suits(l: Layout, s: mvu.pyramid.Geometry) -> bool {
         && (s.chroma == 0 || (l.grid.ox % s.xr == 0 && l.grid.oy % s.yr == 0))
 }
 
-/// The blocks of `grid` that cover a super clip's picture.
-pub fn lay_out(s: mvu.pyramid.Geometry, grid: mvu.pyramid.Grid, chroma: bool, delta: i32) -> Layout fails { mvu.vs.Bad } {
+/// The blocks of `grid` that cover a super clip's picture; none if it is no larger than the overlap.
+pub fn lay_out(s: mvu.pyramid.Geometry, grid: mvu.pyramid.Grid, chroma: bool, delta: i32) -> Layout fails { mvu.vs.Bad }
+    ensures { l => (l.nx == 0 || l.nx * l.step_x() + grid.ox <= s.w) && (l.ny == 0 || l.ny * l.step_y() + grid.oy <= s.h) }
+{
     let w = mvu.pyramid.block_span(s.real_w, grid.bx, grid.ox)
     let h = mvu.pyramid.block_span(s.real_h, grid.by, grid.oy)
     mvu.filter.check(w <= s.w && h <= s.h, "The chosen block size has no multiple that will process the entire frame without exceeding the super clip padding, derive a new suitable super clip and try again")?
@@ -69,7 +71,10 @@ pub fn lay_out(s: mvu.pyramid.Geometry, grid: mvu.pyramid.Grid, chroma: bool, de
 }
 
 /// Blocks across and down on a coarser level.
-pub fn Layout.blocks_at(l: Layout, level: i32) -> (i32, i32) {
+pub fn Layout.blocks_at(l: Layout, level: i32) -> (i32, i32)
+    requires level >= 0 && l.step_x() > 0 && l.step_y() > 0
+    ensures { n => n.0 <= l.nx && n.1 <= l.ny }
+{
     let w = l.nx * l.step_x() + l.grid.ox
     let h = l.ny * l.step_y() + l.grid.oy
     (((w >> level) - l.grid.ox) / l.step_x(), ((h >> level) - l.grid.oy) / l.step_y())
@@ -162,7 +167,9 @@ fn blend(a: i32, b: i32, d: i32, e: i32, past: (i32, i32), step: (i32, i32)) -> 
 }
 
 /// Reads the vector field of a frame.
-pub fn load(v: mvu.vs.Vs, frame: u64, prefix: str, vectors: bool) -> Field needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+pub fn load(v: mvu.vs.Vs, frame: u64, prefix: str, vectors: bool) -> Field needs { mvu.vs.Sys } fails { mvu.vs.Bad }
+    ensures { f => f.state is .Invalid | .Bare || f.mv.len() == (f.layout.nx * f.layout.ny).to_u64() }
+{
     let keys = v.props(frame).under("${prefix}Analysis")
     let l = Layout { geo: mvu.pyramid.Geometry {}, grid: mvu.pyramid.Grid {}, nx: 0, ny: 0, delta: 0 }
     l.each { key, mut x => x = keys.int(key) }
@@ -254,7 +261,9 @@ pub fn describe(v: mvu.vs.Vs, node: u64, prefix: str) -> Field needs { mvu.vs.Sy
 }
 
 /// Stores the field in a frame of the caller's own.
-pub fn Field.store(f: Field, v: mvu.vs.Vs, frame: u64, prefix: str) needs { mvu.vs.Sys } {
+pub fn Field.store(f: Field, v: mvu.vs.Vs, frame: u64, prefix: str) needs { mvu.vs.Sys }
+    requires f.state is .Invalid | .Bare || f.mv.len() == (f.layout.nx * f.layout.ny).to_u64()
+{
     let keys = v.props_mut(frame).under("${prefix}Analysis")
     let l = f.layout
     l.each { key, mut x => keys.set_int(key, x.to_i64()) }

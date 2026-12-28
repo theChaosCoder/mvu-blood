@@ -78,7 +78,9 @@ fn room_for(g: mvu.pyramid.Grid) -> u64 { (g.bx * g.by).to_u64() * 4 * 3 }
 
 /// `room` takes the current block: `room_for(grid)` bytes.
 @overflow(wrap)
-pub fn Search.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i32, grid: mvu.pyramid.Grid, chroma: bool, satd: bool, kind: Kind, param: i32, pnew: i32, room: u64) -> Search {
+pub fn Search.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i32, grid: mvu.pyramid.Grid, chroma: bool, satd: bool, kind: Kind, param: i32, pnew: i32, room: u64) -> Search
+    requires level >= 0 && room != 0
+{
     let none = mvu.field.Mv {}
     let each = room_for(grid) / 3
     let s = Search {
@@ -506,7 +508,10 @@ struct Level {
 }
 
 /// Finds the vectors from `cur` to `other` for every block of `l`.
-pub fn run<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, l: mvu.field.Layout, r: Rules) -> Vec<mvu.field.Mv> needs { std.Unsafe, mvu.vs.Libc } {
+pub fn run<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, l: mvu.field.Layout, r: Rules) -> Vec<mvu.field.Mv> needs { std.Unsafe, mvu.vs.Libc }
+    requires l.geo.levels >= 1 && l.geo.levels <= cur.geo.levels && l.geo.levels <= other.geo.levels
+    ensures { r => r.len() == (l.nx * l.ny).to_u64() }
+{
     let top = l.geo.levels - 1
     let n = l.blocks_at(top)
     let zero = mvu.field.Mv {}
@@ -819,7 +824,10 @@ fn Search.refine_and_keep<T: std.Copy>(mut s: Search, mut best: mvu.field.Mv, mu
 
 /// Turns the vectors of another grid, or another pel, into those of `l`: each block starts from the old vectors around
 /// it, and searches on only if the match is worse than `limit`.
-pub fn redo<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, old: mvu.field.Field, l: mvu.field.Layout, r: Again) -> Vec<mvu.field.Mv> needs { std.Unsafe, mvu.vs.Libc } {
+pub fn redo<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, old: mvu.field.Field, l: mvu.field.Layout, r: Again) -> Vec<mvu.field.Mv> needs { std.Unsafe, mvu.vs.Libc }
+    requires old.mv.len() == (old.layout.nx * old.layout.ny).to_u64()
+    ensures { r => r.len() == (l.nx * l.ny).to_u64() }
+{
     let room = mvu.vs.Libc.malloc(room_for(l.grid) + 64)
     defer mvu.vs.Libc.free(room)
     let s = Search.new(cur, other, 0, l.grid, l.geo.chroma != 0, r.satd, r.kind, r.param, r.pnew, (room + 63) & ~63u64)

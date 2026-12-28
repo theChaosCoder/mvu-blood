@@ -145,7 +145,9 @@ fn build<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, s: Spec, src: u64, pel: u64, key
 }
 
 /// Repeats the edges of the `w` x `h` picture inside sub-pel plane `i` out to the padded size.
-fn extend<T: mvu.px.Px + std.Copy>(p: mvu.pyramid.Plane, i: u64, w: i32, h: i32) needs { std.Unsafe, mvu.vs.Libc } {
+fn extend<T: mvu.px.Px + std.Copy>(p: mvu.pyramid.Plane, i: u64, w: i32, h: i32) needs { std.Unsafe, mvu.vs.Libc }
+    requires w >= 0 && w <= p.w && h >= 0 && h <= p.h
+{
     let z = std.mem.size_of<T>()
     let at = p.at + i * p.sub
     let left = p.hpad.to_u64()
@@ -167,7 +169,9 @@ fn extend<T: mvu.px.Px + std.Copy>(p: mvu.pyramid.Plane, i: u64, w: i32, h: i32)
 /// Halves `s` into `d`, both ways with the same filter: down first, then across the result's even and odd pixels.
 /// `tmp` holds four rows of `s`.
 @overflow(wrap)
-fn reduce<T: mvu.px.Px + std.Copy>(d: mvu.pyramid.Plane, s: mvu.pyramid.Plane, rfilter: i32, tmp: u64) needs { std.Unsafe } {
+fn reduce<T: mvu.px.Px + std.Copy>(d: mvu.pyramid.Plane, s: mvu.pyramid.Plane, rfilter: i32, tmp: u64) needs { std.Unsafe }
+    requires 2 * d.w <= s.w + s.hpad && 2 * d.h <= s.h + s.vpad
+{
     let z = std.mem.size_of<T>()
     let w = d.w.to_u64()
     let h = d.h.to_u64()

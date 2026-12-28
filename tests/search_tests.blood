@@ -1,0 +1,316 @@
+/// The motion search against the plain one, on small pictures that make it work hard.
+namespace mvu.tests
+
+/// What two frames show. Positions are in quarters of a pixel of level 0, of each plane's own.
+struct Scene {
+    d: Dice
+    /// The largest sample.
+    max: u64
+    /// 0: a flat grey, which may differ between the frames; 1: the darkest and the brightest value at random; 2: slopes;
+    /// 3: a tile of noise, repeated. Then noise of up to `noise` is added, and 1 in 256 / `specks` samples is random.
+    kind: u64
+    grey: (u64, u64)
+    waves: (i64, i64)
+    tile: (i64, i64)
+    noise: u64
+    specks: u64
+    /// How far the second frame is displaced.
+    x: i64
+    y: i64
+}
+
+/// A distance in quarters of a pixel: any, or about as far as a block at the edge of the picture may go.
+fn any_shift(mut t: std.Tape, pad: i32) -> i64 {
+    if t.pick(3) > 0 { return any_signed(mut t, 7) }
+    let far = (4 * pad).to_i64() + t.int_span(-4, 4)
+    if t.pick(2) == 0 { far } else { -far }
+}
+fn any_scene(mut t: std.Tape, g: mvu.pyramid.Geometry) -> Scene {
+    let max = if g.bits == 32 { 65535 } else { (1u64 << g.bits.to_u64()) - 1 }
+    let grey = [0u64, max / 2, max]
+    let first = t.pick(3)
+    Scene {
+        d: Dice { state: t.uint_span(1, 1u64 << 60) }
+        max
+        kind: t.pick(4)
+        grey: (grey[first], if t.pick(2) == 0 { grey[first] } else { grey[t.pick(3)] })
+        waves: (4 + any_number(mut t, 9), 4 + any_number(mut t, 9))
+        tile: (1 + any_number(mut t, 8), 1 + any_number(mut t, 8))
+        noise: [0u64, 1, 3, max / 16, max][t.pick(5)]
+        specks: [0u64, 1, 32][t.pick(3)]
+        x: any_shift(mut t, g.hpad)
+        y: any_shift(mut t, g.vpad)
+    }
+}
+/// A value between 0 and `n` that goes up and down along `v`.
+fn slope(v: i64, n: i64) -> i64 { std.num.max(split(v, 2 * n).1 - n, n - split(v, 2 * n).1) }
+@overflow(wrap)
+fn hash(x: i64, y: i64) -> u64 { ((x * 7919 + y * 104729 + 1).to_u64() * 0x9E3779B97F4A7C15) >> 32 }
+
+fn Scene.sample(mut s: Scene, second: bool, x0: i64, y0: i64) -> u64 {
+    let x = if second { x0 + s.x } else { x0 }
+    let y = if second { y0 + s.y } else { y0 }
+    let v = match s.kind {
+        0 => if second { s.grey.1 } else { s.grey.0 }
+        1 => s.d.below(2) * s.max
+        2 => (slope(x + y / 2, s.waves.0).to_u64() * s.max / s.waves.0.to_u64() + slope(y - x / 3, s.waves.1).to_u64() * s.max / s.waves.1.to_u64()) / 2
+        // A whole pixel is as good as its fractions.
+        _ => hash(split(x >> 2, s.tile.0).1, split(y >> 2, s.tile.1).1) % (s.max + 1)
+    }
+    if s.d.below(256) < s.specks { return s.d.below(s.max + 1) }
+    if s.noise == 0 { v } else { std.num.min(v + s.d.below(s.noise + 1), s.max) }
+}
+
+/// A frame of a super clip as `Super` lays it out, each plane between fences. What lies around the pixels, the ends of the
+/// rows and the spare line, is not a number for floats.
+fn Scene.frame(mut s: Scene, g: mvu.pyramid.Geometry, second: bool, align: u64) -> mvu.pyramid.Pyramid needs { std.Unsafe, mvu.vs.Libc, Pages } {
+    let planes: Vec<mvu.pyramid.Plane> = []
+    for level in 0..g.levels {
+        for plane in 0i32..3i32 {
+            let p = if level == 0 { g.base(plane) } else { planes[(level * 3 + plane - 3).to_u64()].above(g) }
+            if plane < g.planes() {
+                let z = p.bytes.to_u64()
+                let pitch = (p.full_w().to_u64() * z + align - 1) / align * align
+                let size = pitch * p.stored_h(level).to_u64()
+                let room = s.d.room(size)
+                let _ = mvu.vs.Libc.memset(room, 255, size)
+                p = mvu.pyramid.Plane { at: room, pitch, sub: pitch * p.full_h().to_u64(), ..p }
+                // Of the first frame only whole pixels are searched for.
+                for sub in 0..(if second { p.pel * p.pel } else { 1 }) {
+                    for y in 0..p.full_h() {
+                        let row = p.at + sub.to_u64() * p.sub + y.to_u64() * pitch
+                        for x in 0..p.full_w() {
+                            let at = ((4 * (x - p.hpad) + 4 / p.pel * (sub % p.pel)) * (1i32 << level), (4 * (y - p.vpad) + 4 / p.pel * (sub / p.pel)) * (1i32 << level))
+                            put(z, row, x.to_u64(), s.sample(second, at.0.to_i64(), at.1.to_i64()))
+                        }
+                    }
+                }
+            }
+            planes.push(p)
+        }
+    }
+    mvu.pyramid.Pyramid { geo: g, grid: mvu.pyramid.Grid {}, planes }
+}
+
+/// A random grid, more often of small blocks, whose overlap suits a subsampling.
+fn any_grid(mut t: std.Tape, r: (i32, i32)) -> mvu.pyramid.Grid {
+    let size = SIZES[std.num.min(t.pick(12), t.pick(12))]
+    mvu.pyramid.Grid { bx: size.0, by: size.1, ox: t.pick((size.0 / 2 / r.0 + 1).to_u64()).to_i32() * r.0, oy: t.pick((size.1 / 2 / r.1 + 1).to_u64()).to_i32() * r.1 }
+}
+/// A picture of a few blocks, with up to as many levels as fit.
+fn any_layout(mut t: std.Tape, bits: i32) -> mvu.field.Layout {
+    let r = RATIOS[t.pick(4)]
+    let grid = any_grid(mut t, r)
+    let most = if grid.bx <= 16 { 7u64 } else { if grid.bx <= 32 { 4 } else { 3 } }
+    let nx = 1 + t.pick(most).to_i32()
+    let ny = 1 + t.pick(most).to_i32()
+    let l = mvu.field.Layout { geo: mvu.pyramid.Geometry {}, grid, nx, ny, delta: 1 }
+    let w = nx * l.step_x() + grid.ox
+    let h = ny * l.step_y() + grid.oy
+    // The super clip may be larger, made for blocks of another size.
+    l.geo = mvu.pyramid.Geometry {
+        w: w + t.pick(4).to_i32() * r.0
+        h: h + t.pick(4).to_i32() * r.1
+        real_w: w
+        real_h: h
+        hpad: (1 + t.pick(8).to_i32()) * r.0
+        vpad: (1 + t.pick(8).to_i32()) * r.1
+        pel: [1i32, 2, 4][t.pick(3)]
+        levels: 1
+        chroma: if t.pick(4) > 0 { 1 } else { 0 }
+        xr: r.0
+        yr: r.1
+        bits
+    }
+    while t.pick(4) > 0 {
+        let n = l.blocks_at(l.geo.levels)
+        if n.0 < 1 || n.1 < 1 || !sound(l.geo, l.geo.levels) { break }
+        l.geo.levels += 1
+    }
+    l
+}
+/// Whether the padded chroma planes of a level reach as far as the vectors that luma allows. With a pad of 2 and
+/// subsampled chroma those of `Super` may be a row or column short, and the search, like the original's, reads past them.
+fn sound(g: mvu.pyramid.Geometry, level: i32) -> bool {
+    let y = g.base(0)
+    let c = g.base(1)
+    for _ in 0..level {
+        y = y.above(g)
+        c = c.above(g)
+    }
+    (y.w + (y.hpad >> level) - 1) / g.xr <= c.w + c.hpad && (y.h + (y.vpad >> level) - 1) / g.yr <= c.h + c.vpad
+}
+
+/// A number of up to `bits` bits, small ones as likely as large ones, and the largest of them more often than others.
+fn any_number(mut t: std.Tape, bits: u64) -> i64 {
+    let most = (1u64 << t.pick(bits + 1)) - 1
+    (if t.pick(4) == 3 { most } else { t.uint_span(0, most) }).to_i64()
+}
+fn any_signed(mut t: std.Tape, bits: u64) -> i64 { if t.pick(2) == 0 { any_number(mut t, bits) } else { -any_number(mut t, bits) } }
+/// An argument that is a SAD, scaled as the filters do it.
+fn any_sad(mut t: std.Tape, l: mvu.field.Layout) -> i64 {
+    let x = if t.pick(4) == 0 { any_signed(mut t, 31) } else { any_number(mut t, 31) }
+    mvu.analyse.to_depth(x, l.geo.bits) * (l.grid.bx * l.grid.by).to_i64() / 64
+}
+
+fn any_kind(mut t: std.Tape) -> mvu.search.Kind {
+    [mvu.search.Kind.Hex2, mvu.search.Kind.Logarithmic, mvu.search.Kind.Exhaustive, mvu.search.Kind.UnevenMultiHexagon, mvu.search.Kind.Horizontal, mvu.search.Kind.Vertical][t.pick(6)]
+}
+/// How far searches go at most, so that no trial takes long: less for large blocks, and for the slow plain SATD.
+fn reach(l: mvu.field.Layout, satd: bool) -> u64 {
+    let work = l.grid.bx * l.grid.by * (if satd { 8 } else { 1 })
+    if work <= 64 { 12 } else { if work <= 256 { 6 } else { if work <= 1024 { 3 } else { 2 } } }
+}
+/// The parameter of a search. Those that go on only while it helps take any number, up to the largest there is.
+fn any_param(mut t: std.Tape, kind: mvu.search.Kind, most: u64) -> i32 {
+    if (kind == mvu.search.Kind.Hex2 || kind == mvu.search.Kind.Logarithmic) && t.pick(4) == 3 { return [std.i32.MAX, 1 + any_number(mut t, 30).to_i32()][t.pick(2)] }
+    1 + t.pick(most).to_i32()
+}
+
+/// Often none, which leaves more ties to be decided.
+fn any_lambda(mut t: std.Tape, l: mvu.field.Layout) -> i64 {
+    if t.pick(3) == 0 { 0 } else { mvu.analyse.to_depth(any_number(mut t, 31) * (l.grid.bx * l.grid.by).to_i64() / 64, l.geo.bits) }
+}
+fn any_penalty(mut t: std.Tape) -> i32 { [0i32, 25, 256, t.pick(257).to_i32()][t.pick(4)] }
+fn any_satd(mut t: std.Tape, l: mvu.field.Layout) -> bool { l.grid.by > 2 && t.pick(8) == 7 }
+
+/// Arguments of `Analyse` from all over their range.
+fn any_rules(mut t: std.Tape, l: mvu.field.Layout) -> mvu.search.Rules {
+    let kind = any_kind(mut t)
+    let satd = any_satd(mut t, l)
+    let most = reach(l, satd)
+    let wide = 2 * most.to_i64()
+    mvu.search.Rules {
+        kind
+        param: any_param(mut t, mvu.search.Kind.Exhaustive, most)
+        pelsearch: any_param(mut t, kind, most)
+        lambda: any_lambda(mut t, l)
+        lsad: any_sad(mut t, l)
+        pnew: any_penalty(mut t)
+        pzero: any_penalty(mut t)
+        pglobal: any_penalty(mut t)
+        plevel: t.pick(3).to_i32()
+        global: t.pick(3) > 0
+        badsad: any_sad(mut t, l)
+        badrange: t.int_span(-wide, wide).to_i32()
+        meander: t.pick(3) > 0
+        trymany: t.pick(3).to_i32()
+        satd
+        depth: mvu.analyse.depth(l.geo.bits).to_i64()
+    }
+}
+
+/// The formats: 8 bits, 9 to 16, or floats.
+fn any_bits(mut t: std.Tape) -> i32 {
+    match t.pick(3) {
+        0 => 8
+        1 => 9 + t.pick(8).to_i32()
+        _ => 32
+    }
+}
+
+/// Two super clip frames; their memory belongs to the scene.
+struct Frames { cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, scene: Scene }
+fn any_frames(mut t: std.Tape, l: mvu.field.Layout) -> Frames needs { std.Unsafe, mvu.vs.Libc, Pages } {
+    let s = any_scene(mut t, l.geo)
+    let align = [32u64, 64][t.pick(2)]
+    let g = l.geo
+    // The search may have been told to ignore the chroma there is.
+    if t.pick(4) == 0 { g.chroma = 1 }
+    let cur = s.frame(g, false, align)
+    let other = s.frame(g, true, align)
+    Frames { cur, other, scene: s }
+}
+
+/// Tells the first block for which two fields differ.
+fn equal(mut t: std.Tape, got: Vec<mvu.field.Mv>, want: Vec<mvu.field.Mv>) -> bool {
+    for i in 0..want.len() {
+        let a = got[i]
+        let b = want[i]
+        if a.x != b.x || a.y != b.y || a.sad != b.sad {
+            t.show("block", "$i: ${a.x} ${a.y} sad ${a.sad}, should be ${b.x} ${b.y} sad ${b.sad}")
+            return false
+        }
+    }
+    got.len() == want.len()
+}
+
+test "the search finds what a plain one does" {
+    provide { std.Unsafe, mvu.vs.Libc, Pages } {
+        verify.property(.{ name: "run", trials: 1200 }) { mut t =>
+            let l = any_layout(mut t, any_bits(mut t))
+            let r = any_rules(mut t, l)
+            let f = any_frames(mut t, l)
+            defer f.scene.d.release()
+            match l.geo.bytes() {
+                1 => equal(mut t, mvu.search.run<u8>(f.cur, f.other, l, r), plain_run<u8>(f.cur, f.other, l, r))
+                2 => equal(mut t, mvu.search.run<u16>(f.cur, f.other, l, r), plain_run<u16>(f.cur, f.other, l, r))
+                _ => equal(mut t, mvu.search.run<f32>(f.cur, f.other, l, r), plain_run<f32>(f.cur, f.other, l, r))
+            }
+        }
+    }
+}
+
+/// `n` vectors, up to some length: from nearly all the same to nearly all different.
+fn any_vectors(mut t: std.Tape, n: u64) -> Vec<mvu.field.Mv> {
+    let most = any_number(mut t, 10).to_i32()
+    let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+    let mv: Vec<mvu.field.Mv> = []
+    for _ in 0..n {
+        let x = d.below(2 * most.to_u64() + 1).to_i32() - most
+        let y = d.below(2 * most.to_u64() + 1).to_i32() - most
+        mv.push(mvu.field.Mv { x, y, sad: d.below(1u64 << 32).to_i64() })
+    }
+    mv
+}
+
+test "a level hands on what a plain search does" {
+    verify.property(.{ name: "level", trials: 800 }) { mut t =>
+        // The pictures of the other tests have but a few blocks.
+        let nx = 1 + t.pick(16).to_i32()
+        let ny = 1 + t.pick(16).to_i32()
+        let l = mvu.search.Level { mv: any_vectors(mut t, (nx * ny).to_u64()), nx, ny }
+        let g = any_grid(mut t, RATIOS[t.pick(4)])
+        let log = t.pick(3).to_i32()
+        // Two blocks for each, or a few less or more.
+        let mx = std.num.max(2 * nx + 1 - t.pick(4).to_i32(), 1)
+        let my = std.num.max(2 * ny + 1 - t.pick(4).to_i32(), 1)
+        equal(mut t, [l.common_motion()], [common(l)]) && equal(mut t, l.predict(mx, my, g, log).mv, finer(l, mx, my, g, 1i32 << log).mv)
+    }
+}
+
+test "recalculating vectors finds what a plain search does" {
+    provide { std.Unsafe, mvu.vs.Libc, Pages } {
+        verify.property(.{ name: "redo", trials: 800 }) { mut t =>
+            let l = any_layout(mut t, any_bits(mut t))
+            l.geo.levels = 1
+            // A picture no larger than the overlap has no blocks.
+            match t.pick(40) {
+                0 => l.nx = 0
+                1 => l.ny = 0
+                _ => {}
+            }
+            // Vectors of any grid and pel will do, even of a picture of another size.
+            let from = any_layout(mut t, l.geo.bits)
+            let old = field(from, any_vectors(mut t, from.blocks()))
+            let kind = any_kind(mut t)
+            let satd = any_satd(mut t, l)
+            let r = mvu.search.Again {
+                kind
+                param: any_param(mut t, kind, reach(l, satd))
+                lambda: any_lambda(mut t, l)
+                pnew: any_penalty(mut t)
+                limit: any_sad(mut t, l)
+                smooth: t.pick(2) == 0
+                satd
+            }
+            let f = any_frames(mut t, l)
+            defer f.scene.d.release()
+            match l.geo.bytes() {
+                1 => equal(mut t, mvu.search.redo<u8>(f.cur, f.other, old, l, r), plain_redo<u8>(f.cur, f.other, old, l, r))
+                2 => equal(mut t, mvu.search.redo<u16>(f.cur, f.other, old, l, r), plain_redo<u16>(f.cur, f.other, old, l, r))
+                _ => equal(mut t, mvu.search.redo<f32>(f.cur, f.other, old, l, r), plain_redo<f32>(f.cur, f.other, old, l, r))
+            }
+        }
+    }
+}

@@ -1,0 +1,28 @@
+/// The contracts that a wrong call must run into. What they promise of results is proven by the other tests, which run
+/// with all contracts in place.
+namespace mvu.tests
+
+/// Whether `call` ends with a broken `requires`.
+fn refused(call: () -> ()) needs { std.r#test.TrapChild, std.r#test.Asserts } { std.r#test.expect_trap_kind(.RequiresViolation) { call() } }
+
+test "wrong calls run into the contracts" {
+    // Hidden from the compiler, which refuses to build calls it knows to be wrong.
+    let one = std.i32.black_box(1)
+    let g = mvu.pyramid.Grid { bx: 8, by: 8, ox: 3, oy: 4 }
+    let p = mvu.pyramid.Plane { w: 8, h: 8, hpad: 4, vpad: 4 }
+    provide { std.r#test.TrapChild } {
+        refused(|| { let _ = mvu.pyramid.log2(3 * one) })
+        refused(|| { let _ = mvu.pyramid.halved(8, 3 * one, 0) })
+        refused(|| { let _ = mvu.pyramid.halved(8, 2, -one) })
+        refused(|| { let _ = mvu.pyramid.block_span(0 * one, 8, 4) })
+        refused(|| { let _ = mvu.pyramid.block_span(8, 8, 8 * one) })
+        refused(|| { let _ = g.over((2 * one, 1)) })
+        refused(|| { let _ = p.view_from((one, 1)) })
+        refused(|| { let _ = mvu.field.Layout { geo: mvu.pyramid.Geometry {}, grid: g, nx: 1, ny: 1, delta: 1 }.blocks_at(-one) })
+        provide { std.Unsafe } { provide { mvu.vs.Libc } {
+            refused(|| { mvu.supers.extend<u8>(p, 0, 9 * one, 8) })
+            refused(|| { mvu.supers.reduce<u8>(p, p, 0, 0) })
+            refused(|| { mvu.px.copy_rows(0, 8, 0, 8, 9 * one.to_u64(), 0) })
+        } }
+    }
+}

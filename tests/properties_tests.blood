@@ -7,15 +7,16 @@ fn tabled(at: u64, g: mvu.pyramid.Grid, down: i32, across: i32, x: i32, y: i32) 
 }
 
 test "the weights of overlapping blocks add up to the whole at every pixel" {
-    provide { std.Unsafe } { provide { mvu.vs.Libc } {
+    provide { std.Unsafe } { provide { Pages } {
         for size in SIZES {
             for r in RATIOS {
                 let n = (size.0 / r.0, size.1 / r.1)
                 if n.0 < 2 { continue }
                 for overlap in 1..=std.num.max(n.0, n.1) / 2 {
                     let g = mvu.pyramid.Grid { bx: n.0, by: n.1, ox: std.num.min(overlap, n.0 / 2), oy: std.num.min(overlap, n.1 / 2) }
-                    let at = mvu.vs.Libc.malloc(mvu.mosaic.window_bytes(2, g))
-                    defer mvu.vs.Libc.free(at)
+                    let d = Dice { state: 1 }
+                    defer d.release()
+                    let at = d.room(mvu.mosaic.window_bytes(2, g))
                     mvu.mosaic.draw_windows(2, at, g)
                     // Four blocks meet where both sides overlap; `x` and `y` count from the start of the overlap.
                     for (up, low) in [(0i32, 1i32), (1, 1), (1, 2), (0, 2)] {
@@ -263,12 +264,12 @@ fn fault(f: mvu.field.Field) -> u64 {
 }
 
 test "the grid covers the picture and is no larger than needed" {
-    for size in SIZES {
-        for overlap in 0..=size.0 / 2 {
+    for size in [2i32, 4, 8, 16, 32, 64, 128] {
+        for overlap in 0..=size / 2 {
             // Pictures no larger than the overlap hold no block; `Analyse` refuses them.
             for w in overlap + 1..300 {
-                let span = mvu.pyramid.block_span(w, size.0, overlap)
-                let step = size.0 - overlap
+                let span = mvu.pyramid.block_span(w, size, overlap)
+                let step = size - overlap
                 assert span >= w && span - w < step && (span - overlap) % step == 0
             }
         }

@@ -57,6 +57,13 @@ tests/run.sh $PWD/build/mvub.so super,analyse,recalculate,degrain,compensate,mas
 - `blood test` does not know the original. It checks the vector kernels against plain formulas on random blocks, and
   properties that must hold in any case: the weights of overlapping blocks add up at every pixel, those of `Degrain` to 256,
   and no vector that passes the validation leads out of the padded planes. The first and the last go through every block size.
+  Whatever the kernels read or write there lies between two pages of memory that nobody may touch.
+  `tests/proofs_tests.blood` tries every case there is, such as all pairs of samples for SAD.
+- Functions that run once a frame, plane or row state what they need and promise (`requires`, `ensures`), also in the finished
+  plugin. A broken promise becomes an error of that frame, "internal error, please report it", and not a wrong picture.
+- `tests/search_tests.blood` holds the motion search against `tests/plain_search.blood`, which leaves nothing out and is easy to
+  check by eye: random small pictures, grids and arguments, whose vectors and SADs must be the same. The planes lie between
+  pages that nobody may touch, so a search that leaves them crashes the test. Without `--release` this takes too long.
 
 ## Speed
 

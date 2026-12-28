@@ -87,7 +87,10 @@ pub fn Making.node_at(mut m: Making, key: str, i: i32) -> u64 needs { mvu.vs.Sys
 pub fn Making.node(mut m: Making, key: str) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } { m.node_at(key, 0)? }
 
 /// `bytes` bytes that live as long as the filter; to be asked for once.
-pub fn Making.tables(mut m: Making, bytes: u64) -> u64 needs { mvu.vs.Sys } {
+pub fn Making.tables(mut m: Making, bytes: u64) -> u64 needs { mvu.vs.Sys }
+    requires m.head.tables == 0
+    ensures { r => r != 0 }
+{
     m.head.tables = mvu.vs.Libc.malloc(bytes)
     m.head.tables
 }
@@ -116,7 +119,9 @@ pub fn Making.within(m: Making, key: str, default: i32, low: i32, high: i32) -> 
     x
 }
 /// A share given in percent, 100 by default, as a number from 0 to 256.
-pub fn Making.part(m: Making, key: str) -> i32 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+pub fn Making.part(m: Making, key: str) -> i32 needs { mvu.vs.Sys } fails { mvu.vs.Bad }
+    ensures { r => r >= 0 && r <= 256 }
+{
     let x = m.args.double(key) ?? 100.0
     if !(x >= 0.0 && x <= 100.0) { fail mvu.vs.Bad { why: "$key must be between 0.0 and 100.0" } }
     (x * 256.0 / 100.0).to_i32()

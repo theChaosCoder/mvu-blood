@@ -159,7 +159,9 @@ fn Axis.weight(a: Axis, j: i32) -> f32 { (2 * j + 1 - a.size % 2).to_f32() * (0.
 
 /// Scales the values of the blocks up to the frame, linearly between their centres and constant beyond the outer ones.
 @overflow(wrap)
-fn enlarge(to: mvu.mosaic.Area, z: u64, shades: [f32], across: Axis, down: Axis) needs { mvu.vs.Sys } {
+fn enlarge(to: mvu.mosaic.Area, z: u64, shades: [f32], across: Axis, down: Axis) needs { mvu.vs.Sys }
+    requires across.step > 0 && across.step <= MAX_STEP && down.step > 0 && shades.len() == (across.n * down.n).to_u64()
+{
     // Room for whole steps of the kernels behind the last block.
     let bytes = (across.n * across.step + across.size + 32).to_u64() * 4
     let rows = mvu.vs.Libc.malloc(3 * bytes + 32 * 4 + (MAX_STEP + 8).to_u64() * 4)

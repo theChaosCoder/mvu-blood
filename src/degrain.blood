@@ -241,7 +241,10 @@ fn Spec.inside(s: Spec, n: i32, r: u64) -> bool { n + s.delta[r] >= 0 && n + s.d
 /// For every block the weights of the current frame and of the usable references, which add up to 256. The loops over 32
 /// blocks become vector code; for that, whole numbers stay in floating point until the end.
 @overflow(wrap)
-fn weigh(shares: [i32; 51], blocks: u64, fields: [mvu.field.Field], live: [u64], limits: [i64; 50]) -> Vec<u16> {
+fn weigh(shares: [i32; 51], blocks: u64, fields: [mvu.field.Field], live: [u64], limits: [i64; 50]) -> Vec<u16>
+    requires fields.len() == live.len() && live.len() <= 50
+    ensures { r => r.len() == blocks * (fields.len() + 1) }
+{
     let n = fields.len() + 1
     let out: Vec<u16> = Vec.filled(blocks * n, 0)
     let w = [[0.0f64; 32]; 51]
@@ -291,7 +294,9 @@ fn weight(most: f64, sad: f64) -> f64 {
 
 /// Renders one plane.
 @overflow(wrap)
-fn plane(s: Spec, to: mvu.mosaic.Area, p: i32, cur: mvu.pyramid.Pyramid, others: [mvu.pyramid.Pyramid], fields: [mvu.field.Field], weights: [u16]) needs { mvu.vs.Sys } {
+fn plane(s: Spec, to: mvu.mosaic.Area, p: i32, cur: mvu.pyramid.Pyramid, others: [mvu.pyramid.Pyramid], fields: [mvu.field.Field], weights: [u16]) needs { mvu.vs.Sys }
+    requires others.len() == fields.len() && others.len() <= 50
+{
     let z = s.vi.format.bytes.to_u64()
     let l = s.layout
     let ratio = s.geo.ratio(p)

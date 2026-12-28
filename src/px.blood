@@ -169,9 +169,11 @@ pub fn fill<T: std.Copy>(d: u64, n: u64, v: T) needs { std.Unsafe } {
     for i in 0..n { wr<T>(d + i * z, v.clone()) }
 }
 
-/// Copies `h` rows of `bytes` bytes.
+/// Copies `h` rows of `bytes` bytes. With a pitch `sp` of 0 it is the same one again and again.
 @overflow(wrap)
-pub fn copy_rows(d: u64, dp: u64, s: u64, sp: u64, bytes: u64, h: u64) needs { mvu.vs.Libc } {
+pub fn copy_rows(d: u64, dp: u64, s: u64, sp: u64, bytes: u64, h: u64) needs { mvu.vs.Libc }
+    requires bytes <= dp && (sp == 0 || bytes <= sp)
+{
     for y in 0..h { let _ = mvu.vs.Libc.memcpy(d + y * dp, s + y * sp, bytes) }
 }
 

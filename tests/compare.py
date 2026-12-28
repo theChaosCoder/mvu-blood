@@ -192,6 +192,9 @@ def test_super(t, A, B, fmt):
         both("rfilter", blksize=16, overlap=[8, 4], pad=[12, 6], pel=1, rfilter=rf)
     for blk, ov in (([8, 4], [2, 2]), (4, 0), ([16, 2], 0), (32, 8), ([64, 32], 16), (128, 64)):
         both("grid", blksize=blk, overlap=ov, pel=2)
+    for pel, sharp in itertools.product((2, 4), (1, 2)):
+        # So little that the filters' special cases at the border show.
+        both("narrow", blksize=8, overlap=4, pad=2, pel=pel, sharp=sharp)
     both("onelevel", blksize=8, overlap=0, onelevel=True)
     for pel in (2, 4):
         both("pelclip", blksize=8, overlap=4, pel=pel, pelclip=src.resize.Bicubic(size[0] * pel, size[1] * pel))

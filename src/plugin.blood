@@ -12,7 +12,16 @@ pub extern service Callbacks {
     @c_symbol("mvub_free") fn free() -> std.ffi.CFn<fn(u64, u64, u64)>;
 }
 
-pub bundle Env = { mvu.vs.Host, mvu.vs.Libc, Callbacks }
+/// The bodies of two callbacks, called as C functions. There a trap (a broken contract, an index out of bounds, an
+/// overflow) ends only the call, which returns 0 and leaves a code and a text behind.
+pub extern service Guarded {
+    fn create(args: u64, out: u64, id: u64, core: u64, api: u64) = "mvub_create_guarded";
+    fn frame(n: i32, reason: i32, inst: u64, ctx: u64, core: u64, api: u64) -> u64 = "mvub_frame_guarded";
+    fn trap() -> i32 = "blood_last_trap_code";
+    fn trap_text() -> u64 = "blood_last_trap_msg";
+}
+
+pub bundle Env = { mvu.vs.Host, mvu.vs.Libc, Callbacks, Guarded }
 
 pub const SUPER: u64 = 0
 pub const ANALYSE: u64 = 1
@@ -77,8 +86,22 @@ fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     }
 }
 
+/// What trapped the last call to `Guarded`, if anything did. It has to be reported: VapourSynth ends the whole process
+/// over a frame that is neither there nor refused. Frames the call held by then stay in memory.
+fn trapped() -> Option<str> needs { Guarded, std.Unsafe } {
+    if Guarded.trap() == 0 { return .None }
+    .Some("internal error, please report it: ${mvu.vs.text_at(Guarded.trap_text())}")
+}
+
 @c_fn("mvub_create")
 pub fn on_create(args: u64, out: u64, id: u64, core: u64, api: u64) {
+    provide { std.Unsafe } { provide { Env } {
+        Guarded.create(args, out, id, core, api)
+        if trapped() is .Some(why) { mvu.vs.Map { vs: mvu.vs.Vs { api, core }, at: out }.set_error("${entry(id).name}: $why") }
+    } }
+}
+@c_fn("mvub_create_guarded")
+pub fn create_guarded(args: u64, out: u64, id: u64, core: u64, api: u64) {
     provide { std.Unsafe } { provide { Env } {
         let v = mvu.vs.Vs { api, core }
         let a = mvu.vs.Map { vs: v, at: args }
@@ -98,10 +121,20 @@ pub fn on_create(args: u64, out: u64, id: u64, core: u64, api: u64) {
 @c_fn("mvub_frame")
 pub fn on_frame(n: i32, reason: i32, inst: u64, _data: u64, ctx: u64, core: u64, api: u64) -> u64 {
     provide { std.Unsafe } { provide { Env } {
+        let f = Guarded.frame(n, reason, inst, ctx, core, api)
+        if trapped() is .Some(why) { call(n, reason, inst, ctx, core, api).refuse(why) } else { f }
+    } }
+}
+@c_fn("mvub_frame_guarded")
+pub fn frame_guarded(n: i32, reason: i32, inst: u64, ctx: u64, core: u64, api: u64) -> u64 {
+    provide { std.Unsafe } { provide { Env } {
         if reason != mvu.vs.INITIAL && reason != mvu.vs.READY { return 0 }
-        let c = mvu.filter.Call { vs: mvu.vs.Vs { api, core }, n, ready: reason == mvu.vs.READY, ctx, inst }
+        let c = call(n, reason, inst, ctx, core, api)
         frame(c) catch { mvu.vs.Bad { why } => c.refuse(why) }
     } }
+}
+fn call(n: i32, reason: i32, inst: u64, ctx: u64, core: u64, api: u64) -> mvu.filter.Call {
+    mvu.filter.Call { vs: mvu.vs.Vs { api, core }, n, ready: reason == mvu.vs.READY, ctx, inst }
 }
 
 @c_fn("mvub_free")

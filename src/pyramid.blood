@@ -64,7 +64,9 @@ pub struct Grid {
     pub oy: i32 = 0
 }
 /// The same blocks in a subsampled plane.
-pub fn Grid.over(g: Grid, ratio: (i32, i32)) -> Grid { Grid { bx: g.bx / ratio.0, by: g.by / ratio.1, ox: g.ox / ratio.0, oy: g.oy / ratio.1 } }
+pub fn Grid.over(g: Grid, ratio: (i32, i32)) -> Grid
+    requires g.bx % ratio.0 == 0 && g.by % ratio.1 == 0 && g.ox % ratio.0 == 0 && g.oy % ratio.1 == 0
+{ Grid { bx: g.bx / ratio.0, by: g.by / ratio.1, ox: g.ox / ratio.0, oy: g.oy / ratio.1 } }
 pub fn Grid.each(mut g: Grid, f: (str, mut i32) -> ()) {
     f("BlkSizeX", mut g.bx)
     f("BlkSizeY", mut g.by)
@@ -94,14 +96,20 @@ pub fn mvu.filter.Making.grid(m: mvu.filter.Making, default: Grid, f: mvu.vs.For
 }
 
 /// The smallest span of a block grid that covers `size` pixels.
-pub fn block_span(size: i32, blk: i32, overlap: i32) -> i32 {
+pub fn block_span(size: i32, blk: i32, overlap: i32) -> i32
+    requires size > 0 && overlap >= 0 && overlap < blk
+    ensures { r => r >= size && r - size < blk - overlap }
+{
     let step = blk - overlap
     let whole = step * ((size - overlap) / step) + overlap
     if whole < size { whole + step } else { size }
 }
 
-/// A plane dimension one level further up.
-pub fn halved(size: i32, ratio: i32, pad: i32) -> i32 {
+/// A plane dimension one level further up. Twice as much lies in the plane below, padding included.
+pub fn halved(size: i32, ratio: i32, pad: i32) -> i32
+    requires size >= 0 && (ratio == 1 || ratio == 2) && pad >= 0
+    ensures { r => r >= 0 && r - pad <= size - r }
+{
     let units = size / ratio
     (if pad >= ratio { (units + 1) / 2 } else { units / 2 }) * ratio
 }
@@ -133,7 +141,9 @@ pub fn Plane.reach(p: Plane, from: u64, log: i32, x: i32, y: i32) -> u64 {
     from + sub * p.sub + (y >> log).to_i64().to_u64() * p.pitch + ((x >> log) * p.bytes).to_i64().to_u64()
 }
 /// The binary logarithm of a `pel` or a subsampling ratio.
-pub fn log2(n: i32) -> i32 { if n >= 4 { 2 } else { if n >= 2 { 1 } else { 0 } } }
+pub fn log2(n: i32) -> i32
+    requires n == 1 || n == 2 || n == 4
+{ if n >= 4 { 2 } else { if n >= 2 { 1 } else { 0 } } }
 
 /// A plane addressed by positions and vectors of luma.
 @derive(Copy)
@@ -145,7 +155,9 @@ pub struct View {
     across: i32
     down: i32
 }
-pub fn Plane.view_from(p: Plane, ratio: (i32, i32)) -> View { View { plane: p, first: p.inner(), log: log2(p.pel), across: log2(ratio.0), down: log2(ratio.1) } }
+pub fn Plane.view_from(p: Plane, ratio: (i32, i32)) -> View
+    requires p.at != 0
+{ View { plane: p, first: p.inner(), log: log2(p.pel), across: log2(ratio.0), down: log2(ratio.1) } }
 /// The pixel that vector `vx`, `vy` leads to from luma pixel `x`, `y`. Chroma positions are rounded down.
 @inline(always) @overflow(wrap)
 pub fn View.target(v: View, x: i32, y: i32, vx: i32, vy: i32) -> u64 { v.plane.reach(v.first, v.log, ((x << v.log) + vx) >> v.across, ((y << v.log) + vy) >> v.down) }
@@ -161,8 +173,11 @@ pub fn Geometry.base(g: Geometry, plane: i32) -> Plane {
 }
 /// The same plane one level further up.
 pub fn Plane.above(p: Plane, g: Geometry) -> Plane { Plane { w: halved(p.w, g.xr, p.hpad), h: halved(p.h, g.yr, p.vpad), pel: 1, ..p } }
-/// The plane as laid out in a frame.
-pub fn Plane.placed(p: Plane, v: mvu.vs.Vs, frame: u64, at: u64) -> Plane needs { mvu.vs.Sys } {
+/// The plane as laid out in a frame. The kernels take pitches that `mvu.px.span` leaves as they are.
+pub fn Plane.placed(p: Plane, v: mvu.vs.Vs, frame: u64, at: u64) -> Plane needs { mvu.vs.Sys }
+    requires at != 0
+    ensures { r => r.pitch >= (p.full_w() * p.bytes).to_u64() && r.pitch == mvu.px.span(r.pitch) }
+{
     let pitch = v.stride(frame, 0)
     Plane { at, pitch, sub: pitch * p.full_h().to_u64(), ..p }
 }
@@ -175,7 +190,9 @@ pub struct Pyramid {
     /// Three planes for every level.
     planes: Vec<Plane>
 }
-pub fn Pyramid.plane(p: Pyramid, level: i32, plane: i32) -> Plane { p.planes[(level * 3 + plane).to_u64()] }
+pub fn Pyramid.plane(p: Pyramid, level: i32, plane: i32) -> Plane
+    requires level >= 0 && plane >= 0 && plane < 3
+{ p.planes[(level * 3 + plane).to_u64()] }
 
 /// Reads a super clip frame, `levels` levels at most. The planes live as long as the frame.
 pub fn load(v: mvu.vs.Vs, frame: u64, prefix: str, levels: i32) -> Pyramid needs { mvu.vs.Sys } fails { mvu.vs.Bad } {

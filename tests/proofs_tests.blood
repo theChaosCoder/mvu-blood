@@ -1,0 +1,373 @@
+/// Proofs by trying every case there is, on the kernels themselves. Where that would take too long, a comment says why
+/// the cases tried are enough.
+namespace mvu.tests
+
+fn sad(z: u64, s: u64, r: u64, pitch: u64, w: u64, h: u64) -> u64 needs { std.Unsafe } {
+    (if z == 1 { mvu.block.sad<u8>(s, r, pitch * z, w, h) } else { mvu.block.sad<u16>(s, r, pitch * z, w, h) }).to_u64()
+}
+fn satd(z: u64, s: u64, r: u64, pitch: u64, w: u64, h: u64) -> u64 needs { std.Unsafe } {
+    (if z == 1 { mvu.block.satd<u8>(s, r, pitch * z, w, h) } else { mvu.block.satd<u16>(s, r, pitch * z, w, h) }).to_u64()
+}
+fn paint(z: u64, at: u64, n: u64, v: u64) needs { std.Unsafe } { if z == 1 { mvu.px.fill<u8>(at, n, v.to_u8()) } else { mvu.px.fill<u16>(at, n, v.to_u16()) } }
+fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// The samples where something happens: a carry, a change of sign, the ends of the range.
+fn edges(z: u64) -> Vec<u64> {
+    let half = (top(z) + 1) / 2
+    [0, 1, half - 1, half, top(z)]
+}
+
+/// Lets one sample after the other of two equal blocks take all pairs of `values`, and tells where SAD is not their
+/// difference.
+fn lone_pairs(z: u64, w: u64, h: u64, values: [u64]) -> str needs { std.Unsafe, Pages } {
+    let d = Dice { state: 1 }
+    defer d.release()
+    let pitch = w + 5
+    let s = d.plane(z, w * h, 0)
+    let r = d.block(z, pitch, w, h, 0)
+    for i in 0..w * h { put(z, r, i / w * pitch + i % w, get(z, s, i).to_u64()) }
+    for i in 0..w * h {
+        let at = i / w * pitch + i % w
+        let own = get(z, s, i).to_u64()
+        for a in values {
+            put(z, s, i, a)
+            for b in values {
+                put(z, r, at, b)
+                let got = sad(z, s, r, pitch, w, h)
+                if got != apart(a, b) { return "${w}x$h: $got for sample $i of $a and $b" }
+            }
+        }
+        put(z, s, i, own)
+        put(z, r, at, own)
+    }
+    ""
+}
+
+test "SAD of bytes counts pairs of samples right in every lane of a block" {
+    let all: Vec<u64> = []
+    for v in 0u64..256u64 { all.push(v) }
+    provide { std.Unsafe } { provide { Pages } {
+        // All pairs for all lanes of two vectors. In larger blocks a lane that is wrong for a pair shows in the next test,
+        // unless another one is as wrong the other way round, so here the critical pairs are enough.
+        for size in shapes() { assert lone_pairs(1, size.0, size.1, if size.0 * size.1 <= 64 { all } else { edges(1) }) == "" }
+    } }
+}
+test "SAD of bytes adds every pair of samples up in all lanes together" {
+    provide { std.Unsafe } { provide { Pages } {
+        for size in shapes() {
+            let d = Dice { state: 1 }
+            defer d.release()
+            let n = size.0 * size.1
+            // One block for each value.
+            let r = d.room(256 * n)
+            for b in 0u64..256u64 { paint(1, r + b * n, n, b) }
+            let s = d.room(n)
+            for a in 0u64..256u64 {
+                paint(1, s, n, a)
+                for b in 0u64..256u64 { assert sad(1, s, r + b * n, size.0, size.0, size.1) == n * apart(a, b) }
+            }
+        }
+    } }
+}
+
+/// The sums of the distances between a number and `n` in a row, by how much larger than the first of them it is: from
+/// -65536 on.
+@overflow(wrap)
+fn distances(n: i32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for by in -65536i32..65536i32 {
+        let sum = 0i32
+        for i in 0..n { sum += std.num.max(by - i, i - by) }
+        out.push(sum.to_u64())
+    }
+    out
+}
+
+test "SAD of 16-bit samples adds every pair of values up, and counts the critical ones right in every lane" {
+    provide { std.Unsafe } { provide { Pages } {
+        let d = Dice { state: 1 }
+        defer d.release()
+        let ramp = d.room(65536 * 2)
+        for v in 0u64..65536u64 { put(2, ramp, v, v) }
+        let block = d.room(256 * 2)
+        let want = distances(256)
+        for a in 0u64..65536u64 {
+            paint(2, block, 256, a)
+            for run in 0u64..256u64 { assert sad(2, block, ramp + 512 * run, 16, 16, 16) == want[65536 + a - 256 * run] }
+        }
+        // Blocks of all sizes take the same few instructions, sample by sample: the difference as that of the larger and
+        // the smaller, compared as signed numbers after a shift by half the range. What can go wrong depends on where the
+        // two lie to the middle and to the ends.
+        for size in shapes() { assert lone_pairs(2, size.0, size.1, edges(2)) == "" }
+    } }
+}
+
+/// Makes two blocks that differ as much as they can: the first has the largest sample where `up` says so, and 0 elsewhere.
+@inline
+fn contrast(z: u64, a: u64, b: u64, w: u64, h: u64, up: (u64, u64) -> bool) needs { std.Unsafe } {
+    for i in 0..w * h {
+        let more = up(i % w, i / w)
+        put(z, a, i, if more { top(z) } else { 0 })
+        put(z, b, i, if more { 0 } else { top(z) })
+    }
+}
+
+test "the largest SAD fits, for every block size" {
+    provide { std.Unsafe } { provide { Pages } {
+        for size in shapes() {
+            for z in [1u64, 2] {
+                let d = Dice { state: 1 }
+                defer d.release()
+                let n = size.0 * size.1
+                let a = d.room(n * z)
+                let b = d.room(n * z)
+                contrast(z, a, b, size.0, size.1) { _x, _y => true }
+                assert sad(z, a, b, size.0, size.0, size.1) == n * top(z)
+                assert sad(z, b, a, size.0, size.0, size.1) == n * top(z)
+            }
+        }
+    } }
+}
+test "the largest SATD fits, for every block size" {
+    provide { std.Unsafe } { provide { Pages } {
+        for size in SIZES {
+            if size.1 == 2 { continue }
+            for z in [1u64, 2] {
+                let d = Dice { state: 1 }
+                defer d.release()
+                let w = size.0.to_u64()
+                let h = size.1.to_u64()
+                let a = d.room(w * h * z)
+                let b = d.room(w * h * z)
+                contrast(z, a, b, w, h) { _x, _y => true }
+                assert satd(z, a, b, w, w, h) == w * h * top(z) / 2
+                assert satd(z, b, a, w, w, h) == w * h * top(z) / 2
+                // With these signs all 16 coefficients of a 4x4 block have the same size. By Parseval's theorem no
+                // differences can have a larger sum.
+                contrast(z, a, b, w, h) { x, y => (x & (x >> 1) & 1) ^ (y & (y >> 1) & 1) == 1 }
+                assert satd(z, a, b, w, w, h) == w * h * top(z) * 2
+                assert satd(z, b, a, w, w, h) == w * h * top(z) * 2
+            }
+        }
+    } }
+}
+/// Every step of the transform adds up differences with signs, or magnitudes of such sums. So none can become larger than
+/// it does for some block of nothing but largest differences.
+test "no step of SATD overflows, whatever the signs of the differences" {
+    provide { std.Unsafe } { provide { Pages } {
+        for size in [(4u64, 4u64), (8, 4), (8, 8)] {
+            for z in [1u64, 2] {
+                let d = Dice { state: 1 }
+                defer d.release()
+                let a = d.room(size.0 * size.1 * z)
+                let b = d.room(size.0 * size.1 * z)
+                for signs in 0u64..65536u64 {
+                    contrast(z, a, b, size.0, size.1) { x, y => (signs >> (y % 4 * 4 + x % 4)) & 1 == 1 }
+                    assert satd(z, a, b, size.0, size.0, size.1).to_f64() == plain_satd(z, a, b, size.0, size.0, size.1)
+                }
+            }
+        }
+    } }
+}
+
+test "the mean of two rows is that of every pair of bytes, rounded up" {
+    provide { std.Unsafe } { provide { Pages } {
+        let d = Dice { state: 1 }
+        defer d.release()
+        let other = d.room(32)
+        assert every_pair(1, 255, 1, 32, { samples, k, to =>
+            paint(1, other, 32, k)
+            mvu.px.mean_row<u8>(to, samples, other, 32)
+        }, { p, k => (p + k + 1) / 2 }) == ""
+    } }
+}
+
+/// Sends `n` samples through every loop over rows, each of which goes in wide steps and has to end somehow.
+fn rows<T: mvu.px.Px + std.Copy>(mut d: Dice, n: u64) -> bool needs { std.Unsafe, mvu.vs.Libc, Pages } {
+    let z = std.mem.size_of<T>()
+    let a = d.plane(z, n, 0)
+    let b = d.plane(z, n, 0)
+    let to = d.room(n * z)
+    let ok = true
+    mvu.px.mean_row<T>(to, a, b, n)
+    for i in 0..n {
+        let mean = (get(z, a, i) + get(z, b, i)) / 2.0
+        ok = ok && near(get(z, to, i), if z == 4 { mean } else { std.f64.floor(mean + 0.5) }, 1e-6)
+    }
+    let wide = d.plane(z, 2 * n - 1, 0)
+    mvu.px.every2<T>(to, n, wide)
+    for i in 0..n { ok = ok && get(z, to, i) == get(z, wide, 2 * i) }
+    mvu.px.row32(z, to, n, d.room(32 * z)) { place, first => for i in 0u64..32u64 { put(z, place, i, first + i) } }
+    for i in 0..n { ok = ok && near(get(z, to, i) * (if z == 4 { 65535.0 } else { 1.0 }), i.to_f64(), 1e-3) }
+    ok
+}
+test "rows of any length are written up to their last pixel, and no further" {
+    provide { std.Unsafe } { provide { mvu.vs.Libc, Pages } {
+        for n in 1u64..=130u64 {
+            // Often enough for fences at either end.
+            for turn in 1u64..=8u64 {
+                let d = Dice { state: 1000 * n + turn }
+                defer d.release()
+                assert rows<u8>(mut d, n) && rows<u16>(mut d, n) && rows<f32>(mut d, n)
+            }
+        }
+    } }
+}
+
+/// The largest whole number up to `a` / `b`.
+fn floored(a: i32, b: i32) -> i32 { (a - (a % b + b) % b) / b }
+
+test "vectors lead where plain divisions say" {
+    for pel in [1i32, 2, 4] {
+        for bytes in [1i32, 2, 4] {
+            for r in RATIOS {
+                let p = mvu.pyramid.Plane { at: 1 << 40, pitch: 1000, sub: 50000, w: 90, h: 40, hpad: 5, vpad: 3, pel, bytes }
+                let first = p.at + 3 * p.pitch + 5 * bytes.to_u64()
+                assert p.inner() == first
+                let v = p.view_from(r)
+                for (x, y) in [(0i32, 0i32), (2, 4), (6, 2), (64, 32)] {
+                    for vx in -70i32..=70i32 {
+                        for vy in -70i32..=70i32 {
+                            assert v.target(x, y, vx, vy) == plain_target(p, first, floored(x * pel + vx, r.0), floored(y * pel + vy, r.1))
+                            assert p.reach(first + x.to_u64(), mvu.pyramid.log2(pel), vx, vy) == plain_target(p, first + x.to_u64(), vx, vy)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+/// The place `x`, `y` sub-pixels from `from`.
+fn plain_target(p: mvu.pyramid.Plane, from: u64, x: i32, y: i32) -> u64 {
+    let whole = (floored(x, p.pel), floored(y, p.pel))
+    let part = (y - whole.1 * p.pel) * p.pel + x - whole.0 * p.pel
+    (from.to_i64() + part.to_i64() * p.sub.to_i64() + whole.1.to_i64() * p.pitch.to_i64() + (whole.0 * p.bytes).to_i64()).to_u64()
+}
+
+test "a level has half the size of the one below, and needs no more than its padding" {
+    for ratio in [1i32, 2] {
+        for pad in 0i32..6i32 {
+            for size in 0i32..5000i32 {
+                let half = mvu.pyramid.halved(size, ratio, pad)
+                assert half % ratio == 0
+                let past = 2 * (half / ratio) - size / ratio
+                assert past == 0 || past == (if pad >= ratio { 1 } else { -1 })
+                // `reduce` reads this far.
+                assert 2 * half <= size + pad
+            }
+        }
+    }
+}
+
+/// Runs the plugin's own steps on random samples: a super clip frame, every plane of it between fences, the sub-pel planes
+/// too. Not even the spare line of level 0 is there.
+fn Dice.pyramid<T: mvu.px.Px + std.Copy>(mut d: Dice, g: mvu.pyramid.Geometry, grid: mvu.pyramid.Grid, how: u64) -> mvu.pyramid.Pyramid needs { std.Unsafe, mvu.vs.Libc, Pages } {
+    let z = std.mem.size_of<T>()
+    let out = mvu.pyramid.Pyramid { geo: g, grid, planes: [] }
+    let rows = d.room(g.w.to_u64() * z * 4)
+    for level in 0..g.levels {
+        for plane in 0i32..3i32 {
+            let below = if level == 0 { g.base(plane) } else { out.plane(level - 1, plane) }
+            let p = if level == 0 { below } else { below.above(g) }
+            if plane < g.planes() {
+                p.pitch = (p.full_w().to_u64() + d.below(40)) * z
+                let n = p.pitch / z * (p.full_h().to_u64() - 1) + p.full_w().to_u64()
+                let many = (p.pel * p.pel).to_u64()
+                let (at, sub) = d.rooms(n * z, many)
+                p.at = at
+                p.sub = sub
+                for i in 0..many { d.strew(z, at + i * sub, n, how) }
+                if level == 0 {
+                    let r = g.ratio(plane)
+                    let w = g.real_w / r.0
+                    let h = g.real_h / r.1
+                    mvu.supers.extend<T>(p, 0, w, h)
+                    if d.below(3) > 0 { mvu.supers.refine<T>(p, d.below(3).to_i32(), g.bits) } else {
+                        let pitch = (w * p.pel).to_u64() + d.below(40)
+                        mvu.supers.split<T>(p, d.block(z, pitch, (w * p.pel).to_u64(), (h * p.pel).to_u64(), how), pitch * z, w, h)
+                    }
+                } else {
+                    mvu.supers.reduce<T>(p, below, d.below(3).to_i32(), rows)
+                    mvu.supers.extend<T>(p, 0, p.w, p.h)
+                }
+            }
+            out.planes.push(p)
+        }
+    }
+    out
+}
+fn Dice.grid(mut d: Dice, r: (i32, i32)) -> mvu.pyramid.Grid {
+    let size = SIZES[d.below(12)]
+    let part = (d.below((size.0 / 2 / r.0 + 1).to_u64()).to_i32(), d.below((size.1 / 2 / r.1 + 1).to_u64()).to_i32())
+    mvu.pyramid.Grid { bx: size.0, by: size.1, ox: part.0 * r.0, oy: part.1 * r.1 }
+}
+
+test "making super clips and searching them never leaves the planes, and finds vectors that pass the validation" {
+    provide { std.Unsafe } { provide { mvu.vs.Libc, Pages } {
+        verify.property(.{ name: "search", trials: 300 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            defer d.release()
+            match t.pick(3) {
+                0 => searched<u8>(mut d, 8)
+                1 => searched<u16>(mut d, 16)
+                _ => searched<f32>(mut d, 32)
+            }
+        }
+    } }
+}
+/// Mostly nothing, as the least padding is the hardest case.
+fn Dice.spare(mut d: Dice) -> i32 { if d.below(2) == 0 { 0 } else { d.below(9).to_i32() } }
+fn searched<T: mvu.px.Px + std.Copy>(mut d: Dice, bits: i32) -> bool needs { std.Unsafe, mvu.vs.Libc, Pages } {
+    let r = RATIOS[d.below(4)]
+    let grid = d.grid(r)
+    // From one block to about three, in any phase of the grid.
+    let real = (grid.ox / r.0 + 1 + d.below((3 * grid.bx / r.0).to_u64()).to_i32(), grid.oy / r.1 + 1 + d.below((3 * grid.by / r.1).to_u64()).to_i32())
+    let g = mvu.pyramid.Geometry {
+        real_w: real.0 * r.0
+        real_h: real.1 * r.1
+        // At least two pixels of padding in subsampled planes. With one (`pad` = 2) coarse chroma levels are rounded down
+        // where luma is rounded up, as in the original, with which super clips are exchangeable. Then a block at the end
+        // of a plane may read a pixel behind it, and tiny planes shrink to nothing, which `reduce` does not expect.
+        hpad: r.0 * (r.0 + d.spare())
+        vpad: r.1 * (r.1 + d.spare())
+        pel: [1i32, 2, 4][d.below(3)]
+        chroma: d.below(2).to_i32()
+        xr: r.0
+        yr: r.1
+        bits
+    }
+    g.w = mvu.pyramid.block_span(g.real_w, grid.bx, grid.ox)
+    g.h = mvu.pyramid.block_span(g.real_h, grid.by, grid.oy)
+    g.levels = mvu.supers.max_levels(g.real_w, g.real_h, g.xr, g.yr, mvu.supers.Spec { clip: 0, pelclip: 0, hpad: g.hpad, vpad: g.vpad, pel: g.pel, levels: 1, sharp: 0, rfilter: 0, grid })
+    let how = d.below(3)
+    let cur = d.pyramid<T>(g, grid, how)
+    let other = d.pyramid<T>(g, grid, how)
+    let l = mvu.field.lay_out(g, grid, d.below(4) > 0, 1) catch { mvu.vs.Bad { why: _ } => return false }
+    l.geo.levels = mvu.analyse.levels_of(l, 0, g.levels) catch { mvu.vs.Bad { why: _ } => return false }
+    let kind = mvu.search.kind_of(d.below(6).to_i32()) catch { mvu.vs.Bad { why: _ } => return false }
+    let rules = mvu.search.Rules {
+        kind
+        param: 1 + d.below(8).to_i32()
+        pelsearch: 1 + d.below(8).to_i32()
+        lambda: d.below(2000).to_i64()
+        lsad: d.below(5000).to_i64()
+        pnew: d.below(257).to_i32()
+        pzero: d.below(257).to_i32()
+        pglobal: d.below(257).to_i32()
+        plevel: d.below(3).to_i32()
+        global: d.below(2) == 0
+        badsad: d.below(1000).to_i64()
+        badrange: d.below(20).to_i32() - 10
+        meander: d.below(2) == 0
+        trymany: d.below(3).to_i32()
+        satd: grid.by != 2 && d.below(2) == 0
+        depth: std.num.min(16i32, bits).to_i64()
+    }
+    let found = field(l, mvu.search.run<T>(cur, other, l, rules))
+    if !passes(found) { return false }
+    // The same frames searched again with other blocks, where those fit.
+    let again = d.grid(r)
+    let m = mvu.field.lay_out(g, again, d.below(4) > 0, 1) catch { mvu.vs.Bad { why: _ } => return true }
+    let more = mvu.search.Again { kind, param: rules.param, lambda: rules.lambda, pnew: rules.pnew, limit: rules.badsad, smooth: d.below(2) == 0, satd: again.by != 2 && rules.satd }
+    passes(field(m, mvu.search.redo<T>(cur, other, found, m, more)))
+}
