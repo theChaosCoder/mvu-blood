@@ -123,7 +123,7 @@ pub fn Search.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i
         kind
         param
         // A shorter search finds fewer blocks that only look alike, so it needs less of a penalty against them.
-        pnew: (if usual { 3 * pnew / 4 } else { pnew }).to_i64()
+        pnew: (if usual { 2 * pnew / 3 } else { pnew }).to_i64()
         usual
         size: [(0, 0); 2]
         first: [NOWHERE; 2]
@@ -333,6 +333,7 @@ fn Search.start<T: std.Copy>(mut s: Search, m: mvu.field.Mv, price: i64) needs {
     let sad = o[0] + s.tint
     s.best = mvu.field.Mv { sad, ..m }
     s.cost = sad + ((price * sad) >> 8)
+    s.luma_cost = o[0] + ((price * o[0]) >> 8)
 }
 /// Makes the cheapest of these vectors the best one: `first`, `common` and the prediction, each with a price of its own, and
 /// those in `near`, for which the distance counts. Among equals the first wins.
@@ -682,6 +683,15 @@ fn Search.refine<T: std.Copy>(mut s: Search) needs { std.Unsafe } {
     s.settle<T>(s.pnew)
 }
 
+/// Whether the best start matches about as well as the better one of two neighbours does after its search: then a search
+/// of its own hardly helps. Of large blocks it need not be quite as good, since they gain less. Where every match is as
+/// bad as `lsad` allows for or worse, as under strong noise, being no worse than the neighbours says little.
+@overflow(wrap)
+fn Search.good_enough(s: Search, a: i64, b: i64, lsad: i64) -> bool {
+    let slack = std.num.min(s.grid.bx * s.grid.by, 256) / 10
+    s.best.sad << 2 <= 7 * lsad && s.best.sad << 8 <= std.num.min(a, b) * (256 + slack).to_i64()
+}
+
 /// Refines by luma alone, which takes half the time: chroma has its say about the start, and about whether the result is
 /// better than that.
 @overflow(wrap)
@@ -1026,7 +1036,7 @@ fn Search.search_block<T: std.Copy>(mut s: Search, mut l: Level, r: Rules, bx: i
     } else {
         // The usual search leaves zero to the coarser levels, where it is as good.
         if s.kind == Kind.Cross { s.open<T>(global, pglobal, global, pglobal, near) } else { s.open<T>(none, pzero, global, pglobal, near) }
-        if s.usual { s.refine_by_luma<T>() } else { s.refine<T>() }
+        if !s.usual { s.refine<T>() } else { if !s.good_enough(near[1].sad, near[2].sad, r.lsad) { s.refine_by_luma<T>() } }
     }
 
     let found = s.best.sad
@@ -1067,10 +1077,13 @@ pub fn redo<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, o
     requires old.mv.len() == (old.layout.nx * old.layout.ny).to_u64()
     ensures { r => r.len() == (l.nx * l.ny).to_u64() }
 {
-    let s = Search.new(cur, other, 0, l.grid, l.geo.chroma != 0, r.satd, r.kind, r.param, r.pnew, false)
+    let usual = r.usual(l.grid)
+    // The vectors to start from went through a search already, so finding a better one is less of a surprise.
+    let pnew = if usual { 3 * r.pnew / 4 } else { r.pnew }
+    let s = Search.new(cur, other, 0, l.grid, l.geo.chroma != 0, r.satd, if usual { Kind.Cross } else { r.kind }, r.param, pnew, usual)
     s.measure(l.nx, l.ny, l.geo.hpad, l.geo.vpad)
     let from = mvu.pyramid.log2(old.layout.geo.pel)
-    let base = r.lambda / (1i64 << (2 * s.log).to_i64())
+    let base = (if usual { by_luma(r.lambda, l.geo) } else { r.lambda }) / (1i64 << (2 * s.log).to_i64())
     let out = Level { mv: Vec.filled(l.blocks(), mvu.field.Mv {}), nx: l.nx, ny: l.ny }
     let columns: Vec<mvu.field.Place> = Vec.with_capacity(l.nx.to_u64())
     for bx in 0..l.nx { columns.push(old.column(l, bx)) }
@@ -1088,7 +1101,7 @@ pub fn redo<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, o
             s.enter(bx, by, l.geo.hpad, l.geo.vpad)
             s.pred = s.clipped(out.mv[at])
             s.start<T>(s.pred, 0)
-            if s.best.sad > r.limit { s.refine<T>() }
+            if s.best.sad > r.limit { if usual { s.refine_by_luma<T>() } else { s.refine<T>() } }
             out.mv[at] = s.best
         }
     }
@@ -1106,6 +1119,8 @@ pub struct Again {
     pub smooth: bool
     pub satd: bool
 }
+/// Whether nobody asked for more than the usual search. Blocks smaller than 8x8 lose too much by its shortcuts.
+fn Again.usual(r: Again, g: mvu.pyramid.Grid) -> bool { r.kind == Kind.Hex2 && r.param <= 2 && g.bx * g.by >= 64 }
 
 /// A vector component in units of another pel, rounded to the nearest, halves away from zero.
 fn rescale(v: i32, from: i32, to: i32) -> i32 {

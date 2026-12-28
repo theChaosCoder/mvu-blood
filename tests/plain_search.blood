@@ -44,7 +44,7 @@ fn Plain.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i32, l
         satd
         kind
         param: param.to_i64()
-        pnew: (if usual { pnew * 3 / 4 } else { pnew }).to_i64()
+        pnew: (if usual { pnew * 2 / 3 } else { pnew }).to_i64()
         usual
         colours: l.geo.chroma != 0
         room
@@ -495,7 +495,10 @@ fn Plain.whole_block<T: mvu.px.Px + std.Copy>(mut s: Plain, mut l: mvu.search.Le
         if kept.1 <= huge { s.best = kept.0 }
         s.cost = kept.1
     } else {
-        s.improve<T>()
+        // Where it matches about as well as the better neighbour, and not badly, a search of its own hardly helps.
+        let slack = 256 + std.num.min(s.grid.bx * s.grid.by, 256) / 10
+        let good = s.best.sad * 4 <= r.lsad * 7 && s.best.sad * 256 <= std.num.min(near[1].sad, near[2].sad) * slack.to_i64()
+        if !s.usual || !good { s.improve<T>() }
     }
 
     // A bad match, by a measure that rises with their number, is worth a wide search around zero; not in the first two blocks.
@@ -531,13 +534,14 @@ fn in_pel(v: i32, from: i32, to: i32) -> i32 {
 fn plain_redo<T: mvu.px.Px + std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, old: mvu.field.Field, l: mvu.field.Layout, r: mvu.search.Again) -> Vec<mvu.field.Mv> needs { std.Unsafe, mvu.vs.Libc } {
     let room = mvu.vs.Libc.malloc((l.grid.bx * l.grid.by).to_u64() * 4)
     defer mvu.vs.Libc.free(room)
-    let s = Plain.new(cur, other, 0, l, r.satd, r.kind, r.param, r.pnew, false, room)
+    let usual = r.kind == mvu.search.Kind.Hex2 && r.param <= 2 && l.grid.bx * l.grid.by >= 64
+    let s = Plain.new(cur, other, 0, l, r.satd, if usual { mvu.search.Kind.Cross } else { r.kind }, r.param, if usual { r.pnew * 3 / 4 } else { r.pnew }, usual, room)
     let pel = s.cur[0].pel
     let out: Vec<mvu.field.Mv> = []
     for by in 0..l.ny {
         for bx in 0..l.nx {
             s.enter(bx, by, l.geo.hpad, l.geo.vpad)
-            s.lambda = if by == 0 { 0 } else { r.lambda / (pel * pel).to_i64() }
+            s.lambda = if by == 0 { 0 } else { lambda_for(usual, r.lambda, l) / (pel * pel).to_i64() }
             let m = if r.smooth { old.between(old.column(l, bx), old.row(l, by)) } else { old.nearest(old.column(l, bx), old.row(l, by)) }
             s.pred = s.clipped(mvu.field.Mv { x: in_pel(m.x, old.layout.geo.pel, pel), y: in_pel(m.y, old.layout.geo.pel, pel) })
             s.start<T>(s.pred, 0, true)

@@ -392,8 +392,10 @@ def test_recalculate(t, A, B, fmt):
         s = keep(A.Super(clip, **{"blksize": 8, "overlap": 4, "pad": 16, **sup}))
         v = keep(A.Analyse(s, **first))
         r = keep(A.Super(clip, **{"blksize": 8, "overlap": 4, "pad": 16, **sup, **new})) if new else s
+        blk = {"blksize": 8, **sup, **new, **kw}["blksize"]
+        large = (blk ** 2 if isinstance(blk, int) else blk[0] * blk[1]) >= 64
         t.case(f"{fmt} Recalculate {name} {sup} {new} {first} {kw}", *(lambda X=X: X.Recalculate(r, [v] * clips, **kw) for X in (A, B)),
-               loose=rounded(fmt, kw.get("satd")))
+               loose=rounded(fmt, kw.get("satd")), yardstick=measured(A, r, kw) if usual(kw) and large else None)
     for kw in SEARCHES:
         both("search", thsad=30, search=kw["search"], searchparam=kw["searchparam"])
     ties = tiled(fmt, *even(fmt), 3)
@@ -418,7 +420,7 @@ def test_recalculate(t, A, B, fmt):
     s = keep(A.Super(src, blksize=8, overlap=4, pad=32))
     v = keep(A.Analyse(s))
     for what, vec in (("no vectors", s), ("short", v[:2]), ("no first", v[1:] + v[:1]), ("spliced", v[:2] + s[2]), ("mixed", v[:1] + keep(A.Analyse(s, overlap=0))[1:])):
-        t.case(f"{fmt} Recalculate {what}", *(lambda X=X, z=z: X.Recalculate(s, vec) for X, z in ((A, 0), (B, 0))))
+        t.case(f"{fmt} Recalculate {what}", *(lambda X=X, z=z: X.Recalculate(s, vec) for X, z in ((A, 0), (B, 0))), yardstick=measured(A, s, {}))
 
 
 GRIDS = ((4, 0), (4, 2), ([8, 4], [2, 2]), (8, 0), (8, 4), ([16, 2], [4, 0]), ([16, 8], [0, 4]), (16, 0), (16, 8), ([32, 16], 8), (32, 16), ([64, 32], [16, 0]), (64, 32),
@@ -837,7 +839,7 @@ def test_harsh(t, A, B, fmt):
             wide = dict(thsad=10**6, thscd1=16320)
             for f, args in (("Degrain1", (src, s[0], v[0])), ("Compensate", (src, s[0], v[0][0])), ("Recalculate", (s[0], v[0][0])), ("SADMask", (v[0][0],)), ("SCDetection", (src, v[0][0]))):
                 kw = {k: x for k, x in wide.items() if f in ("Degrain1", "Compensate") or (k == "thscd1" and f == "SADMask")}
-                t.case(f"{name} {f}", *(lambda X=X: getattr(X, f)(*args, **kw) for X in (A, B)), loose=f == "Recalculate" and rounded(fmt, False))
+                t.case(f"{name} {f}", *(lambda X=X: getattr(X, f)(*args, **kw) for X in (A, B)), loose=f == "Recalculate" and rounded(fmt, False), yardstick=measured(A, s[0], {}) if f == "Recalculate" else None)
 
 
 TESTS = {k[5:]: v for k, v in list(globals().items()) if k.startswith("test_")}

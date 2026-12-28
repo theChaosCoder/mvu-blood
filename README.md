@@ -63,33 +63,45 @@ Oddities of the original are kept. [UPSTREAM-FINDINGS.md](UPSTREAM-FINDINGS.md) 
 
 With its default arguments the motion search takes shortcuts, and many vectors come out a little different from the original's.
 This concerns `Analyse` and `AnalyseMany` with `search=2`, `searchparam` up to 2, `pelsearch` up to `pel`, without `trymany` and
-with more than one level. Any other search, such as `search=1`, finds the original's vectors bit for bit, and so does
-`Recalculate`. A SAD is always the true one of its vector, chroma included, and what the other filters make of a vector clip
-does not change.
+with more than one level, and `Recalculate` with `search=2`, `searchparam` up to 2 and blocks from 8x8 on. Any other search, such
+as `search=1`, finds the original's vectors bit for bit. A SAD is always the true one of its vector, chroma included, and what
+the other filters make of a vector clip does not change.
 
 - Vectors are refined by luma alone. Chroma has its say about the vector to start from, and about whether the refined one is
   better. `mvlambda` shrinks by the share of chroma, since it is weighed against luma alone.
 - Coarser levels try a hexagon and the 8 vectors around its best one instead of all 24 up to 2 pixels away. The finest level
   tries the 4 next to the start, and only if one of them is better the 8 around it.
 - The finest level does not try the zero vector again, which the coarser ones did.
-- `pnew` counts three quarters: a shorter search finds fewer blocks that only look alike.
+- `pnew` counts two thirds: a shorter search finds fewer blocks that only look alike.
+- A block is not refined at all if its start matches about as well as the better one of two neighbours did in the end: hardly
+  worse for small blocks, up to a tenth worse from 16x16 on. It has to be a fair match, too, with a SAD of at most 7/4 `lsad`.
+- `Recalculate` takes the same shortcuts as the finest level, but always refines what is above `thsad`. `pnew` counts half.
 
 The search on six 1080p clips with noise added, `AnalyseMany` with radius 2: mean SAD of all vectors against the original's, and
 after the original's `Degrain` with either the change in PSNR against the clean clip, in dB:
 
 | Grid | Noise | SAD | Y | U | V | Worst clip and plane |
 |---|---|---|---|---|---|---|
-| 16/8 | 1 | -0.51 % | +0.009 | -0.016 | -0.016 | -0.035 |
-| 16/8 | 3 | -0.43 % | +0.014 | -0.005 | +0.001 | -0.030 |
-| 16/8 | 8 | -0.35 % | +0.033 | +0.035 | +0.035 | +0.009 |
-| 8/4 | 1 | -0.03 % | +0.009 | -0.026 | -0.021 | -0.062 |
-| 8/4 | 3 | +0.05 % | +0.009 | -0.004 | +0.004 | -0.022 |
-| 8/4 | 8 | +0.14 % | -0.017 | -0.005 | -0.005 | -0.029 |
+| 16/8 | 1 | -0.25 % | -0.023 | -0.014 | -0.014 | -0.067 |
+| 16/8 | 3 | -0.16 % | -0.013 | -0.006 | -0.002 | -0.021 |
+| 16/8 | 8 | -0.50 % | +0.047 | +0.049 | +0.049 | +0.011 |
+| 8/4 | 1 | +0.07 % | -0.007 | -0.024 | -0.018 | -0.063 |
+| 8/4 | 3 | +0.13 % | +0.002 | -0.003 | +0.005 | -0.018 |
+| 8/4 | 8 | -0.13 % | +0.009 | +0.026 | +0.027 | +0.005 |
 
-The chroma of clips with hardly any noise is where the search by luma alone loses most.
+`Recalculate` after the original's `AnalyseMany`, at noise 3:
 
-A frame of `Analyse` with `blksize=16`, `overlap=8` on park_joy, 1080p, 8 bits, takes 50 million cycles where the original
-takes 96 and the exact search of `main` 73: 191 % and 131 % of the original's speed. The machine was busy with other work.
+| Grid | SAD | Y | U | V | Worst clip and plane |
+|---|---|---|---|---|---|
+| 16/8 to 8/4 | +0.29 % | +0.011 | -0.011 | +0.010 | -0.051 |
+
+Blocks of 4x4 would lose clearly more, 3 % in SAD, so `Recalculate` takes no shortcuts below 8x8.
+
+All this was measured with an experimental build that rounds one cost differently, by 1 at most. On three of the clips it found
+the vectors of this version in 9 of 12 runs; how many differ in the others was not counted.
+
+A frame of `Analyse` with `blksize=16`, `overlap=8` on park_joy, 1080p, 8 bits, takes 42 million cycles where the original
+takes 96 and the exact search of `main` 73: 227 % and 131 % of the original's speed. The machine was busy with other work.
 The table under [Speed](#speed) is that of `main`.
 
 ## Tests
