@@ -110,6 +110,16 @@ def rename(node, a, b):
     return node.std.ModifyFrame(node, move)
 
 
+def emptied(vectors):
+    """The same clip without its vectors. Not by std.RemoveFrameProps: that of VapourSynth R83 reads memory it has just freed."""
+    def drop(n, f):
+        g = f.copy()
+        for k in ("MVUtensilsAnalysisVectors", "MVUtensilsAnalysisSAD"):
+            if k in g.props: del g.props[k]
+        return g
+    return vectors.std.ModifyFrame(vectors, drop)
+
+
 def altered(vectors, **props):
     """The same clip with other analysis properties. A function gets the frame's properties, without their prefix."""
     prefix = "MVUtensilsAnalysis"
@@ -443,6 +453,11 @@ def test_degrain(t, A, B, fmt):
     for rows, why in ROWS_OF_BLOCKS:
         v = [altered(x, NBlkY=lambda p: p["NBlkY"] + rows) for x in A.AnalyseMany(s, radius=1)]
         t.refused(f"{fmt} Degrain with {rows} rows of blocks more", lambda: B.Degrain(src, s, v), why)
+    # Where the overlap covers the whole picture Recalculate makes no blocks, and the original returns a picture it never wrote.
+    bare = keep(core.std.BlankClip(src, width=8, height=8, length=3))
+    s = keep(A.Super(bare, blksize=8, overlap=0, pad=16))
+    v = [keep(A.Recalculate(s, A.Analyse(s, delta=d), blksize=16, overlap=8)) for d in (1, -1)]
+    t.refused(f"{fmt} Degrain without blocks", lambda: B.Degrain(bare, s, v), "the vector clip has no blocks")
     both("errors centersuper", over=lambda s, v: dict(centersuper=A.Super(src, blksize=8, overlap=4, pad=16, pel=1)))
     small = source(fmt, 16, 16, 3)
     s = keep(A.Super(small, blksize=16, overlap=8, pad=16, pel=1, onelevel=True))
@@ -473,6 +488,11 @@ def test_compensate(t, A, B, fmt):
     s = keep(A.Super(src, blksize=8, overlap=4, pad=16))
     for rows, why in ROWS_OF_BLOCKS:
         t.refused(f"{fmt} Compensate with {rows} rows of blocks more", lambda: B.Compensate(src, s, altered(A.Analyse(s), NBlkY=lambda p: p["NBlkY"] + rows)), why)
+    # Without blocks the picture stays as it is. The second grid has an overlap larger than the padded picture.
+    for (w, h), blk, ov in (((8, 8), 16, 8), ((8, 16), [32, 16], [16, 2])):
+        bare = keep(source(fmt, w, h, 3))
+        s = keep(A.Super(bare, blksize=[8, 8], overlap=0, pad=[2, 16], pel=1))
+        t.case(f"{fmt} Compensate {w}x{h} without blocks", *(lambda X=X: X.Compensate(bare, s, A.Recalculate(s, A.Analyse(s), blksize=blk, overlap=ov)) for X in (A, B)))
     both("other clip", clip=src.std.FlipVertical(), thsad=500)
     both("errors clip", clip=src.resize.Point(64, 64))
     both("errors super", over=lambda s, v: dict(super=src))
@@ -675,8 +695,8 @@ def test_flowinter(t, A, B, fmt):
         both("strewn", sup, over=far, time=71.3, ml=8)
     for pel, time, delta in itertools.product((1, 2, 4), (0, 0.2, 0.4, 33.3, 50, 99.7, 100), (1, 2)):
         both("time", dict(pel=pel), dict(delta=delta), time=time, ml=30)
-    # The original works in tiles of 64 pixels and the port in parts of 256. Some of these leave a narrow one at the end.
-    for w, h in ((4, 4), (16, 16), (8, 70), (66, 20), (70, 66), (130, 72), (200, 134), (260, 34), (512, 32), (590, 66)):
+    # The original works in tiles of 64 pixels. Some of these leave a narrow one at the end.
+    for w, h in ((4, 4), (16, 16), (8, 70), (66, 20), (70, 66), (130, 72), (200, 134), (260, 34)):
         for blk, ov in ((4, 2), (16, 0), (64, 32)):
             if blk <= min(w, h): both("size", dict(blksize=blk, overlap=ov), of=source(fmt, w, h, 4), over=far, ml=10)
     for pad in ([4, 8], [32, 2], 2):
@@ -715,6 +735,8 @@ def test_flowfps(t, A, B, fmt):
     for kw in (dict(ml=0), dict(ml=float("nan")), dict(ml=1e39), dict(num=-1), dict(den=-1), dict(num=0, den=-1), dict(num=1, den=1000), dict(num=[1, 2]), dict(time=1),
                dict(thscd1=-1), dict(thscd2=101), dict(prefix="Other")):
         both("errors", **kw)
+    # New frames so close to the next old one that it is taken instead of them, but for vectors that lead two frames ahead
+    for delta in (1, 2): both("close", first=dict(delta=delta), num=24 * 1024, frames=[1, 2, 1021, 1022, 1023, 1024, 4095, 5119, 6143], ml=10)
     # As many frames as 32 bits can count, and more: then the number is cut.
     for num in (2**31, 2**34 - 1, 2**36 + 48): both("many", num=num, frames=[0, 1, 2**20 + 1, 2**28 + 2**19 + 7])
     for kw in (dict(), dict(num=-1)): both("errors rate", of=keep(src.std.BlankClip(fpsnum=0, fpsden=1)), **kw)
@@ -742,7 +764,7 @@ def between_more(t, A, B, fmt, f, src, kw):
         def without(s, v):
             v = list(v)
             i, n = lack
-            bare = v[i].std.RemoveFrameProps(["MVUtensilsAnalysisVectors", "MVUtensilsAnalysisSAD"])
+            bare = emptied(v[i])
             v[i] = core.std.Splice([bare[k] if k == n else v[i][k] for k in range(v[i].num_frames)])
             return dict(vectors=v)
         both(f"without vectors {lack}", over=without, **kw)

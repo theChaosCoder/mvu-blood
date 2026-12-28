@@ -7,7 +7,7 @@ const RATES: [(i64, i64); 16] = [(12, 1), (15, 1), (24000, 1001), (24, 1), (25, 
 /// The old frame that a new one follows, and how many 256ths of the way to the next it lies, rounded to the nearest.
 fn plain_at(p: mvu.flowfps.Pace, n: i64) -> (i64, i64) { (n * p.num / p.den, (n * p.num % p.den * 512 + p.den) / (2 * p.den)) }
 
-test "every new frame lies where whole numbers put it, for the first three hours at all usual rates" {
+test "every new frame lies where whole numbers put it, for the first three hours of film at all usual rates" {
     for old in RATES {
         for new in RATES {
             let p = mvu.flowfps.pace_of(old, new) catch { mvu.vs.Bad { why } => {
