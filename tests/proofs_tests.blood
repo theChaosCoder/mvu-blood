@@ -329,8 +329,10 @@ fn Dice.pyramid<T: mvu.px.Px + std.Copy>(mut d: Dice, g: mvu.pyramid.Geometry, g
                         mvu.supers.split<T>(p, d.block(z, pitch, (w * p.pel).to_u64(), (h * p.pel).to_u64(), how), pitch * z, w, h)
                     }
                 } else {
-                    mvu.supers.reduce<T>(p, below, d.below(3).to_i32(), z == 1, rows)
-                    mvu.supers.extend<T>(p, 0, p.w, p.h)
+                    if p.w > 0 && p.h > 0 {
+                        mvu.supers.reduce<T>(p, below, d.below(3).to_i32(), z == 1, rows)
+                        mvu.supers.extend<T>(p, 0, p.w, p.h)
+                    }
                 }
             }
             out.planes.push(p)
@@ -367,11 +369,11 @@ fn searched<T: mvu.px.Px + std.Copy>(mut d: Dice, bits: i32) -> bool needs { std
     let g = mvu.pyramid.Geometry {
         real_w: real.0 * r.0
         real_h: real.1 * r.1
-        // At least two pixels of padding in subsampled planes. With one (`pad` = 2) coarse chroma levels are rounded down
-        // where luma is rounded up, as in the original, with which super clips are exchangeable. Then a block at the end
-        // of a plane may read a pixel behind it, and tiny planes shrink to nothing, which `Super` leaves empty.
-        hpad: r.0 * (r.0 + d.spare())
-        vpad: r.1 * (r.1 + d.spare())
+        // With one pixel of padding in subsampled planes (`pad` = 2) coarse chroma levels are rounded down where luma is
+        // rounded up, as in the original, with which super clips are exchangeable. Then vectors may lead past chroma, and
+        // tiny planes shrink to nothing, where no block lies.
+        hpad: r.0 * (1 + d.spare())
+        vpad: r.1 * (1 + d.spare())
         pel: [1i32, 2, 4][d.below(3)]
         chroma: d.below(2).to_i32()
         xr: r.0

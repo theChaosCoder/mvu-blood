@@ -201,7 +201,9 @@ pub fn load(v: mvu.vs.Vs, frame: u64, prefix: str, levels: i32) -> Pyramid needs
     p.geo.each { key, mut x => x = keys.int(key) }
     p.grid.each { key, mut x => x = keys.int(key) }
     let g = p.geo
-    mvu.filter.check(g.sane() && (g.chroma == 0 || (g.hpad % g.xr == 0 && g.vpad % g.yr == 0)), "Invalid super frame metadata")?
+    // `Super` always pads. Without that a block as large as the picture would have no vector at all, not even a wrong one that
+    // stays within the plane.
+    mvu.filter.check(g.sane() && g.hpad > 0 && g.vpad > 0 && (g.chroma == 0 || (g.hpad % g.xr == 0 && g.vpad % g.yr == 0)), "Invalid super frame metadata")?
     p.geo.chroma = if g.chroma != 0 { 1 } else { 0 }
     p.geo.bits = v.format(frame).bits
     g = p.geo

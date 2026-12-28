@@ -40,6 +40,9 @@ For 8 to 16 bits the results are the same bit for bit, and so are the error mess
 
 - `Super` replaces the planes of an earlier `Super` instead of storing its own behind them.
 - The vertical sub-pel filter stays within planes of fewer than 6 rows.
+- `Analyse` stays within the chroma planes also with `pad=2`, where some coarse levels of subsampled clips are smaller than its
+  search allows for.
+- Super clips without padding are refused. `Super` makes none.
 - `Degrain` does not copy planes that it does not process.
 - `Degrain`, `Compensate` and the flow filters refuse vector clips whose blocks do not cover the picture. The first two also
   refuse blocks outside of the super clip, the flow filters blocks of an odd size on a subsampled one. None of `Analyse` or

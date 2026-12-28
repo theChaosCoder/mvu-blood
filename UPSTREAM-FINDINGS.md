@@ -94,7 +94,8 @@ Blocks are laid out by luma alone, and the last ones may reach a row or column p
 row that is past the end of the frame's memory. Two calls of `Analyse` on the same 14x14 clip gave other vectors in about
 70 of 300 cases with `pad=2`, and in none with `pad=4`. Rounding by the padding of luma for all planes would solve it.
 
-*The port does the same, because super clips have to work in both plugins.*
+*The port gives the planes the same sizes, because super clips have to work in both plugins, but takes a chroma block from the end
+of the plane where a vector leads past it. So vectors differ where the original goes by what lies there.*
 
 ### 19. `Super` hands out leftover memory for chroma that shrinks to nothing (shown)
 
@@ -209,11 +210,13 @@ distinct values the smallest (`MotionBlockPyramid.cpp:81`, `:152`).
 From about `ml=5e-20` down, `1 / ml²` is infinite as a float, and 0 times infinity is not a number. `VectorLengthMask`
 converts that to an integer, which is undefined in C++. It came out as 0 here.
 
-### 18. A hugely negative `lsad` gives undefined penalties (read)
+### 18. A negative `lsad` gives undefined penalties (shown by `tests/compare.py`)
 
 `MotionBlockPyramid.cpp:462` multiplies `mvlambda` by the square of `lsad / max(lsad + sad / 2, 1)` and converts the result to
-64 bits. With a negative `lsad` the divisor is 1, and from about `lsad=-96000000` on, with `mvlambda=1000`, the result does not
-fit, which is undefined in C++. The port takes the largest number instead, so vectors may differ there.
+64 bits. With a negative `lsad` the divisor is 1 where the match is good, and the result may not fit, which is undefined in C++. Both
+arguments are scaled by the size of a block and the bit depth: with `mvlambda=1000` and `pel=1` it takes `lsad=-96100000` for 8x8
+blocks of 8 bits, but only `lsad=-46` for 64x64 blocks of 16 bits. On x86 the result is then -2^63, and the search prefers vectors an odd
+distance away from the prediction. The argument should be refused below 0.
 
 ### 21. The share of a vector is rounded in three ways (shown)
 

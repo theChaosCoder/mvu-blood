@@ -9,6 +9,10 @@ pub struct Mv {
     pub sad: i64 = 0
 }
 
+/// Both components in one number, as they travel in frame properties.
+@inline(always) @overflow(wrap)
+pub fn packed(x: i32, y: i32) -> i64 { (x.to_i64() & 0xFFFFFFFF) | (y.to_i64() << 32) }
+
 /// The parameters a vector clip was made with. `geo.levels` counts the levels searched, `geo.chroma` tells whether
 /// chroma took part.
 @derive(Copy, Eq)
@@ -205,7 +209,7 @@ pub fn load(v: mvu.vs.Vs, frame: u64, prefix: str, vectors: bool) -> Field needs
     f
 }
 
-/// `n` vectors out of the two arrays they travel in: `y` above `x`, and the SADs.
+/// `n` vectors out of the two arrays they travel in: `packed`, and the SADs.
 @overflow(wrap)
 fn join(xy: u64, sads: u64, n: u64) -> Vec<Mv> needs { std.Unsafe } {
     Vec.from_fn(n) { i =>
@@ -290,7 +294,7 @@ pub fn Field.store(f: Field, v: mvu.vs.Vs, frame: u64, prefix: str) needs { mvu.
     let xy: Vec<i64> = []
     let sads: Vec<i64> = []
     for m in f.mv {
-        xy.push((m.x.to_i64() & 0xFFFFFFFF) | (m.y.to_i64() << 32))
+        xy.push(packed(m.x, m.y))
         sads.push(m.sad)
     }
     keys.set_longs("Vectors", xy)

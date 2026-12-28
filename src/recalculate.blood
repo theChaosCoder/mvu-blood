@@ -52,6 +52,7 @@ fn make(mut m: mvu.filter.Making, i: i32) needs { mvu.vs.Sys, mvu.Callbacks } fa
 }
 
 /// A frame whose reference lies outside the super clip gets no vectors, even where a longer vector clip has some.
+@overflow(wrap)
 pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let v = c.vs
     let s = c.spec<Spec>()

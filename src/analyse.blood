@@ -62,7 +62,8 @@ pub fn make(mut m: mvu.filter.Making, delta: Option<i32>) needs { mvu.vs.Sys, mv
     }
     let off = delta ?? a.int("delta", 1)
     mvu.filter.check(off != 0, "delta can't be 0")?
-    let layout = mvu.field.lay_out(sup.geo, grid, a.flag("chroma", true), off)?
+    // The clip itself may have lost its chroma since `Super`.
+    let layout = mvu.field.lay_out(sup.geo, grid, a.flag("chroma", true) && vi.format.family != mvu.vs.GRAY, off)?
     layout.geo.levels = levels_of(layout, a.int("levels", 0), sup.geo.levels)?
     m.uses(clip, mvu.vs.GENERAL)
     m.finish<Spec>(Spec { clip, frames: vi.frames, geo: sup.geo, layout, rules }, vi)
@@ -85,6 +86,7 @@ fn levels_of(l: mvu.field.Layout, want: i32, have: i32) -> i32 fails { mvu.vs.Ba
 }
 
 /// Creates two filters for every distance up to `radius`: backward, then forward.
+@overflow(wrap)
 pub fn make_many(args: mvu.vs.Map, out: mvu.vs.Map) needs { mvu.vs.Sys, mvu.Callbacks } {
     let radius = args.int("radius", 1)
     let delta = args.int("delta", 1)
@@ -105,6 +107,8 @@ pub fn make_many(args: mvu.vs.Map, out: mvu.vs.Map) needs { mvu.vs.Sys, mvu.Call
     }
 }
 
+/// A `delta` that leads past the largest frame number there is turns `to` negative, which is outside of the clip as well.
+@overflow(wrap)
 pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let v = c.vs
     let s = c.spec<Spec>()
@@ -123,6 +127,7 @@ pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad 
         let ref = c.fetch(to, s.clip)
         defer v.free_frame(ref)
         let other = mvu.pyramid.load_like(v, ref, c.prefix(), s.layout.geo.levels, s.geo)?
+        mvu.filter.check(s.layout.suits(s.geo), "Incompatible frame format for motion vector search, bitdepth must match")?
         found.state = .Vectors
         found.mv = match v.format(src).bytes {
             1 => mvu.search.run<u8>(cur, other, s.layout, s.rules)

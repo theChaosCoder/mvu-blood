@@ -124,21 +124,10 @@ fn any_layout(mut t: std.Tape, bits: i32) -> mvu.field.Layout {
     }
     while t.pick(4) > 0 {
         let n = l.blocks_at(l.geo.levels)
-        if n.0 < 1 || n.1 < 1 || !sound(l.geo, l.geo.levels) { break }
+        if n.0 < 1 || n.1 < 1 { break }
         l.geo.levels += 1
     }
     l
-}
-/// Whether the padded chroma planes of a level reach as far as the vectors that luma allows. With a pad of 2 and
-/// subsampled chroma those of `Super` may be a row or column short, and the search, like the original's, reads past them.
-fn sound(g: mvu.pyramid.Geometry, level: i32) -> bool {
-    let y = g.base(0)
-    let c = g.base(1)
-    for _ in 0..level {
-        y = y.above(g)
-        c = c.above(g)
-    }
-    (y.w + (y.hpad >> level) - 1) / g.xr <= c.w + c.hpad && (y.h + (y.vpad >> level) - 1) / g.yr <= c.h + c.vpad
 }
 
 /// A number of up to `bits` bits, small ones as likely as large ones, and the largest of them more often than others.

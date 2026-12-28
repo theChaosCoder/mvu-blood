@@ -304,13 +304,13 @@ def test_analyse(t, A, B, fmt):
                loose=rounded(fmt, kw.get("satd")))
     for kw in SEARCHES:
         both("search", **kw)
-    for pel, kw in itertools.product((1, 2, 4), (dict(), dict(chroma=False), dict(satd=True), dict(trymany=1), dict(trymany=2), dict(delta=-1), dict(delta=2))):
+    for pel, kw in itertools.product((1, 2, 4), (dict(), dict(chroma=False), dict(satd=True), dict(trymany=1), dict(trymany=2), dict(delta=-1), dict(delta=2), dict(delta=2**31 - 1))):
         both("pel", dict(pel=pel), **kw)
     for blk, ov, pad in ((4, 0, 8), (4, 2, 8), ([8, 4], [2, 2], 16), (8, 0, 8), ([16, 2], [4, 0], 16), ([16, 8], [8, 4], 16), (16, 0, 16), (16, 8, 4),
                          ([32, 16], 8, 16), (32, 16, 32), ([64, 32], 16, 32), (64, 32, 16), ([128, 64], 0, 32), (128, 64, 16)):
         for satd in ((False, True) if blk != [16, 2] else (False,)):
             both("grid", dict(blksize=blk, overlap=ov, pad=pad), satd=satd)
-    for kw in (dict(mvlambda=0), dict(mvlambda=20000), dict(lsad=0), dict(lsad=5000), dict(plevel=0), dict(plevel=2), dict(globalmv=False), dict(pnew=0),
+    for kw in (dict(mvlambda=0), dict(mvlambda=20000), dict(lsad=0), dict(lsad=5000), dict(lsad=-300), dict(lsad=-10**9), dict(plevel=0), dict(plevel=2), dict(globalmv=False), dict(pnew=0),
                dict(pnew=256, pzero=0), dict(pglobal=100), dict(globalmv=False, pzero=9, pglobal=100), dict(badsad=0), dict(badsad=100, badrange=-6),
                dict(badsad=100, badrange=6), dict(badsad=50, badrange=0), dict(meander=False), dict(levels=1), dict(levels=2), dict(levels=-1),
                dict(blksize=16, overlap=[4, 8]), dict(blksize=[8, 4])):
@@ -329,8 +329,17 @@ def test_analyse(t, A, B, fmt):
         both("far", mvlambda=2**31 - 1, **kw)
     both("option", dict(onelevel=True))
     both("prefix", dict(prefix="Other"), prefix="Other")
+    # Chroma that is only left in the super data takes no part, but still has to suit the grid.
+    gray = keep(A.Super(src, blksize=8, overlap=4, pad=16).std.ShufflePlanes(0, vs.GRAY))
+    for kw in (dict(), dict(overlap=1), dict(satd=True)):
+        t.case(f"{fmt} Analyse gray {kw}", *(lambda X=X: X.Analyse(gray, **kw) for X in (A, B)), loose=fmt.endswith("S") and "satd" in kw)
+    # Without padding the original looks one row above the plane, where a block fills it.
+    s = keep(A.Super(core.std.BlankClip(src, width=8, height=8), blksize=4, overlap=0, pad=4))
+    bare = s.std.SetFrameProps(**{"MVUtensilsSuper" + k: v for k, v in dict(Width=16, Height=16, RealWidth=16, RealHeight=16, HPad=0, VPad=0, Levels=1).items()})
+    t.refused(f"{fmt} Analyse unpadded", lambda: B.Analyse(bare, blksize=16, overlap=0), "Invalid super frame metadata")
     both("many", many=True, radius=2)
     both("many", many=True, radius=1, delta=2, levels=1)
+    both("many", many=True, radius=2, delta=2**30)
     for kw in (dict(pelsearch=0), dict(mvlambda=-1), dict(search=6), dict(trymany=3), dict(plevel=3), dict(pnew=257), dict(pzero=-1), dict(pglobal=300),
                dict(delta=0), dict(levels=9), dict(levels=-9), dict(blksize=128, overlap=0), dict(blksize=7), dict(blksize=[8, 8, 8]), dict(prefix="Other"),
                dict(blksize=[16, 2], satd=True)):
@@ -363,7 +372,7 @@ def test_recalculate(t, A, B, fmt):
     both("grid", dict(blksize=[32, 16], overlap=[8, 4]), blksize=8, overlap=0)
     for kw in (dict(thsad=0), dict(thsad=100000), dict(chroma=False), dict(mvlambda=0), dict(mvlambda=9000), dict(pnew=0), dict(pnew=200), dict(meander=False)):
         both("option", **kw)
-    both("delta", first=dict(delta=-2))
+    for delta in (-2, 2**31 - 1): both("delta", first=dict(delta=delta))
     both("luma", first=dict(chroma=False))
     both("several", clips=3, thsad=10)
     for kw in (dict(mvlambda=-1), dict(search=-1), dict(pnew=-1), dict(blksize=9), dict(overlap=7), dict(blksize=[16, 2], satd=1), dict(blksize=128, overlap=0), dict(prefix="Other")):
@@ -411,7 +420,7 @@ def test_degrain(t, A, B, fmt):
     for limit in (0.02, 1, 7):
         both("wild limit", 2, dict(pel=1), clip=wild(src), over=lambda s, v: dict(super=keep(A.Super(wild(src), pad=16, blksize=8, overlap=4, pel=1))), thsad=900, thscd1=2000, limit=limit)
     both("luma", first=dict(chroma=False), thsad=900)
-    both("delta", first=dict(delta=2), thsad=900, thscd1=2000)
+    for delta in (2, 2**31 - 1): both("delta", first=dict(delta=delta), thsad=900, thscd1=2000)
     both("satd", first=dict(satd=True), thsad=900)
     both("other clip", clip=src.std.FlipVertical(), thsad=900, planes=0)
     for one in (False, True):
