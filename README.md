@@ -83,24 +83,41 @@ PYTHON=path/to/venv/bin/python tests/run.sh $PWD/build/mvub.so super,analyse,rec
 
 ## Speed
 
-Frames per second, original / port, 1920x1080, `blksize=16`, `overlap=8` unless stated:
+Frames per second, original / port, 1920x1080, `blksize=16`, `overlap=8` unless stated, on a synthetic picture:
 
 | Filter | 8 bits | 16 bits | float | 8 bits, 4 threads |
 |---|---|---|---|---|
-| `Super`, pel 2 | 112 / 81.2 (73 %) | 93.1 / 76.4 (82 %) | 96.0 / 110 (114 %) | 448 / 264 (59 %) |
-| `Super`, pel 1, one level | 640 / 582 (91 %) | 481 / 546 (114 %) | 423 / 408 (96 %) | 1355 / 1312 (97 %) |
-| `Analyse` | 38.1 / 44.8 (118 %) | 25.7 / 32.2 (125 %) | 18.5 / 23.7 (128 %) | 128 / 166 (129 %) |
-| `Analyse`, 8/4, SATD | 11.0 / 11.3 (103 %) | 10.5 / 9.6 (91 %) | 3.7 / 7.4 (199 %) | 35.5 / 42.0 (118 %) |
-| `Recalculate`, 8/4 | 28.2 / 36.4 (129 %) | 23.5 / 25.8 (110 %) | 16.4 / 24.0 (146 %) | 77.8 / 110 (142 %) |
-| `Degrain1` | 123 / 129 (105 %) | 82.1 / 97.6 (119 %) | 84.9 / 88.2 (104 %) | 407 / 449 (110 %) |
-| `Degrain2` | 77.2 / 92.1 (119 %) | 64.7 / 65.1 (101 %) | 56.4 / 61.0 (108 %) | 228 / 318 (139 %) |
-| `Compensate` | 233 / 213 (92 %) | 184 / 184 (100 %) | 157 / 201 (128 %) | 690 / 656 (95 %) |
-| `SADMask` | 352 / 386 (110 %) | 351 / 411 (117 %) | 333 / 530 (159 %) | 964 / 1064 (110 %) |
-| `SCDetection` | 840 / 928 (110 %) | 887 / 977 (110 %) | 1011 / 1071 (106 %) | 2140 / 1864 (87 %) |
-| `Super` + `AnalyseMany` + `Degrain2` | 8.9 / 12.0 (134 %) | 5.6 / 6.9 (123 %) | 4.2 / 5.7 (135 %) | 28.2 / 33.5 (119 %) |
+| `Super`, pel 2 | 667 / 740 (111 %) | 532 / 464 (87 %) | 316 / 280 (89 %) | 1497 / 1596 (107 %) |
+| `Super`, pel 1, one level | 2777 / 2625 (95 %) | 2076 / 2124 (102 %) | 1185 / 1224 (103 %) | 3966 / 4293 (108 %) |
+| `Analyse` | 134 / 179 (133 %) | 91.5 / 122 (133 %) | 59.5 / 87.8 (148 %) | 421 / 568 (135 %) |
+| `Analyse`, 8/4, SATD | 40.3 / 52.6 (130 %) | 35.4 / 35.9 (102 %) | 19.8 / 28.0 (141 %) | 131 / 171 (130 %) |
+| `Recalculate`, 8/4 | 85.3 / 163 (191 %) | 72.7 / 125 (172 %) | 65.3 / 98.8 (151 %) | 277 / 505 (182 %) |
+| `Degrain1` | 401 / 469 (117 %) | 324 / 326 (101 %) | 305 / 300 (98 %) | 1317 / 1496 (114 %) |
+| `Degrain2` | 314 / 353 (112 %) | 231 / 245 (106 %) | 187 / 192 (103 %) | 1015 / 1156 (114 %) |
+| `Compensate` | 946 / 910 (96 %) | 701 / 688 (98 %) | 605 / 575 (95 %) | 2106 / 2057 (98 %) |
+| `Flow` | 514 / 851 (166 %) | 343 / 775 (226 %) | 248 / 662 (267 %) | 1315 / 2134 (162 %) |
+| `FlowBlur` | 44.0 / 419 (953 %) | 40.8 / 325 (798 %) | 27.2 / 367 (1347 %) | 117 / 1033 (881 %) |
+| `FlowInter` | 164 / 201 (123 %) | 129 / 181 (141 %) | 97.4 / 169 (174 %) | 436 / 544 (125 %) |
+| `FlowFPS` | 202 / 260 (129 %) | 161 / 238 (148 %) | 126 / 220 (174 %) | 622 / 777 (125 %) |
+| `SADMask` | 1646 / 1985 (121 %) | 1746 / 1979 (113 %) | 1576 / 1978 (126 %) | 4553 / 5911 (130 %) |
+| `SCDetection` | 3503 / 3698 (106 %) | 3628 / 3776 (104 %) | 3576 / 3860 (108 %) | 8859 / 8853 (100 %) |
+| `Super` + `AnalyseMany` + `Degrain2` | 34.5 / 43.6 (127 %) | 22.8 / 29.6 (130 %) | 14.8 / 20.9 (141 %) | 106 / 135 (127 %) |
 
-Measured on 4 virtual cores of an AMD EPYC 7543, one thread unless stated, both plugins in turn, the best of 3 rounds. The
-machine is shared: single values are off by up to 15 %.
+The same on a real video, 1080p with 8 bits, each row with all it takes from `Super` on:
+
+| Chain | 1 thread | 12 threads |
+|---|---|---|
+| `Degrain`, radius 1 | 46.3 / 55.4 (120 %) | 299 / 325 (109 %) |
+| `Degrain`, radius 2 | 23.5 / 28.8 (122 %) | 167 / 186 (112 %) |
+| `Degrain`, radius 3 | 15.8 / 19.0 (120 %) | 111 / 123 (111 %) |
+| `Degrain`, radius 2, 8/4 | 7.4 / 9.8 (133 %) | 54.0 / 67.4 (125 %) |
+| `Degrain`, radius 2, `Recalculate` to 8/4 | 13.7 / 17.3 (126 %) | 94.2 / 106 (113 %) |
+| `Compensate` | 103 / 108 (105 %) | 489 / 532 (109 %) |
+| `FlowFPS` to twice the rate | 74.1 / 81.6 (110 %) | 469 / 505 (108 %) |
+| `FlowBlur` | 32.6 / 44.2 (136 %) | 205 / 268 (131 %) |
+
+Measured on an AMD Ryzen 5 9600X, 6 cores with 12 threads, one thread unless stated, both plugins in turn, the best of 3 rounds.
+The original was built from source with clang 23 and uses AVX-512 there, the port AVX2.
 
 `bench/versus.py build/mvub.so --rounds 3` repeats the first column, `--fmt` and `--threads` give the others. It runs on a
 synthetic picture; `--clip FILE.y4m` takes a real one.
