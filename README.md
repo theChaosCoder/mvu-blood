@@ -178,7 +178,8 @@ The same on a real video, 1080p with 8 bits, each row with all it takes from `Su
 | `FlowBlur` | 32.6 / 56.9 (175 %) | 205 / 326 (159 %) |
 
 Measured on an AMD Ryzen 5 9600X, 6 cores with 12 threads, one thread unless stated, both plugins in turn, the best of 3 rounds.
-The original was built from source with clang 23 and uses AVX-512 there, the port AVX2.
+The original was built from source with clang 23 and uses AVX-512 there, the port AVX2. On an EPYC 7543, which has no AVX-512,
+`main` ran the last row of the first table at 133 % of the original's speed, with 8 bits and one thread.
 
 `bench/versus.py build/mvub.so --rounds 3` repeats the first column, `--fmt` and `--threads` give the others. It runs on a
 synthetic picture; `--clip FILE.y4m` takes a real one.
