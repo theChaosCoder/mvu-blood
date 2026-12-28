@@ -71,23 +71,26 @@ Frames per second, original / port, 1920x1080, `blksize=16`, `overlap=8` unless 
 
 | Filter | 8 bits | 16 bits | float | 8 bits, 4 threads |
 |---|---|---|---|---|
-| `Super`, pel 2 | 89.9 / 75.8 (84 %) | 77.0 / 70.8 (92 %) | 70.6 / 86.9 (123 %) | 305 / 234 (77 %) |
-| `Super`, pel 1, one level | 589 / 466 (79 %) | 366 / 444 (122 %) | 314 / 276 (88 %) | 926 / 1136 (123 %) |
-| `Analyse` | 31.8 / 25.3 (80 %) | 19.9 / 17.6 (88 %) | 14.2 / 12.1 (85 %) | 93.1 / 70.8 (76 %) |
-| `Analyse`, 8/4, SATD | 9.2 / 6.9 (75 %) | 7.9 / 5.7 (72 %) | 3.0 / 3.8 (127 %) | 26.4 / 20.3 (77 %) |
-| `Recalculate`, 8/4 | 22.9 / 17.1 (75 %) | 15.8 / 15.3 (97 %) | 12.9 / 10.4 (81 %) | 71.8 / 51.8 (72 %) |
-| `Degrain1` | 99.8 / 71.1 (71 %) | 65.4 / 54.5 (83 %) | 61.3 / 46.8 (76 %) | 309 / 248 (80 %) |
-| `Degrain2` | 68.4 / 56.7 (83 %) | 50.4 / 40.9 (81 %) | 46.6 / 35.1 (75 %) | 216 / 150 (70 %) |
-| `Compensate` | 195 / 172 (88 %) | 138 / 126 (91 %) | 112 / 118 (105 %) | 603 / 449 (74 %) |
-| `SADMask` | 287 / 321 (112 %) | 246 / 305 (124 %) | 227 / 272 (120 %) | 710 / 914 (129 %) |
-| `SCDetection` | 771 / 682 (88 %) | 682 / 627 (92 %) | 586 / 648 (110 %) | 1623 / 1348 (83 %) |
-| `Super` + `AnalyseMany` + `Degrain2` | 7.3 / 5.6 (77 %) | 4.5 / 4.2 (93 %) | 2.4 / 2.0 (83 %) | 9.9 / 7.1 (72 %) |
+| `Super`, pel 2 | 112 / 81.2 (73 %) | 93.1 / 76.4 (82 %) | 96.0 / 110 (114 %) | 448 / 264 (59 %) |
+| `Super`, pel 1, one level | 640 / 582 (91 %) | 481 / 546 (114 %) | 423 / 408 (96 %) | 1355 / 1312 (97 %) |
+| `Analyse` | 38.1 / 44.8 (118 %) | 25.7 / 32.2 (125 %) | 18.5 / 23.7 (128 %) | 128 / 166 (129 %) |
+| `Analyse`, 8/4, SATD | 11.0 / 11.3 (103 %) | 10.5 / 9.6 (91 %) | 3.7 / 7.4 (199 %) | 35.5 / 42.0 (118 %) |
+| `Recalculate`, 8/4 | 28.2 / 36.4 (129 %) | 23.5 / 25.8 (110 %) | 16.4 / 24.0 (146 %) | 77.8 / 110 (142 %) |
+| `Degrain1` | 123 / 129 (105 %) | 82.1 / 97.6 (119 %) | 84.9 / 88.2 (104 %) | 407 / 449 (110 %) |
+| `Degrain2` | 77.2 / 92.1 (119 %) | 64.7 / 65.1 (101 %) | 56.4 / 61.0 (108 %) | 228 / 318 (139 %) |
+| `Compensate` | 233 / 213 (92 %) | 184 / 184 (100 %) | 157 / 201 (128 %) | 690 / 656 (95 %) |
+| `SADMask` | 352 / 386 (110 %) | 351 / 411 (117 %) | 333 / 530 (159 %) | 964 / 1064 (110 %) |
+| `SCDetection` | 840 / 928 (110 %) | 887 / 977 (110 %) | 1011 / 1071 (106 %) | 2140 / 1864 (87 %) |
+| `Super` + `AnalyseMany` + `Degrain2` | 8.9 / 12.0 (134 %) | 5.6 / 6.9 (123 %) | 4.2 / 5.7 (135 %) | 28.2 / 33.5 (119 %) |
 
-Measured on 4 virtual cores of an AMD EPYC 7543, one thread unless stated, both plugins in turn, the best of 2 to 6 rounds. The
+Measured on 4 virtual cores of an AMD EPYC 7543, one thread unless stated, both plugins in turn, the best of 3 rounds. The
 machine is shared: single values are off by up to 15 %.
 
-`bench/versus.py build/mvub.so` repeats this. The largest gap is the SAD of 8-bit blocks: AVX2 has an instruction for it,
-`vpsadbw`, which Blood's `std.simd` does not offer. It takes twice the time without.
+`bench/versus.py build/mvub.so` repeats this. It runs on a synthetic picture. On real clips `Analyse` is about level with the
+original, and `Degrain` 25 to 50 % faster.
+
+Blood's `std.simd` has no `vpsadbw`, the instruction for sums of absolute differences. `block.blood` writes them in a form
+that LLVM 19 turns into it. Another version of LLVM may not, which would show only in the speed.
 
 ## Source
 
