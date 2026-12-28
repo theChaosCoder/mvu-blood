@@ -119,8 +119,6 @@ that LLVM 19 turns into it. Another version of LLVM may not, which would show on
 | `mosaic.blood` | laying overlapping blocks into a plane |
 | `enlarge.blood` | scaling values of blocks up to pixels |
 | `flow.blood` | a vector for every pixel, what the flow filters share, and `Flow` |
-| `between.blood` | drawing a picture between two others, for `FlowInter` and `FlowFPS` |
-| `flowinter.blood`, `flowfps.blood` | what is their own: a time, and a frame rate |
 | `blur.blood` | `FlowBlur`: the mean along two vectors |
 | `between.blood`, `flowinter.blood`, `flowfps.blood` | pictures between two others, and the filters that draw them |
 | `degrain.blood`, `compensate.blood`, `mask.blood`, `scdetection.blood` | the filters that use vectors |

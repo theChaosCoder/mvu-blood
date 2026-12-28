@@ -748,7 +748,8 @@ def between_more(t, A, B, fmt, f, src, kw):
         both(f"without vectors {lack}", over=without, **kw)
     if fmt.endswith("S"):
         rough = lambda pel: lambda s, v: dict(clip=any_bits(src, 7), super=keep(A.Super(any_bits(src), blksize=8, overlap=4, pad=16, pel=pel)))
-        for pel in (1, 2): both("wild", dict(pel=pel), over=lambda s, v: {**rough(pel)(s, v), **far(s, v)}, **kw)
+        # Where numbers of any size cancel out, the rounding decides what is left. With AVX-512 the original rounds in its own way.
+        for pel in () if WIDE else (1, 2): both("wild", dict(pel=pel), over=lambda s, v: {**rough(pel)(s, v), **far(s, v)}, **kw)
         both("wild blend", over=rough(2), **{**kw, "thscd1": 0})
     both("errors clip", clip=src.resize.Point(64, 64), **kw)
     both("errors format", clip=src.std.ShufflePlanes(0, vs.GRAY) if "GRAY" not in fmt else src.resize.Point(format=vs.GRAY12), **kw)

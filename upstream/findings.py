@@ -39,6 +39,12 @@ def error(f):
     return "accepted"
 
 
+def alone(name):
+    """What a function of this file prints in a process of its own, for the process may not survive it."""
+    r = subprocess.run([sys.executable, __file__, *(["--port", port] if port else []), "--alone", name], capture_output=True, text=True)
+    return r.stdout.strip() or f"the process ends with signal {-r.returncode}"
+
+
 def with_vectors(v, xy):
     """The vector clip with other vectors: `xy(bx, by)` gives those of a block."""
     def change(n, f):
@@ -281,9 +287,7 @@ def huge_rates(): print(error(lambda: X.FlowFPS(*still(2**32), num=1, den=2**32)
 
 def n24():
     "FlowFPS: rates whose products pass 64 bits end the process, or give another number of frames"
-    # In a process of its own, for it may not survive this.
-    r = subprocess.run([sys.executable, __file__, *(["--port", port] if port else []), "--huge-rates"], capture_output=True, text=True)
-    print("    2^32 frames per second to 2^-32:", r.stdout.strip() or f"the process ends with signal {-r.returncode}")
+    print("    2^32 frames per second to 2^-32:", alone("huge_rates"))
     for num in (42949672, 42949673, 2**31):
         try: r = f"{X.FlowFPS(*still(1), num=num).num_frames} frames"
         except vs.Error as e: r = f"error: {e}"
@@ -307,7 +311,35 @@ def n26():
     for t in (0, 100): print(f"    from a frame of 50 to one of 200: time={t} gives values from", *(f(luma(X.FlowInter(c, s, v, time=t, thscd1=16320), 0)) for f in (np.min, np.max)))
 
 
-if "--huge-rates" in sys.argv: huge_rates()
+def odd_grid(f, **props):
+    """What Degrain1 or Compensate makes of vectors on a grid that does not fit the picture; all lead to its top left corner."""
+    c = clip([noise(64, 64, k) for k in range(2)])
+    s = X.Super(c, blksize=8, overlap=4, pad=16, pel=1)
+    v = [X.Analyse(s, delta=d) for d in (1, -1)]
+    v = [x.std.ModifyFrame(x, lambda n, f: (g := f.copy(), [g.props.__setitem__(P + "Analysis" + k, y) for k, y in props.items()])[0]) for x in v]
+    v = [with_vectors(x, lambda bx, by: (-4 * bx, -4 * by)) for x in v]
+    print(error(lambda: X.Degrain1(c, s, v) if f == "Degrain1" else X.Compensate(c, s, v[0])))
+
+
+def many_blocks(): odd_grid("Degrain1", NBlkX=400)
+def many_blocks_too(): odd_grid("Compensate", NBlkX=400)
+def huge_overlap(): odd_grid("Compensate", OverlapX=100000)
+
+
+def n30():
+    "Degrain and Compensate take vector clips whose blocks do not fit the picture, and write outside of their memory"
+    print("    Degrain1 with 400 blocks of 8x8 across a picture of 64x64:", alone("many_blocks"))
+    print("    Compensate with the same:", alone("many_blocks_too"))
+    print("    Compensate with an overlap of 100000:", alone("huge_overlap"))
+
+
+def n31():
+    "AnalyseMany multiplies the distance without a check"
+    s = X.Super(clip([noise(64, 64)] * 2), blksize=8, overlap=0)
+    for delta in (2**29, 2**30): print(f"    radius=4, delta=2^{delta.bit_length() - 1}:", error(lambda: X.AnalyseMany(s, radius=4, delta=delta)))
+
+
+if "--alone" in sys.argv: globals()[sys.argv[-1]]()
 elif __name__ == "__main__":
     tests = {int(k[1:]): v for k, v in list(globals().items()) if k[0] == "n" and k[1:].isdigit()}
     for n in [int(a) for a in sys.argv[1:]] or sorted(tests):
