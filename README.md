@@ -37,7 +37,6 @@ branch [`fast`](https://github.com/theChaosCoder/mvu-blood/tree/fast), the other
 | `linux-x64` | AVX2 and glibc 2.34 or newer, for example Debian 12 or Ubuntu 22.04 |
 | `windows-x64` | AVX2, Windows 10 or 11, and the Visual C++ runtime, as VapourSynth does |
 | `macos-arm64` | macOS 15 |
-| `macos-x64` | AVX2 and macOS 15 |
 
 macOS refuses to load what a browser has downloaded, until `xattr -d com.apple.quarantine mvub.dylib` allows it.
 
@@ -52,8 +51,8 @@ blood build mvutensils_blood --emit cdylib --opt 3 -o build/mvub.so
 ```
 
 - Windows: the name ends in `.dll`. Add `--lto thin`, or the search is slow. An older Clang makes it slow in any case.
-- Mac: the name ends in `.dylib`. For Intel Macs, set `ARM_MAC` in `src/block.blood` to false and add `--target macos-x64`; this
-  works on ARM Macs only.
+- Mac: the name ends in `.dylib`. For Intel Macs, which have no release, set `ARM_MAC` in `src/block.blood` to false and add
+  `--target macos-x64`; this works on ARM Macs only.
 - Linux: on a system with glibc 2.36 or newer the plugin needs that, too, unless the variable `BLOOD_NO_RELR=1` is set.
 
 `.github/workflows/build.yml` does all of it, and makes a release of each tag.
@@ -159,7 +158,7 @@ PYTHON=path/to/venv/bin/python tests/run.sh build/mvub.so --near
   come to the same SADs, and these must not be much higher than those of its own vectors. On the pictures of extreme contrast
   only the first is asked for.
   With `--digest DIR` it writes checksums of the port's results instead, which must be the same on every system. Each release
-  has passed both on all four.
+  has passed both on all three.
 - `tests/unload.py` lets VapourSynth unload the plugin while threads that used it live on.
 - `blood test` does not know the original. It checks the vector kernels against plain formulas on random blocks, and
   properties that must hold in any case: the weights of overlapping blocks add up at every pixel, those of `Degrain` to 256,
@@ -226,8 +225,10 @@ Whole chains on a real video, 1080p with 8 bits, each row with all it takes from
 | `FlowBlur` | 32.6 / 56.9 (175 %) | 205 / 326 (159 %) |
 
 Measured on an AMD Ryzen 5 9600X, 6 cores with 12 threads, one thread unless stated, both plugins in turn, the best of 3 rounds.
-The original was built from source with clang 23 and uses AVX-512 there, the port AVX2. On an EPYC 7543, which has no AVX-512,
-`main` ran the last row of the first table at 133 % of the original's speed, with 8 bits and one thread.
+The original was built from source with clang 23 and uses AVX-512 there, the port AVX2. Without AVX-512 the original's flow filters
+alone came to 78 to 89 % of their speed on the real video. The port uses AVX-512 if it is built with the variable `BLOOD_CPU=native`;
+that made `FlowBlur` 11 % faster there and the other flow filters 4 % at most. On an EPYC 7543, which has no AVX-512, `main` ran the
+last row of the first table at 133 % of the original's speed, with 8 bits and one thread.
 
 On an Apple M4 with macOS 27, 8 bits, one thread, against the original from PyPI:
 
