@@ -106,8 +106,9 @@ PYTHON=path/to/venv/bin/python tests/run.sh build/mvub.so
 - Functions that run once a frame, plane or row state what they need and promise (`requires`, `ensures`), also in the finished
   plugin. A broken promise becomes an error of that frame, "internal error, please report it", and not a wrong picture.
 - VapourSynth's references to frames and nodes are linear types, and so is a filter in the making: `blood check` refuses code with a
-  path, errors included, on which one is forgotten, released twice or used afterwards. It also refuses a filter that fetches frames
-  in the call that should request them, or that lets go of a super clip's frame before its planes. Only a trap skips the releases.
+  path, errors included, on which one is forgotten, released twice or used after it went. The planes of a super clip are tied to
+  their frame, so nothing reads one that is gone. A filter cannot fetch frames in the call that should request them either.
+  Not covered are bare addresses of pixels, the nodes in a finished filter, and traps, which skip the releases.
 - `tests/search_tests.blood` holds the motion search against `tests/plain_search.blood`, which leaves nothing out and is easy to
   check by eye: random small pictures, grids and arguments, whose vectors and SADs must be the same. The planes lie between
   pages that nobody may touch, so a search that leaves them crashes the test. Without `--release` this takes too long.

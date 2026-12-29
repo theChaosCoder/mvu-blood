@@ -308,7 +308,7 @@ fn plane(s: Spec, to: mvu.mosaic.Area, p: i32, cur: mvu.pyramid.Pyramid, others:
     let here = cur.plane(0, p).view_from(ratio)
     let pitch = here.plane.pitch
     let there: Vec<mvu.pyramid.View> = []
-    for o in others { there.push(o.plane(0, p).view_from(ratio)) }
+    for i in 0..others.len() { there.push(others[i].plane(0, p).view_from(ratio)) }
     let grid = l.grid.over(ratio)
     let hop = (grid.bx - grid.ox).to_u64() * z
     // In place of the references that cannot be used the current frame is mixed in with weight 0, as the original does it

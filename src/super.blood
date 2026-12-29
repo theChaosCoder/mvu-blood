@@ -121,16 +121,20 @@ fn build<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, s: Spec, src: mvu.vs.Frame, pel:
     while keys.delete("Level$old") { old += 1 }
 
     for plane in 0..g.planes() {
-        let p = g.base(plane)
         let small = f.bytes == 1 || small_samples(v, src, plane, f.bits)
-        // Each level is made from the one below, which has to live until then. A map frees what it does not take, as with a prefix
-        // that is no name for a property.
+        // Each level is made from the one below. So all stay here until the last is done: a map frees what it does not take, as
+        // with a prefix that is no name for a property.
         let made = Vec.new_linear<mvu.vs.Frame>()
+        let p = g.base(plane)
+        for level in 0..s.levels {
+            if level > 0 { p = p.above(g) }
+            made.push_linear(v.new_frame(gray, p.full_w(), p.stored_h(level), .None))
+        }
+        p = g.base(plane)
         for level in 0..s.levels {
             let below = p
             if level > 0 { p = p.above(g) }
-            let frame = v.new_frame(gray, p.full_w(), p.stored_h(level), .None)
-            p = p.placed(v, frame, v.write_ptr(frame, 0))
+            p = p.placed(made[level.to_u64()], v.write_ptr(made[level.to_u64()], 0), v.stride(made[level.to_u64()], 0))
             if level == 0 {
                 let w = v.width(src, plane)
                 let h = v.height(src, plane)
@@ -141,7 +145,6 @@ fn build<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, s: Spec, src: mvu.vs.Frame, pel:
                 reduce<T>(p, below, s.rfilter, small, tmp)
                 extend<T>(p, 0, p.w, p.h)
             }
-            made.push_linear(move frame)
         }
         let level = 0i32
         for frame in move made {

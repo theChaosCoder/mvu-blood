@@ -236,24 +236,21 @@ fn Search.offset(s: Search, p: u64, x: i32, y: i32) -> u64 { s.other[p].reach(0,
 @inline(always)
 fn Search.offset_in_chroma(s: Search, x: i32, y: i32) -> u64 { s.offset(1, mvu.pyramid.shrunk(x, s.lxr), mvu.pyramid.shrunk(y, s.lyr)) }
 
-/// The SADs of the current block in luma for the offsets `by` and the first `n` of `d`.
+/// The SADs of a block of the given size in luma for the offsets `by` and the first `n` of `d`. It gets only parts of the search,
+/// in which `out` may be another.
 @inline(always)
-fn Search.shades<T: std.Copy>(s: Search, by: u64, d: [u64; 16], n: u64, mut out: [i64; 16]) needs { std.Unsafe } {
-    let (w, h) = s.size[0]
-    if s.satd { mvu.block.satds<T>(s.here[0], by, d, n, w, h, mut out) } else { mvu.block.sads<T>(s.here[0], by, d, n, w, h, mut out) }
+fn shades<T: std.Copy>(here: mvu.block.Pair, size: (u64, u64), satd: bool, by: u64, d: [u64; 16], n: u64, mut out: [i64; 16]) needs { std.Unsafe } {
+    if satd { mvu.block.satds<T>(here, by, d, n, size.0, size.1, mut out) } else { mvu.block.sads<T>(here, by, d, n, size.0, size.1, mut out) }
 }
 /// The same in both chroma planes together.
 @inline(always)
-fn Search.colours<T: std.Copy>(s: Search, by: u64, d: [u64; 16], n: u64, mut out: [i64; 16]) needs { std.Unsafe } {
-    let (w, h) = s.size[1]
-    mvu.block.twin_sads<T>(s.here[1], by, d, n, w, h, mut out)
-}
+fn colours<T: std.Copy>(here: mvu.block.Pair, size: (u64, u64), by: u64, d: [u64; 16], n: u64, mut out: [i64; 16]) needs { std.Unsafe } { mvu.block.twin_sads<T>(here, by, d, n, size.0, size.1, mut out) }
 /// That of a single vector.
 @inline(always)
 fn Search.colour<T: std.Copy>(s: Search, x: i32, y: i32) -> i64 needs { std.Unsafe } {
     if !s.chroma { return 0 }
     let o = [0i64; 16]
-    s.colours<T>(s.offset_in_chroma(x, y), [0; 16], 1, mut o)
+    colours<T>(s.here[1], s.size[1], s.offset_in_chroma(x, y), [0; 16], 1, mut o)
     o[0]
 }
 
@@ -310,7 +307,7 @@ fn Search.finish<T: std.Copy>(mut s: Search, i: u64, cost: i64, price: i64, limi
 @overflow(wrap)
 fn Search.start<T: std.Copy>(mut s: Search, m: mvu.field.Mv, price: i64) needs { std.Unsafe } {
     let o = [0i64; 16]
-    s.shades<T>(s.offset(0, m.x, m.y), [0; 16], 1, mut o)
+    shades<T>(s.here[0], s.size[0], s.satd, s.offset(0, m.x, m.y), [0; 16], 1, mut o)
     s.tint = s.colour<T>(m.x, m.y)
     let sad = o[0] + s.tint
     s.best = mvu.field.Mv { sad, ..m }
@@ -339,8 +336,8 @@ fn Search.open<T: std.Copy>(mut s: Search, common: mvu.field.Mv, near: [mvu.fiel
     }
     let sads = [0i64; 16]
     let tints = [0i64; 16]
-    s.shades<T>(0, places, n, mut sads)
-    if s.chroma { s.colours<T>(0, tones, n, mut tints) }
+    shades<T>(s.here[0], s.size[0], s.satd, 0, places, n, mut sads)
+    if s.chroma { colours<T>(s.here[1], s.size[1], 0, tones, n, mut tints) }
 
     let low = 0u64
     let sad = sads[0] + tints[0]
@@ -388,7 +385,7 @@ fn Search.settle<T: std.Copy>(mut s: Search, price: i64) needs { std.Unsafe } {
         let (x, y) = s.wait.at(i)
         places[i & 15] = s.offset(0, x, y)
     }
-    s.shades<T>(0, places, n, mut s.sads)
+    shades<T>(s.here[0], s.size[0], s.satd, 0, places, n, mut s.sads)
     let least = std.i64.MAX
     for i in 0..n { least = std.num.min(least, s.sads[i & 15]) }
     if s.beaten(least, price, 0) { s.wait.n = 0 } else { s.judge<T>(price) }
@@ -423,13 +420,13 @@ fn Search.look_around<T: std.Copy>(mut s: Search, set: u64, n: u64, x: i32, y: i
         for i in 0..n {
             if s.allows(x + AROUND_X[set][i], y + AROUND_Y[set][i]) {
                 let o = [0i64; 16]
-                s.shades<T>(whole + d[i], [0; 16], 1, mut o)
+                shades<T>(s.here[0], s.size[0], s.satd, whole + d[i], [0; 16], 1, mut o)
                 s.lumas[i] = o[0]
             }
         }
         return true
     }
-    s.shades<T>(whole, d, n, mut s.lumas)
+    shades<T>(s.here[0], s.size[0], s.satd, whole, d, n, mut s.lumas)
     let least = std.i64.MAX
     for i in 0..n { least = std.num.min(least, s.lumas[i]) }
     if s.beaten(least, s.pnew, 0) { return false }
@@ -454,7 +451,7 @@ fn Search.tint_around<T: std.Copy>(mut s: Search, x: i32, y: i32) needs { std.Un
     let cx = mvu.pyramid.shrunk(x, 1)
     let cy = mvu.pyramid.shrunk(y, 1)
     let part = (((cy & mask) << s.log) + (cx & mask)).to_u64()
-    s.colours<T>(s.offset(1, cx & ~mask, cy & ~mask), s.beside[part & 15], 8, mut s.tints)
+    colours<T>(s.here[1], s.size[1], s.offset(1, cx & ~mask, cy & ~mask), s.beside[part & 15], 8, mut s.tints)
     s.tints[8] = s.tint
     s.tinted = true
 }
