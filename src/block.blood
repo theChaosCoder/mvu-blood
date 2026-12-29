@@ -65,9 +65,6 @@ fn wide(x: [u8; 32]) -> simd<i32, 16> {
     std.simd.i32x16.from_array(o)
 }
 
-/// Whether a build for macOS is one for ARM, which Blood has no constant for. For Intel Macs, set this to false.
-const ARM_MAC: bool = true
-
 /// Bytes on ARM, which has `udot`. The compiler does not find it in `SumU8`.
 @derive(Copy) struct DotU8 { v: simd<u32, 4> }
 impl Sum for DotU8 {
@@ -101,6 +98,29 @@ impl Sum for SumU16 {
     @inline(always) fn turn(sum: SumU16) -> SumU16 { sum }
     @inline(always) @overflow(wrap) fn total(sum: SumU16) -> i64 { std.simd.i32x8.reduce_add(sum.v).to_i64() + sum.low }
     @inline(always) @overflow(wrap) fn both(a: SumU16, b: SumU16) -> i64 { std.simd.i32x8.reduce_add(a.v + b.v).to_i64() + a.low + b.low }
+}
+
+/// 16-bit samples on ARM, which has no `vpmaddwd` but adds to lanes twice as wide.
+@derive(Copy) struct WideU16 { v: simd<u32, 8> }
+impl Sum for WideU16 {
+    @inline(always) fn none() -> WideU16 { WideU16 { v: std.simd.u32x8.splat(0) } }
+    @inline(always) @overflow(wrap)
+    fn more(sum: WideU16, a: [u8; 32], b: [u8; 32]) -> WideU16 {
+        let x = std.simd.u16x16.load(a, 0)
+        let y = std.simd.u16x16.load(b, 0)
+        // The larger less the smaller one, which becomes `uabd`. The sums become `uaddw`; `uabal`, which does both, was slower on an M4.
+        let d = std.simd.u16x16.to_array((x + std.simd.u16x16.sat_sub(y, x)) - (x - std.simd.u16x16.sat_sub(x, y)))
+        let low = [0u32; 8]
+        let high = low
+        for i in 0u64..8u64 {
+            low[i] = d[i].to_u32()
+            high[i] = d[8 + i].to_u32()
+        }
+        WideU16 { v: sum.v + std.simd.u32x8.from_array(low) + std.simd.u32x8.from_array(high) }
+    }
+    @inline(always) fn turn(sum: WideU16) -> WideU16 { sum }
+    @inline(always) fn total(sum: WideU16) -> i64 { std.simd.u32x8.reduce_add(sum.v).to_i64() }
+    @inline(always) @overflow(wrap) fn both(a: WideU16, b: WideU16) -> i64 { std.simd.u32x8.reduce_add(a.v + b.v).to_i64() }
 }
 
 /// Without the signs. `std.simd.f32x8.abs` does the same, but in a program of this size the compiler leaves it a function,
@@ -200,10 +220,9 @@ fn sads_of<T: std.Copy>(p: Pair, r: [u64; 4], n: u64, twins: bool, w: u64, h: u6
     match std.mem.size_of<T>() {
         1 => {
             let rows = std.num.min(step, std.num.max(64 / w, 1))
-            // 1 is macOS.
-            if std.os.target_os() == 1u8 && ARM_MAC { totals<DotU8>(p, r, n, twins, w, h, rows, 16) } else { totals<SumU8>(p, r, n, twins, w, h, rows, 16) }
+            if mvu.px.arm() { totals<DotU8>(p, r, n, twins, w, h, rows, 16) } else { totals<SumU8>(p, r, n, twins, w, h, rows, 16) }
         }
-        2 => totals<SumU16>(p, r, n, twins, 2 * w, h, step, 32)
+        2 => if mvu.px.arm() { totals<WideU16>(p, r, n, twins, 2 * w, h, step, 32) } else { totals<SumU16>(p, r, n, twins, 2 * w, h, step, 32) }
         _ => if w >= 8 { totals<SumF32>(p, r, n, twins, 4 * w, h, step, 32) } else {
             [slim(p, r[0], w, h) + (if twins { slim(Pair { s: p.s + p.ds, ..p }, r[0] + p.dr, w, h) } else { 0 }), 0, 0, 0]
         }

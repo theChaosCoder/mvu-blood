@@ -1,6 +1,12 @@
 /// Pixels, raw rows and the elementwise kernels every filter is built from.
 namespace mvu.px
 
+/// Whether a build for macOS is one for ARM, which Blood has no constant for. For Intel Macs, set this to false.
+const ARM_MAC: bool = true
+/// Whether this is a build for ARM, where some sums are faster in another form. 1 is macOS.
+@inline(always)
+pub fn arm() -> bool { std.os.target_os() == 1u8 && ARM_MAC }
+
 /// A sample type. Formulas are written once over it: integers compute in `i32`, floats in `f32`.
 pub trait Px {
     fn is_float() -> bool
@@ -203,7 +209,8 @@ priv fn chunk<T: Px + std.Copy>(k: Tap, max: i32, small: bool, d: u64, s: [u64; 
         wr<[u8; 32]>(d + at, o)
         return
     }
-    if z == 2 && (small || k is .HalfCubic || k is .HalfWiener) {
+    // On ARM the compiler makes more of the plain loop below than of `sharp16`.
+    if z == 2 && (small || !arm() && (k is .HalfCubic || k is .HalfWiener)) {
         for half in 0u64..2u64 {
             let from = at + 32 * half
             let v = [[0u8; 32]; 6]

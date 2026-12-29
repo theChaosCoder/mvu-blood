@@ -51,7 +51,7 @@ blood build mvutensils_blood --emit cdylib --opt 3 -o build/mvub.so
 ```
 
 - Windows: the name ends in `.dll`. Add `--lto thin`, or the search is slow. An older Clang makes it slow in any case.
-- Mac: the name ends in `.dylib`. For Intel Macs, which have no release, set `ARM_MAC` in `src/block.blood` to false and add
+- Mac: the name ends in `.dylib`. For Intel Macs, which have no release, set `ARM_MAC` in `src/px.blood` to false and add
   `--target macos-x64`; this works on ARM Macs only.
 - Linux: on a system with glibc 2.36 or newer the plugin needs that, too, unless the variable `BLOOD_NO_RELR=1` is set.
 
