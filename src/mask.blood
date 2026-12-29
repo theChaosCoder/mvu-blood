@@ -127,14 +127,15 @@ fn sads(f: mvu.field.Field, s: Shade, part: i32) -> Vec<f32> {
 }
 
 /// How far neighbouring vectors run into each other, for all blocks that lie under it when `part` 256ths of the way are done.
+@overflow(wrap)
 pub fn occlusions(f: mvu.field.Field, s: Shade, part: i32) -> Vec<f32> {
     let l = f.layout
     let out: Vec<f32> = Vec.filled(f.mv.len(), 0.0)
     for by in 0..l.ny {
         for bx in 0..l.nx {
             let m = f.at(bx, by)
-            if bx < l.nx - 1 { s.cover(l, part, m.x - f.at(bx + 1, by).x, bx, l.nx, l.step_x(), mut out, by * l.nx, 1) }
-            if by < l.ny - 1 { s.cover(l, part, m.y - f.at(bx, by + 1).y, by, l.ny, l.step_y(), mut out, bx, l.nx) }
+            if bx < l.nx - 1 && f.at(bx + 1, by).x < m.x { s.cover(l, part, m.x - f.at(bx + 1, by).x, bx, l.nx, l.step_x(), mut out, by * l.nx, 1) }
+            if by < l.ny - 1 && f.at(bx, by + 1).y < m.y { s.cover(l, part, m.y - f.at(bx, by + 1).y, by, l.ny, l.step_y(), mut out, bx, l.nx) }
         }
     }
     out

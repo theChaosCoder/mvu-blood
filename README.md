@@ -63,6 +63,8 @@ For 8 to 16 bits the results are the same bit for bit, and so are the error mess
 
 - `FlowFPS` with `num` or `den` 0, which means twice the rate, refuses clips of 2^62 frames per second and more with another
   message, since twice that does not fit in 64 bits.
+- A super clip that was converted to another bit depth is refused. The original takes its planes for something else.
+- Super clips whose properties were altered by hand may be refused with another message, or only when the damaged level is used.
 - Float SATD adds its coefficients in another order. The last digits differ, and a few blocks may settle on another vector.
 - On CPUs with AVX-512 and on ARM the original rounds floats in two more places in another way: in the SADs, which may rarely lead
   to another vector, and in `FlowInter`, `FlowFPS` and `FlowBlur`. The port gives what the original gives with AVX2.

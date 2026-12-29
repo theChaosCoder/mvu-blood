@@ -363,6 +363,8 @@ def test_super(t, A, B, fmt):
     for pel in (2, 4):
         both("pelclip", blksize=8, overlap=4, pel=pel, pelclip=src.resize.Bicubic(size[0] * pel, size[1] * pel))
     both("prefix", blksize=8, overlap=4, prefix="Other")
+    # No property can have such a name, so VapourSynth keeps nothing of what the filter hands over.
+    both("prefix", blksize=8, overlap=4, prefix="a-b")
     # What it finds of an earlier one must not stay behind.
     old = keep(A.Super(src, blksize=8, overlap=4))
     for kw in (dict(blksize=8, overlap=0, onelevel=True), dict(blksize=16, overlap=8), dict(blksize=8, overlap=4, prefix="Other")):
@@ -431,6 +433,8 @@ def test_analyse(t, A, B, fmt):
     s = keep(A.Super(core.std.BlankClip(src, width=8, height=8), blksize=4, overlap=0, pad=4))
     bare = s.std.SetFrameProps(**{"MVUtensilsSuper" + k: v for k, v in dict(Width=16, Height=16, RealWidth=16, RealHeight=16, HPad=0, VPad=0, Levels=1).items()})
     t.case(f"{fmt} Analyse unpadded", *(lambda X=X: X.Analyse(bare, blksize=16, overlap=0) for X in (A, B)))
+    other = keep(A.Super(src, blksize=8, overlap=4).resize.Point(format=core.query_video_format(src.format.color_family, vs.INTEGER, 16 if src.format.bytes_per_sample == 1 else 8, src.format.subsampling_w, src.format.subsampling_h).id))
+    t.refused(f"{fmt} Analyse of a converted super clip", lambda: B.Analyse(other), "converted to another bit depth")
     # The vectors that a clip brings along are replaced, also in frames that get none.
     s = keep(A.Analyse(A.Super(src, blksize=8, overlap=4, pad=16)))
     for delta in (1, 2): t.case(f"{fmt} Analyse of a vector clip {delta}", *(lambda X=X: X.Analyse(s, delta=-delta) for X in (A, B)), loose=rounded(fmt, False))
@@ -630,6 +634,9 @@ def test_masks(t, A, B, fmt):
     both("far", first=dict(delta=9))
     # Blocks that stand still next to others that move, where any motion at all is as much as can be
     both("still blocks", change=lambda s, v: altered(v, Vectors=lambda p: [x if i % 3 else 0 for i, x in enumerate(p["Vectors"])]), ml=1e-30)
+    # Numbers that no picture has: vectors whose distance does not fit in 32 bits, and a block of more than 2^31 pixels
+    both("far apart", change=lambda s, v: altered(v, Width=2**31 - 1, HPad=200, NBlkX=2, NBlkY=1, Vectors=[2**32 - 200, 2**31 - 100], SAD=[0, 0]))
+    both("huge block", change=lambda s, v: altered(v, Width=65536, Height=65536, BlkSizeX=65536, BlkSizeY=65536, OverlapX=0, OverlapY=0, NBlkX=1, NBlkY=1, Vectors=[0], SAD=[0]))
     both("errors", change=lambda s, v: src)
     both("errors super", change=lambda s, v: s)
     small = source(fmt, 16, 16, 3)

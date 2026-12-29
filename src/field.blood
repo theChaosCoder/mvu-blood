@@ -117,6 +117,7 @@ pub fn Field.has_vectors(f: Field) -> bool { f.state == State.Vectors }
 pub fn Field.at(f: Field, bx: i32, by: i32) -> Mv { f.mv[(by * f.layout.nx + bx).to_u64()] }
 
 /// What a SAD for 8x8 blocks of 8-bit luma has to be multiplied by for the blocks of this layout.
+@overflow(wrap)
 pub fn Layout.sad_scale(l: Layout) -> f64 {
     let g = l.geo
     let luma = (l.grid.bx * l.grid.by).to_f64() / 64.0

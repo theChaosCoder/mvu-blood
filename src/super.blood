@@ -123,6 +123,9 @@ fn build<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, s: Spec, src: u64, pel: u64, key
     for plane in 0..g.planes() {
         let p = g.base(plane)
         let small = f.bytes == 1 || small_samples(v, src, plane, f.bits)
+        // Each level is made from the one below, which has to live until then. A map frees what it does not take, as with a prefix
+        // that is no name for a property.
+        let made: Vec<u64> = []
         for level in 0..s.levels {
             let below = p
             if level > 0 { p = p.above(g) }
@@ -138,8 +141,9 @@ fn build<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, s: Spec, src: u64, pel: u64, key
                 reduce<T>(p, below, s.rfilter, small, tmp)
                 extend<T>(p, 0, p.w, p.h)
             }
-            keys.give_frame("Level$level", frame, mvu.vs.APPEND)
+            made.push(frame)
         }
+        for level in 0..s.levels { keys.give_frame("Level$level", made[level.to_u64()], mvu.vs.APPEND) }
     }
     g.each { key, mut x => keys.set_int(key, x.to_i64()) }
     let grid = s.grid

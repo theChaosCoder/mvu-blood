@@ -222,11 +222,15 @@ pub fn load(v: mvu.vs.Vs, frame: u64, prefix: str, levels: i32) -> Pyramid needs
                 mvu.filter.check(f != 0, "Plane data missing in super frame metadata")?
                 // The super clip frame keeps its own reference, so this one can go at once.
                 defer v.free_frame(f)
-                let w = v.width(f, 0)
-                let h = v.height(f, 0)
-                if w != want.full_w() || h != want.stored_h(level) || v.format(f).bytes != want.bytes {
-                    let got = (h - (if level == 0 { 1 } else { 0 })) / (want.pel * want.pel)
-                    fail mvu.vs.Bad { why: "Level $level plane $plane dimensions mismatch: expected ${want.full_w()}x${want.full_h()} but got ${w}x$got" }
+                mvu.filter.check(v.format(f).bytes == want.bytes, "the super clip was converted to another bit depth")?
+                // In 64 bits, since nothing says that the sizes are true.
+                let w = want.w.to_i64() + 2 * want.hpad.to_i64()
+                let h = want.h.to_i64() + 2 * want.vpad.to_i64()
+                let subs = (want.pel * want.pel).to_i64()
+                let spare = if level == 0 { 1i64 } else { 0 }
+                let got = v.height(f, 0).to_i64() - spare
+                if v.width(f, 0).to_i64() != w || got != h * subs {
+                    fail mvu.vs.Bad { why: "Level $level plane $plane dimensions mismatch: expected ${w}x$h but got ${v.width(f, 0)}x${got / subs}" }
                 }
                 want = want.placed(v, f, v.read_ptr(f, 0))
             }
