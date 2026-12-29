@@ -90,39 +90,47 @@ blood check && blood lint && blood test --release
 PYTHON=path/to/venv/bin/python tests/run.sh build/mvub.so
 ```
 
-- `tests/compare.py` runs both plugins side by side, about 2900 cases in each of ten formats, and compares every pixel,
-  property and error message. It needs Python with VapourSynth, numpy and version 12 of the original. PyPI does not have that
-  yet: `pip install git+https://github.com/myrsloik/mvutensils@09c4fb0` builds it, with Clang or GCC and FFTW.
-  With `--digest DIR` it writes checksums of the port's results instead, which must be the same on every system. Each release
-  has passed both on all three.
-- `tests/traps.py` counts the checks for overflow, bounds and null that the compiler has left in the fastest loops. If a change
-  brings them back, no pixel is different, but a filter can lose half of its speed. It needs an ARM Mac and a plugin built with
-  `--symbols`.
+Against the original, and in the real VapourSynth:
+
+- `tests/compare.py` runs both plugins side by side, about 3700 cases in each of ten formats, and compares every pixel, property
+  and error message. Some of the clips are changed by hand, as no filter would make them. It needs Python with VapourSynth, numpy
+  and version 12 of the original. PyPI does not have that yet: `pip install git+https://github.com/myrsloik/mvutensils@09c4fb0`
+  builds it, with Clang or GCC and FFTW. With `--digest DIR` it writes checksums of the port's results instead, which must be the
+  same on every system. Each release has passed both on all three.
+- `tests/leaks.py` runs the same cases with the port alone, and clips whose properties are missing or of another kind. Nothing may
+  be left when VapourSynth frees the core, no frame that a filter was given may change, and several threads must get the same
+  frames as one.
 - `tests/unload.py` lets VapourSynth unload the plugin while threads that used it live on.
-- `tests/leaks.py` runs the cases of `compare.py` with the port alone, and clips whose properties are missing or of another kind.
-  Nothing may be left when VapourSynth frees the core, no frame that a filter was given may change, and several threads must get
-  the same frames as one.
-- `blood test` does not know the original. It checks the vector kernels against plain formulas on random blocks, and
-  properties that must hold in any case: the weights of overlapping blocks add up at every pixel, those of `Degrain` to 256,
-  and no vector that passes the validation leads out of the padded planes. The first and the last go through every block size.
-  Whatever the kernels read or write there lies between two pages of memory that nobody may touch. The buffers that the plugin
-  gets for itself do not: `blood test --release --asan` watches them, too, but takes minutes.
-- Where there are few enough cases, the tests try all of them: all pairs of samples for SAD, every share of a vector, the place
-  every vector leads to, the divisions of `FlowBlur`, and the times of the first 260,000 new frames, three hours of film, at all
-  usual frame rates.
+
+By the compiler:
+
+- References to frames and nodes, memory from `malloc` and a filter in the making are linear types: `blood check` refuses code with
+  a path, errors included, on which one is forgotten, released twice or used after it went. The planes of a super clip are tied to
+  their frame, so nothing reads one that is gone. A filter cannot fetch frames in the call that should request them either.
+  Not covered are bare addresses of pixels, what a finished filter holds, and traps, which skip the releases.
 - Functions that run once a frame, plane or row state what they need and promise (`requires`, `ensures`), also in the finished
   plugin. A broken promise becomes an error of that frame, "internal error, please report it", and not a wrong picture.
-- VapourSynth's references to frames and nodes are linear types, and so is a filter in the making: `blood check` refuses code with a
-  path, errors included, on which one is forgotten, released twice or used after it went. The planes of a super clip are tied to
-  their frame, so nothing reads one that is gone. A filter cannot fetch frames in the call that should request them either.
-  Not covered are bare addresses of pixels, the nodes in a finished filter, and traps, which skip the releases.
-- `tests/search_tests.blood` holds the motion search against `tests/plain_search.blood`, which leaves nothing out and is easy to
-  check by eye: random small pictures, grids and arguments, whose vectors and SADs must be the same. The planes lie between
-  pages that nobody may touch, so a search that leaves them crashes the test. Without `--release` this takes too long.
+
+By `blood test`, which does not know the original:
+
 - `tests/host_tests.blood` runs every filter in `tests/stand_in.blood`, a stand-in for VapourSynth that counts who holds what. It
   lets one call after the other fail and tries good and bad values for every argument. Whatever happens, a filter must release
-  what it holds, fetch only what it has requested, and write only to frames of its own. So `blood test --release --asan` looks
-  for wrong addresses in whole filters, and `--tsan -k threads` for races between four threads that share them.
+  what it holds, fetch only what it has requested, and write only to frames of its own. What all frames of a filter share, its
+  settings and tables, lies in memory that can only be read, so a write to it ends the test even when no other thread is near.
+  `blood test --release --asan --skip-tag counts` looks for wrong addresses in whole filters, and `--tsan -k threads` for races
+  between four threads. Both see only what the tests run.
+- `tests/search_tests.blood` holds the motion search against `tests/plain_search.blood`, which leaves nothing out and is easy to
+  check by eye: random small pictures, grids and arguments, whose vectors and SADs must be the same. `tests/super_tests.blood`
+  does so with every pixel of a super clip and the formulas. Without `--release` this takes too long.
+- The vector kernels are checked against plain formulas on random blocks. The weights of overlapping blocks must add up at every
+  pixel, those of `Degrain` to 256, and no vector that passes the validation may lead out of the padded planes. Whatever is read
+  or written there lies between two pages of memory that nobody may touch.
+- Where there are few enough cases, the tests try all of them: all pairs of samples for SAD, every share of a vector, the place
+  every vector leads to, the divisions of `FlowBlur`, every small grid of blocks, and the times of the first 260,000 new frames,
+  three hours of film, at all usual frame rates.
+
+By hand, on an ARM Mac: `tests/traps.py` counts the checks for overflow, bounds and null that the compiler has left in the fastest
+loops. If a change brings them back, no pixel is different, but a filter can lose half of its speed.
 
 ## Speed
 

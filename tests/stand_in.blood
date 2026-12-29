@@ -19,7 +19,10 @@ extern service Threads {
     fn start(mut id: u64, how: u64, run: u64, with: u64) -> i32 = "pthread_create";
     fn join(id: u64, result: u64) -> i32 = "pthread_join";
 }
-bundle Parts = { mvu.vs.Host, mvu.vs.Libc, mvu.Callbacks, Plugin, Locks, Threads, Pages, Table }
+/// How large a block from `malloc` is, by its name on either system.
+@target(os: "macos") extern service MacSizes { fn of(at: u64) -> u64 = "malloc_size"; }
+@target(os: "linux") extern service LinuxSizes { fn of(at: u64) -> u64 = "malloc_usable_size"; }
+bundle Parts = { mvu.vs.Host, mvu.vs.Libc, mvu.Callbacks, Plugin, Locks, Threads, Pages, MacSizes, LinuxSizes, Table }
 bundle Stage = { std.Unsafe, Parts }
 
 /// What takes the place of the core.
@@ -89,6 +92,8 @@ struct Clip {
     get: u64
     release: u64
     inst: u64
+    /// What its frames get in place of `inst`, and the size of that.
+    sealed: (u64, u64)
     deps: [Need; 8]
     count: u64
 }
@@ -366,7 +371,10 @@ fn let_go(x: u64, kind: i32) needs { Stage } {
 fn drop_held(x: u64, kind: i32) needs { Stage } {
     if kind == FRAME { return drop_frame(x) }
     let c = mvu.px.rd<Clip>(x)
-    if c.frames == 0 { return Plugin.free(c.release, c.inst, c.held.core, api_of(c.held.core)) }
+    if c.frames == 0 {
+        let _ = Pages.munmap(c.sealed.0, c.sealed.1)
+        return Plugin.free(c.release, c.inst, c.held.core, api_of(c.held.core))
+    }
     for n in 0..c.info.frames.to_u64() { let_go(mvu.px.rd<u64>(c.frames + 8 * n), FRAME) }
     mvu.vs.Libc.free(c.frames)
 }
@@ -405,7 +413,7 @@ fn clip_of(v: mvu.vs.Vs, info: mvu.vs.Info, frames: [u64]) -> u64 needs { Stage 
         if frames[i] != 0 { freeze(frames[i]) }
     }
     let about = mvu.vs.Info { frames: frames.len().to_i32(), ..info }
-    listed(made<Clip>(Clip { held: held(v.core, 1), info: about, frames: at, get: 0, release: 0, inst: 0, deps: [Need { node: 0, pattern: 0 }; 8], count: 0 }))
+    listed(made<Clip>(Clip { held: held(v.core, 1), info: about, frames: at, get: 0, release: 0, inst: 0, sealed: (0, 0), deps: [Need { node: 0, pattern: 0 }; 8], count: 0 }))
 }
 /// Its frame `n`, or as in VapourSynth the one next to that, where the clip has ended.
 fn frame_of(clip: u64, n: i32) -> u64 needs { Stage } {
@@ -448,20 +456,44 @@ fn digest(f: u64) -> u64 needs { Stage } {
 @overflow(wrap)
 fn mixed(sum: u64, x: u64) -> u64 { (sum ^ x) * 0x9E3779B97F4A7C15 ^ (sum >> 29) }
 
+fn size_of(at: u64) -> u64 needs { Stage } { if at == 0 { 0 } else if std.os.target_os() == 1u8 { MacSizes.of(at) } else { LinuxSizes.of(at) } }
+/// A copy of an instance, and of what it owns, that can only be read. Frames are made at the same time and share all of it, so
+/// one that writes to it ends the test, whatever the other threads do just then.
+fn sealed(inst: u64) -> (u64, u64) needs { Stage } {
+    let h = mvu.px.rd<mvu.filter.Head>(inst)
+    let whole = size_of(inst)
+    let parts = [(inst, whole), (h.prefix, size_of(h.prefix)), (h.tables, size_of(h.tables))]
+    let all = 0u64
+    for p in parts { all += (p.1 + 63) / 64 * 64 }
+    let copy = blank(all, 3)
+    let to = copy
+    for p in parts {
+        let _ = mvu.vs.Libc.memcpy(to, p.0, p.1)
+        // Whatever leads into the old block leads into the new one.
+        for i in 0..whole / 8 {
+            let x = mvu.px.rd<u64>(inst + 8 * i)
+            if x >= p.0 && x < p.0 + p.1 { mvu.px.wr<u64>(copy + 8 * i, x - p.0 + to) }
+        }
+        to += (p.1 + 63) / 64 * 64
+    }
+    let _ = Pages.mprotect(copy, all, 1)
+    (copy, all)
+}
+
 /// Frame `n` of a filter, as VapourSynth asks for it; 0 for an error. `lost` stands for one of the requested frames that cannot
 /// be had, if there is none.
 fn draw(v: mvu.vs.Vs, clip: u64, n: i32, lost: bool) -> u64 needs { Stage } {
     let c = mvu.px.rd<Clip>(clip)
     let at = made<Visit>(Visit { core: v.core, clip, n, reason: mvu.vs.INITIAL, error: 0, count: 0, asked: [Ask { node: 0, n: 0 }; 32] })
     defer mvu.vs.Libc.free(at)
-    let early = Plugin.frame(c.get, n, mvu.vs.INITIAL, c.inst, 0, at, v.core, v.api)
+    let early = Plugin.frame(c.get, n, mvu.vs.INITIAL, c.sealed.0, 0, at, v.core, v.api)
     let first = mvu.px.rd<Visit>(at)
     if early != 0 || first.error != 0 || first.count == 0 { complain(v.core, "does not begin with requests alone") }
     let missing = lost
     for a in first.asked[0..first.count] { if frame_of(a.node, a.n.to_i32()) == 0 { missing = true } }
     let reason = if missing { FAILED } else { mvu.vs.READY }
     mvu.px.wr<Visit>(at, Visit { reason, ..first })
-    let f = Plugin.frame(c.get, n, reason, c.inst, 0, at, v.core, v.api)
+    let f = Plugin.frame(c.get, n, reason, c.sealed.0, 0, at, v.core, v.api)
     let error = mvu.px.rd<Visit>(at).error
     defer mvu.vs.Libc.free(error)
     if (f != 0 || error != 0) && missing { complain(v.core, "does not leave a lost request at that") }
@@ -540,7 +572,7 @@ pub fn vs_create_filter(out: u64, _name: u64, vi: u64, get: u64, release: u64, _
         let rate = (info.fps_num, info.fps_den)
         let right = info.constant() && info.frames > 0 && (rate == (0, 0) || rate.0 > 0 && rate.1 > 0 && mvu.flowfps.lowest(rate.0, rate.1) == rate)
         if !right { complain(core, "describes a clip that cannot be") }
-        let c = Clip { held: held(core, 1), info, frames: 0, get, release, inst, deps: [Need { node: 0, pattern: 0 }; 8], count: count.to_u64() }
+        let c = Clip { held: held(core, 1), info, frames: 0, get, release, inst, sealed: sealed(inst), deps: [Need { node: 0, pattern: 0 }; 8], count: count.to_u64() }
         for i in 0..c.count {
             c.deps[i] = mvu.px.rd<Need>(deps + i * std.mem.size_of<Need>())
             used(c.deps[i].node)
