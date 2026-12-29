@@ -195,25 +195,25 @@ alone came to 78 to 89 % of their speed on the real video. The port uses AVX-512
 that made `FlowBlur` 11 % faster there and the other flow filters 4 % at most. On an EPYC 7543, which has no AVX-512, `main` ran the
 last row of the first table at 133 % of the original's speed, with 8 bits and one thread.
 
-On an Apple M4 with macOS 27, 8 bits, one thread, version 12, the original built from source with Apple's Clang:
+On an Apple M4 with macOS 27, one thread, version 12, the original built from source with Apple's Clang, original / port:
 
-| Filter | original / port |
-|---|---|
-| `Super`, pel 2 | 409 / 583 (142 %) |
-| `Super`, pel 1, one level | 3986 / 3872 (97 %) |
-| `Analyse` | 161 / 195 (121 %) |
-| `Analyse`, 8/4, SATD | 34.7 / 47.7 (137 %) |
-| `Recalculate`, 8/4 | 124 / 166 (135 %) |
-| `Degrain1` | 102 / 317 (311 %) |
-| `Degrain2` | 71.6 / 251 (351 %) |
-| `Compensate` | 290 / 462 (160 %) |
-| `Flow` | 191 / 647 (339 %) |
-| `FlowBlur` | 42.0 / 272 (646 %) |
-| `FlowInter` | 65.4 / 140 (214 %) |
-| `FlowFPS` | 82.3 / 179 (217 %) |
-| `SADMask` | 2004 / 2188 (109 %) |
-| `SCDetection` | 4665 / 5182 (111 %) |
-| `Super` + `AnalyseMany` + `Degrain2` | 27.2 / 44.9 (165 %) |
+| Filter | 8 bits | 16 bits |
+|---|---|---|
+| `Super`, pel 2 | 409 / 583 (142 %) | 406 / 431 (106 %) |
+| `Super`, pel 1, one level | 3986 / 3872 (97 %) | 2938 / 3027 (103 %) |
+| `Analyse` | 161 / 195 (121 %) | 105 / 128 (122 %) |
+| `Analyse`, 8/4, SATD | 34.7 / 47.7 (137 %) | 13.8 / 21.6 (157 %) |
+| `Recalculate`, 8/4 | 124 / 166 (135 %) | 114 / 142 (124 %) |
+| `Degrain1` | 102 / 317 (311 %) | 143 / 206 (144 %) |
+| `Degrain2` | 71.6 / 251 (351 %) | 145 / 154 (106 %) |
+| `Compensate` | 290 / 462 (160 %) | 492 / 569 (116 %) |
+| `Flow` | 191 / 647 (339 %) | 195 / 629 (322 %) |
+| `FlowBlur` | 42.0 / 272 (646 %) | 41.4 / 256 (618 %) |
+| `FlowInter` | 65.4 / 140 (214 %) | 65.4 / 132 (201 %) |
+| `FlowFPS` | 82.3 / 179 (217 %) | 81.9 / 166 (203 %) |
+| `SADMask` | 2004 / 2188 (109 %) | 2386 / 2160 (91 %) |
+| `SCDetection` | 4665 / 5182 (111 %) | 5065 / 5463 (108 %) |
+| `Super` + `AnalyseMany` + `Degrain2` | 27.2 / 44.9 (165 %) | 23.9 / 28.2 (118 %) |
 
 Whole chains on a real video there, 1280x720 with 8 bits:
 
@@ -238,7 +238,7 @@ compares the results on any video, and the speed; it needs `pip install vapoursy
 
 Blood's `std.simd` has no `vpsadbw`, the instruction for sums of absolute differences. `block.blood` writes them in a form
 that LLVM 19 turns into it. Another version of LLVM may not, which would show only in the speed. For ARM Macs they are written
-with `udot`.
+with `udot`, and those of 16-bit samples with `uabd` and `uaddw`.
 
 ## Source
 
