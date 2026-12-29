@@ -191,7 +191,6 @@ fn lend(x: u64) -> u64 needs { Stage } {
     let _ = refer(x, 1, 0)
     x
 }
-/// Takes one of the plugin's own back, and keeps it if `kept` is 1. Tells whether nobody has one now.
 /// A frame that the plugin does not get for a request. In VapourSynth it may have the last reference to that, so it gets a copy, of
 /// which nothing is left as soon as it lets go.
 fn lend_alone(f: u64) -> u64 needs { Stage } {
@@ -202,6 +201,7 @@ fn lend_alone(f: u64) -> u64 needs { Stage } {
     mvu.px.wr<Frame>(new, Frame { closed: 1, ..y })
     new
 }
+/// Takes one of the plugin's own back, and keeps it if `kept` is 1. Tells whether nobody has one now.
 fn returned(x: u64, kept: i64, how: str) -> bool needs { Stage } {
     let c = refer(x, -1, kept)
     if c.lent < 0 { complain(mvu.px.rd<u64>(x), "$how what it does not hold") }

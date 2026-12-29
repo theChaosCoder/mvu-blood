@@ -93,6 +93,9 @@ jobs:
       - name: Test
         # The tests fence memory with mmap, which Windows does not have.
         if: runner.os != 'Windows'
+        env:
+          # For the count of blocks in use on macOS.
+          MallocNanoZone: 0
         run: blood check && blood test --release --timeout 120
       - name: Test with sanitizers
         if: runner.os == 'Linux'
