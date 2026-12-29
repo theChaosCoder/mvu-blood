@@ -197,36 +197,45 @@ last row of the first table at 133 % of the original's speed, with 8 bits and on
 
 On an Apple M4 with macOS 27, one thread, version 12, the original built from source with Apple's Clang, original / port:
 
-| Filter | 8 bits | 16 bits |
-|---|---|---|
-| `Super`, pel 2 | 409 / 583 (142 %) | 406 / 431 (106 %) |
-| `Super`, pel 1, one level | 3986 / 3872 (97 %) | 2938 / 3027 (103 %) |
-| `Analyse` | 161 / 195 (121 %) | 105 / 128 (122 %) |
-| `Analyse`, 8/4, SATD | 34.7 / 47.7 (137 %) | 13.8 / 21.6 (157 %) |
-| `Recalculate`, 8/4 | 124 / 166 (135 %) | 114 / 142 (124 %) |
-| `Degrain1` | 102 / 317 (311 %) | 143 / 206 (144 %) |
-| `Degrain2` | 71.6 / 251 (351 %) | 145 / 154 (106 %) |
-| `Compensate` | 290 / 462 (160 %) | 492 / 569 (116 %) |
-| `Flow` | 191 / 647 (339 %) | 195 / 629 (322 %) |
-| `FlowBlur` | 42.0 / 272 (646 %) | 41.4 / 256 (618 %) |
-| `FlowInter` | 65.4 / 140 (214 %) | 65.4 / 132 (201 %) |
-| `FlowFPS` | 82.3 / 179 (217 %) | 81.9 / 166 (203 %) |
-| `SADMask` | 2004 / 2188 (109 %) | 2386 / 2160 (91 %) |
-| `SCDetection` | 4665 / 5182 (111 %) | 5065 / 5463 (108 %) |
-| `Super` + `AnalyseMany` + `Degrain2` | 27.2 / 44.9 (165 %) | 23.9 / 28.2 (118 %) |
+| Filter | 8 bits | 10 bits | 16 bits | float |
+|---|---|---|---|---|
+| `Super`, pel 2 | 433 / 613 (142 %) | 426 / 590 (138 %) | 419 / 449 (107 %) | 332 / 310 (93 %) |
+| `Super`, pel 1, one level | 4144 / 4026 (97 %) | 3033 / 2605 (86 %) | 3052 / 3079 (101 %) | 1643 / 1559 (95 %) |
+| `Analyse` | 165 / 245 (148 %) | 107 / 193 (180 %) | 107 / 194 (182 %) | 63.6 / 123 (194 %) |
+| `Analyse`, 8/4, SATD | 35.3 / 48.7 (138 %) | 14.0 / 22.4 (160 %) | 14.0 / 22.3 (159 %) | 22.1 / 21.1 (95 %) |
+| `Recalculate`, 8/4 | 126 / 173 (137 %) | 116 / 149 (129 %) | 116 / 148 (128 %) | 82.6 / 103 (125 %) |
+| `Degrain1` | 104 / 526 (505 %) | 147 / 290 (197 %) | 148 / 288 (194 %) | 108 / 231 (214 %) |
+| `Degrain2` | 73.4 / 375 (511 %) | 146 / 199 (136 %) | 148 / 208 (141 %) | 103 / 174 (169 %) |
+| `Compensate` | 302 / 964 (319 %) | 510 / 728 (143 %) | 510 / 594 (117 %) | 230 / 475 (207 %) |
+| `Flow` | 200 / 673 (337 %) | 201 / 638 (318 %) | 201 / 630 (313 %) | 191 / 616 (323 %) |
+| `FlowBlur` | 42.7 / 279 (653 %) | 42.7 / 263 (616 %) | 42.8 / 262 (613 %) | 44.9 / 299 (666 %) |
+| `FlowInter` | 67.4 / 145 (215 %) | 66.4 / 135 (203 %) | 66.9 / 135 (202 %) | 75.0 / 122 (163 %) |
+| `FlowFPS` | 83.9 / 182 (217 %) | 82.9 / 170 (205 %) | 83.5 / 170 (204 %) | 93.7 / 153 (164 %) |
+| `SADMask` | 2228 / 2275 (102 %) | 2457 / 2283 (93 %) | 2423 / 2217 (92 %) | 1722 / 2487 (144 %) |
+| `SCDetection` | 5289 / 5265 (100 %) | 5361 / 5529 (103 %) | 5227 / 5522 (106 %) | 5315 / 5502 (104 %) |
+| `Super` + `AnalyseMany` + `Degrain2` | 27.9 / 57.1 (205 %) | 24.4 / 41.8 (171 %) | 24.3 / 41.9 (172 %) | 14.9 / 28.1 (189 %) |
 
 Whole chains on a real video there, 1280x720 with 8 bits:
 
 | Chain | 1 thread | 10 threads |
 |---|---|---|
-| `Degrain`, radius 1 | 74.6 / 116 (156 %) | 363 / 574 (158 %) |
-| `Degrain`, radius 2 | 40.5 / 63.4 (157 %) | 208 / 323 (155 %) |
-| `Degrain`, radius 3 | 28.0 / 43.1 (154 %) | 141 / 222 (157 %) |
-| `Degrain`, radius 2, 8/4 | 17.5 / 22.9 (131 %) | 91.0 / 125 (137 %) |
-| `Degrain`, radius 2, `Recalculate` to 8/4 | 31.4 / 39.1 (124 %) | 147 / 198 (134 %) |
-| `Compensate` | 157 / 205 (130 %) | 685 / 959 (140 %) |
-| `FlowFPS` to twice the rate | 111 / 160 (144 %) | 526 / 833 (158 %) |
-| `FlowBlur` | 46.7 / 84.0 (180 %) | 227 / 448 (197 %) |
+| `Degrain`, radius 1 | 79.5 / 139 (174 %) | 422 / 720 (171 %) |
+| `Degrain`, radius 2 | 43.7 / 72.2 (165 %) | 247 / 400 (162 %) |
+| `Degrain`, radius 3 | 29.8 / 47.7 (160 %) | 169 / 271 (160 %) |
+| `Degrain`, radius 2, 8/4 | 18.5 / 24.8 (134 %) | 107 / 154 (144 %) |
+| `Degrain`, radius 2, `Recalculate` to 8/4 | 32.2 / 45.2 (140 %) | 178 / 251 (141 %) |
+| `Compensate` | 164 / 254 (155 %) | 811 / 1253 (154 %) |
+| `FlowFPS` to twice the rate | 116 / 180 (155 %) | 617 / 989 (160 %) |
+| `FlowBlur` | 48.4 / 93.7 (194 %) | 264 / 514 (195 %) |
+
+The same video with grain added, `Degrain` with radius 3, run by `vspipe` and with the decoder and the grain in the time:
+
+| Format | 1 thread | 10 threads |
+|---|---|---|
+| 8 bits | 24.7 / 45.6 (184 %) | 141 / 254 (180 %) |
+| 10 bits | 21.6 / 34.5 (159 %) | 123 / 180 (146 %) |
+| 16 bits | 21.6 / 34.7 (161 %) | 122 / 182 (149 %) |
+| float | 13.4 / 23.4 (175 %) | 70.4 / 104 (148 %) |
 
 On Intel processors: GitHub's Xeons 8370C and 8573C gave much the same picture as AMD's. On its Mac with a Core i7-8700B of 2018
 the last row of the first table ran at 129 to 145 % of the original's speed, but `Compensate` with 8 bits at half of it.
@@ -239,6 +248,11 @@ compares the results on any video, and the speed; it needs `pip install vapoursy
 Blood's `std.simd` has no `vpsadbw`, the instruction for sums of absolute differences. `block.blood` writes them in a form
 that LLVM 19 turns into it. Another version of LLVM may not, which would show only in the speed. For ARM Macs they are written
 with `udot`, and those of 16-bit samples with `uabd` and `uaddw`.
+
+Where blocks of 16 and more overlap by half, as in `blksize=16, overlap=8`, neighbours share half of their pixels, and mostly look
+around the same vector. There the search adds the SADs up from those of quarters, which it keeps for the next block and the next
+row. Floats add up to another sum in another order, so for them the quarters only rule out vectors that cannot win. The results
+are the same either way.
 
 ## Source
 
