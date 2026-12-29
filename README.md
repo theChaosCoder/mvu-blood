@@ -117,7 +117,8 @@ PYTHON=path/to/venv/bin/python tests/run.sh build/mvub.so
   pages that nobody may touch, so a search that leaves them crashes the test. Without `--release` this takes too long.
 - `tests/host_tests.blood` runs every filter in `tests/stand_in.blood`, a stand-in for VapourSynth that counts who holds what. It
   lets one call after the other fail and tries good and bad values for every argument. Whatever happens, a filter must release
-  what it holds, fetch only what it has requested, and write only to frames of its own.
+  what it holds, fetch only what it has requested, and write only to frames of its own. So `blood test --release --asan` looks
+  for wrong addresses in whole filters, and `--tsan -k threads` for races between four threads that share them.
 
 ## Speed
 

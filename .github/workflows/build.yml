@@ -37,7 +37,7 @@ jobs:
     steps:
       - name: Get Clang for Linux
         if: runner.os == 'Linux'
-        run: apt-get update -q && apt-get install -qy --no-install-recommends ca-certificates clang-19 curl gcc git libc6-dev lld-19 openssl
+        run: apt-get update -q && apt-get install -qy --no-install-recommends ca-certificates clang-19 curl gcc git libc6-dev libclang-rt-19-dev lld-19 openssl
       - name: Get Clang for Windows
         if: runner.os == 'Windows'
         run: |
@@ -94,6 +94,11 @@ jobs:
         # The tests fence memory with mmap, which Windows does not have.
         if: runner.os != 'Windows'
         run: blood check && blood test --release --timeout 120
+      - name: Test with sanitizers
+        if: runner.os == 'Linux'
+        run: |
+          blood test --release --asan --skip-tag counts --timeout 600
+          blood test --release --tsan --timeout 600 -k threads
       # Here and not below, since ARM Macs are scarce at GitHub.
       - if: runner.os == 'macOS'
         uses: ./.github/actions/compare

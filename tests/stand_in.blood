@@ -48,13 +48,15 @@ const LOCK: u64 = 48
 @repr(C) @derive(Copy)
 struct Held {
     core: u64
-    /// References that the plugin has, and those of all others.
-    lent: i64
-    kept: i64
+    /// Where the references are counted. That is apart from the rest, which never changes, so that threads may read it freely.
+    counts: u64
     before: u64
 }
+/// References that the plugin has, and those of all others.
+@repr(C) @derive(Copy)
+struct Counts { lent: i64, kept: i64 }
 /// Where a frame has its format, and a clip what `mvu.vs.Info` tells.
-const ABOUT: u64 = 32
+const ABOUT: u64 = 24
 
 @repr(C) @derive(Copy)
 struct Frame {
@@ -74,6 +76,7 @@ struct Sheet {
     size: u64
     at: u64
 }
+const AT: u64 = 24
 /// `mvu.vs.Dep` with the address of its clip.
 @repr(C) @derive(Copy)
 struct Need { node: u64, pattern: i32 }
@@ -148,10 +151,10 @@ fn complain(core: u64, what: str) needs { Stage } {
     let _ = Locks.unlock(core + LOCK)
 }
 /// Counts a call that may fail. Tells whether this one does.
-fn failing(core: u64) -> bool needs { Stage } { add(core, core + ASKED, 1) == mvu.px.rd<Ledger>(core).fails }
+fn failing(core: u64) -> bool needs { Stage } { add(core, core + ASKED, 1) == mvu.px.rd<i64>(core + ASKED + 8) }
 
 /// The first words of a new frame or clip that `kept` others than the plugin refer to.
-fn held(core: u64, kept: i64) -> Held { Held { core, lent: 0, kept, before: 0 } }
+fn held(core: u64, kept: i64) -> Held needs { Stage } { Held { core, counts: made<Counts>(Counts { lent: 0, kept }), before: 0 } }
 fn listed(x: u64) -> u64 needs { Stage } {
     let core = mvu.px.rd<u64>(x)
     let _ = Locks.lock(core + LOCK)
@@ -163,19 +166,19 @@ fn listed(x: u64) -> u64 needs { Stage } {
 
 /// Counts references to a frame or a clip that come, or go below 0, on the plugin's side and on that of all others. Tells what
 /// there is then.
-fn refer(x: u64, lent: i64, kept: i64) -> Held needs { Stage } {
-    let core = mvu.px.rd<u64>(x)
-    let _ = Locks.lock(core + LOCK)
-    let old = mvu.px.rd<Held>(x)
-    let h = Held { lent: old.lent + lent, kept: old.kept + kept, ..old }
-    if h.lent >= 0 {
-        mvu.px.wr<Held>(x, h)
-        mvu.px.wr<i64>(core, mvu.px.rd<i64>(core) + lent)
+fn refer(x: u64, lent: i64, kept: i64) -> Counts needs { Stage } {
+    let h = mvu.px.rd<Held>(x)
+    let _ = Locks.lock(h.core + LOCK)
+    let old = mvu.px.rd<Counts>(h.counts)
+    let new = Counts { lent: old.lent + lent, kept: old.kept + kept }
+    if new.lent >= 0 {
+        mvu.px.wr<Counts>(h.counts, new)
+        mvu.px.wr<i64>(h.core, mvu.px.rd<i64>(h.core) + lent)
     }
-    let _ = Locks.unlock(core + LOCK)
-    h
+    let _ = Locks.unlock(h.core + LOCK)
+    new
 }
-fn Held.unused(h: Held) -> bool { h.lent == 0 && h.kept == 0 }
+fn Counts.unused(c: Counts) -> bool { c.lent == 0 && c.kept == 0 }
 /// Hands the plugin a reference.
 fn lend(x: u64) -> u64 needs { Stage } {
     let _ = refer(x, 1, 0)
@@ -183,12 +186,12 @@ fn lend(x: u64) -> u64 needs { Stage } {
 }
 /// Takes one of the plugin's own back, and keeps it if `kept` is 1. Tells whether nobody has one now.
 fn returned(x: u64, kept: i64, how: str) -> bool needs { Stage } {
-    let h = refer(x, -1, kept)
-    if h.lent < 0 { complain(h.core, "$how what it does not hold") }
-    h.unused()
+    let c = refer(x, -1, kept)
+    if c.lent < 0 { complain(mvu.px.rd<u64>(x), "$how what it does not hold") }
+    c.unused()
 }
 /// The plugin may use only what it holds.
-fn used(x: u64) needs { Stage } { if mvu.px.rd<Held>(x).lent <= 0 { complain(mvu.px.rd<u64>(x), "uses what it does not hold") } }
+fn used(x: u64) needs { Stage } { if refer(x, 0, 0).lent <= 0 { complain(mvu.px.rd<u64>(x), "uses what it does not hold") } }
 
 /// Room for `n` bytes, a multiple of 64. By turns it begins right at the lower of the two pages and ends right at the upper one.
 fn sheet(core: u64, n: u64) -> u64 needs { Stage } {
@@ -208,7 +211,7 @@ fn drop_sheet(core: u64, x: u64) needs { Stage } {
 fn Frame.width(f: Frame, p: i32) -> i32 { if p == 0 { f.w } else { f.w >> f.format.ssw } }
 fn Frame.height(f: Frame, p: i32) -> i32 { if p == 0 { f.h } else { f.h >> f.format.ssh } }
 fn Frame.stride(f: Frame, p: i32) -> u64 { ((f.width(p) * f.format.bytes + 63) / 64 * 64).to_u64() }
-fn Frame.at(f: Frame, p: i32) -> u64 needs { Stage } { mvu.px.rd<Sheet>(f.sheets[p.to_u64()]).at }
+fn Frame.at(f: Frame, p: i32) -> u64 needs { Stage } { mvu.px.rd<u64>(f.sheets[p.to_u64()] + AT) }
 
 fn format_of(family: i32, sample: i32, bits: i32, ssw: i32, ssh: i32) -> mvu.vs.Format {
     mvu.vs.Format { family, sample, bits, bytes: if bits <= 8 { 1 } else { if bits <= 16 { 2 } else { 4 } }, ssw, ssh, planes: if family == mvu.vs.GRAY { 1 } else { 3 } }
@@ -242,7 +245,8 @@ fn drop_frame(f: u64) needs { Stage } {
 /// Before the plugin writes to a frame: that must be its own alone.
 fn written(f: u64) -> Frame needs { Stage } {
     let x = mvu.px.rd<Frame>(f)
-    if x.held.lent != 1 || x.held.kept != 0 { complain(x.held.core, "writes to a frame that is not its own") }
+    let c = refer(f, 0, 0)
+    if c.lent != 1 || c.kept != 0 { complain(x.held.core, "writes to a frame that is not its own") }
     x
 }
 
@@ -383,9 +387,10 @@ fn open() -> mvu.vs.Vs needs { Stage } {
 fn close(v: mvu.vs.Vs) needs { Stage } {
     let l = mvu.px.rd<Ledger>(v.core)
     while l.last != 0 {
-        let before = mvu.px.rd<Held>(l.last).before
+        let h = mvu.px.rd<Held>(l.last)
+        mvu.vs.Libc.free(h.counts)
         mvu.vs.Libc.free(l.last)
-        l.last = before
+        l.last = h.before
     }
     let _ = Locks.destroy(v.core + LOCK)
     mvu.vs.Libc.free(l.wrong)

@@ -382,7 +382,8 @@ struct Blocks {
     held: u64
 }
 
-@target(os: "macos")
+// Sanitizers keep memory for longer.
+@target(os: "macos") @tag("counts")
 test "filters that are made, refused, used and freed leave no memory behind" {
     provide { std.Unsafe } { provide { Parts, Heap } {
         // The first round leaves what is made once and kept.
