@@ -141,7 +141,7 @@ loops. If a change brings them back, no pixel is different, but a filter can los
 
 ## Speed
 
-All figures are from version 11 of the original and of the port.
+The figures are from version 11 of the original and of the port, but for those of the Apple M4, which are from version 12.
 
 Frames per second, original / port, 1920x1080, `blksize=16`, `overlap=8` unless stated, on a synthetic picture:
 
@@ -195,25 +195,38 @@ alone came to 78 to 89 % of their speed on the real video. The port uses AVX-512
 that made `FlowBlur` 11 % faster there and the other flow filters 4 % at most. On an EPYC 7543, which has no AVX-512, `main` ran the
 last row of the first table at 133 % of the original's speed, with 8 bits and one thread.
 
-On an Apple M4 with macOS 27, 8 bits, one thread, against the original from PyPI:
+On an Apple M4 with macOS 27, 8 bits, one thread, version 12, the original built from source with Apple's Clang:
 
 | Filter | original / port |
 |---|---|
-| `Super`, pel 2 | 469 / 641 (137 %) |
-| `Super`, pel 1, one level | 5232 / 5220 (100 %) |
-| `Analyse` | 154 / 183 (119 %) |
-| `Analyse`, 8/4, SATD | 31.1 / 44.6 (143 %) |
-| `Recalculate`, 8/4 | 106 / 161 (152 %) |
-| `Degrain1` | 106 / 339 (321 %) |
-| `Degrain2` | 72.6 / 264 (363 %) |
-| `Compensate` | 287 / 482 (168 %) |
-| `Flow` | 202 / 650 (322 %) |
-| `FlowBlur` | 39.2 / 245 (626 %) |
-| `FlowInter` | 66.9 / 138 (206 %) |
-| `FlowFPS` | 83.5 / 172 (206 %) |
-| `SADMask` | 2254 / 2615 (116 %) |
-| `SCDetection` | 7265 / 7970 (110 %) |
-| `Super` + `AnalyseMany` + `Degrain2` | 25.2 / 40.2 (160 %) |
+| `Super`, pel 2 | 409 / 583 (142 %) |
+| `Super`, pel 1, one level | 3986 / 3872 (97 %) |
+| `Analyse` | 161 / 195 (121 %) |
+| `Analyse`, 8/4, SATD | 34.7 / 47.7 (137 %) |
+| `Recalculate`, 8/4 | 124 / 166 (135 %) |
+| `Degrain1` | 102 / 317 (311 %) |
+| `Degrain2` | 71.6 / 251 (351 %) |
+| `Compensate` | 290 / 462 (160 %) |
+| `Flow` | 191 / 647 (339 %) |
+| `FlowBlur` | 42.0 / 272 (646 %) |
+| `FlowInter` | 65.4 / 140 (214 %) |
+| `FlowFPS` | 82.3 / 179 (217 %) |
+| `SADMask` | 2004 / 2188 (109 %) |
+| `SCDetection` | 4665 / 5182 (111 %) |
+| `Super` + `AnalyseMany` + `Degrain2` | 27.2 / 44.9 (165 %) |
+
+Whole chains on a real video there, 1280x720 with 8 bits:
+
+| Chain | 1 thread | 10 threads |
+|---|---|---|
+| `Degrain`, radius 1 | 74.6 / 116 (156 %) | 363 / 574 (158 %) |
+| `Degrain`, radius 2 | 40.5 / 63.4 (157 %) | 208 / 323 (155 %) |
+| `Degrain`, radius 3 | 28.0 / 43.1 (154 %) | 141 / 222 (157 %) |
+| `Degrain`, radius 2, 8/4 | 17.5 / 22.9 (131 %) | 91.0 / 125 (137 %) |
+| `Degrain`, radius 2, `Recalculate` to 8/4 | 31.4 / 39.1 (124 %) | 147 / 198 (134 %) |
+| `Compensate` | 157 / 205 (130 %) | 685 / 959 (140 %) |
+| `FlowFPS` to twice the rate | 111 / 160 (144 %) | 526 / 833 (158 %) |
+| `FlowBlur` | 46.7 / 84.0 (180 %) | 227 / 448 (197 %) |
 
 On Intel processors: GitHub's Xeons 8370C and 8573C gave much the same picture as AMD's. On its Mac with a Core i7-8700B of 2018
 the last row of the first table ran at 129 to 145 % of the original's speed, but `Compensate` with 8 bits at half of it.
