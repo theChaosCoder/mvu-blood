@@ -1,0 +1,781 @@
+/// A stand-in for VapourSynth: a function table of its own, whose functions keep a ledger of who holds what. The plugin is called
+/// through its callbacks, as by the real one. What it does wrong is written down, so that a test can say where that was.
+namespace mvu.tests
+
+/// The callbacks of the plugin, called by address.
+extern service Plugin {
+    @indirect fn create(fp: u64, args: u64, out: u64, id: u64, core: u64, api: u64)
+    @indirect fn frame(fp: u64, n: i32, reason: i32, inst: u64, data: u64, ctx: u64, core: u64, api: u64) -> u64
+    @indirect fn free(fp: u64, inst: u64, core: u64, api: u64)
+}
+extern service Locks {
+    fn init(at: u64, how: u64) -> i32 = "pthread_mutex_init";
+    fn destroy(at: u64) -> i32 = "pthread_mutex_destroy";
+    fn lock(at: u64) -> i32 = "pthread_mutex_lock";
+    fn unlock(at: u64) -> i32 = "pthread_mutex_unlock";
+}
+/// Threads that Blood knows nothing of, like those of VapourSynth.
+extern service Threads {
+    fn start(mut id: u64, how: u64, run: u64, with: u64) -> i32 = "pthread_create";
+    fn join(id: u64, result: u64) -> i32 = "pthread_join";
+}
+bundle Parts = { mvu.vs.Host, mvu.vs.Libc, mvu.Callbacks, Plugin, Locks, Threads, Pages, Table }
+bundle Stage = { std.Unsafe, Parts }
+
+/// What takes the place of the core.
+@repr(C) @derive(Copy)
+struct Ledger {
+    /// References to frames and clips that the plugin holds, and how many planes were made.
+    lent: i64
+    sheets: i64
+    /// How many calls so far may fail in VapourSynth, too, and the number of the one that does.
+    asked: i64
+    fails: i64
+    /// The first thing that the plugin did wrong, NUL-terminated.
+    wrong: u64
+    /// The frame or clip made last. Each knows the one before.
+    last: u64
+    lock: [u64; 8]
+}
+const SHEETS: u64 = 8
+const ASKED: u64 = 16
+const WRONG: u64 = 32
+const LAST: u64 = 40
+const LOCK: u64 = 48
+
+/// What frames and clips begin with. This much stays in memory when nobody holds them any more, so that whatever comes too late
+/// is noticed.
+@repr(C) @derive(Copy)
+struct Held {
+    core: u64
+    /// References that the plugin has, and those of all others.
+    lent: i64
+    kept: i64
+    before: u64
+}
+/// Where a frame has its format, and a clip what `mvu.vs.Info` tells.
+const ABOUT: u64 = 32
+
+@repr(C) @derive(Copy)
+struct Frame {
+    held: Held
+    format: mvu.vs.Format
+    w: i32
+    h: i32
+    props: u64
+    /// Copies of a frame share these.
+    sheets: [u64; 3]
+}
+/// The memory of a plane, between two pages that nobody may touch.
+@repr(C) @derive(Copy)
+struct Sheet {
+    refs: i64
+    mapped: u64
+    size: u64
+    at: u64
+}
+/// `mvu.vs.Dep` with the address of its clip.
+@repr(C) @derive(Copy)
+struct Need { node: u64, pattern: i32 }
+@repr(C) @derive(Copy)
+struct Clip {
+    held: Held
+    info: mvu.vs.Info
+    /// The frames of a clip that has them all, where 0 is one that cannot be had. Or 0, and the filter that makes them.
+    frames: u64
+    get: u64
+    release: u64
+    inst: u64
+    deps: [Need; 8]
+    count: u64
+}
+/// A map: the first of its entries, or the error it holds instead.
+@repr(C) @derive(Copy)
+struct Dict {
+    core: u64
+    first: u64
+    error: u64
+}
+@repr(C) @derive(Copy)
+struct Entry {
+    next: u64
+    key: u64
+    kind: i32
+    count: i32
+    /// 8 bytes for each value.
+    values: u64
+}
+const WHOLE: i32 = 1
+const REAL: i32 = 2
+const TEXT: i32 = 3
+const CLIP: i32 = 4
+const FRAME: i32 = 5
+
+/// The context of a frame that a filter is making.
+@repr(C) @derive(Copy)
+struct Visit {
+    core: u64
+    clip: u64
+    n: i32
+    reason: i32
+    error: u64
+    count: u64
+    asked: [Ask; 32]
+}
+@repr(C) @derive(Copy)
+struct Ask {
+    node: u64
+    n: i64
+}
+
+fn made<T: std.Copy>(move x: T) -> u64 needs { Stage } {
+    let at = mvu.vs.Libc.malloc(std.mem.size_of<T>())
+    mvu.px.wr<T>(at, move x)
+    at
+}
+/// Adds to a count that several threads use. Tells what it is then.
+fn add(core: u64, at: u64, by: i64) -> i64 needs { Stage } {
+    let _ = Locks.lock(core + LOCK)
+    let n = mvu.px.rd<i64>(at) + by
+    mvu.px.wr<i64>(at, n)
+    let _ = Locks.unlock(core + LOCK)
+    n
+}
+fn complain(core: u64, what: str) needs { Stage } {
+    let _ = Locks.lock(core + LOCK)
+    let l = mvu.px.rd<Ledger>(core)
+    if l.wrong == 0 { mvu.px.wr<u64>(core + WRONG, mvu.filter.c_text(what)) }
+    let _ = Locks.unlock(core + LOCK)
+}
+/// Counts a call that may fail. Tells whether this one does.
+fn failing(core: u64) -> bool needs { Stage } { add(core, core + ASKED, 1) == mvu.px.rd<Ledger>(core).fails }
+
+/// The first words of a new frame or clip that `kept` others than the plugin refer to.
+fn held(core: u64, kept: i64) -> Held { Held { core, lent: 0, kept, before: 0 } }
+fn listed(x: u64) -> u64 needs { Stage } {
+    let core = mvu.px.rd<u64>(x)
+    let _ = Locks.lock(core + LOCK)
+    mvu.px.wr<Held>(x, Held { before: mvu.px.rd<u64>(core + LAST), ..mvu.px.rd<Held>(x) })
+    mvu.px.wr<u64>(core + LAST, x)
+    let _ = Locks.unlock(core + LOCK)
+    x
+}
+
+/// Counts references to a frame or a clip that come, or go below 0, on the plugin's side and on that of all others. Tells what
+/// there is then.
+fn refer(x: u64, lent: i64, kept: i64) -> Held needs { Stage } {
+    let core = mvu.px.rd<u64>(x)
+    let _ = Locks.lock(core + LOCK)
+    let old = mvu.px.rd<Held>(x)
+    let h = Held { lent: old.lent + lent, kept: old.kept + kept, ..old }
+    if h.lent >= 0 {
+        mvu.px.wr<Held>(x, h)
+        mvu.px.wr<i64>(core, mvu.px.rd<i64>(core) + lent)
+    }
+    let _ = Locks.unlock(core + LOCK)
+    h
+}
+fn Held.unused(h: Held) -> bool { h.lent == 0 && h.kept == 0 }
+/// Hands the plugin a reference.
+fn lend(x: u64) -> u64 needs { Stage } {
+    let _ = refer(x, 1, 0)
+    x
+}
+/// Takes one of the plugin's own back, and keeps it if `kept` is 1. Tells whether nobody has one now.
+fn returned(x: u64, kept: i64, how: str) -> bool needs { Stage } {
+    let h = refer(x, -1, kept)
+    if h.lent < 0 { complain(h.core, "$how what it does not hold") }
+    h.unused()
+}
+/// The plugin may use only what it holds.
+fn used(x: u64) needs { Stage } { if mvu.px.rd<Held>(x).lent <= 0 { complain(mvu.px.rd<u64>(x), "uses what it does not hold") } }
+
+/// Room for `n` bytes, a multiple of 64. By turns it begins right at the lower of the two pages and ends right at the upper one.
+fn sheet(core: u64, n: u64) -> u64 needs { Stage } {
+    let inside = (n + PAGE - 1) / PAGE * PAGE
+    let at = blank(inside + 2 * PAGE, 3)
+    let _ = Pages.mprotect(at, PAGE, 0) + Pages.mprotect(at + PAGE + inside, PAGE, 0)
+    let low = add(core, core + SHEETS, 1) % 2 == 0
+    made<Sheet>(Sheet { refs: 1, mapped: at, size: inside + 2 * PAGE, at: at + PAGE + (if low { 0 } else { inside - n }) })
+}
+fn drop_sheet(core: u64, x: u64) needs { Stage } {
+    if x == 0 || add(core, x, -1) > 0 { return }
+    let s = mvu.px.rd<Sheet>(x)
+    let _ = Pages.munmap(s.mapped, s.size)
+    mvu.vs.Libc.free(x)
+}
+
+fn Frame.width(f: Frame, p: i32) -> i32 { if p == 0 { f.w } else { f.w >> f.format.ssw } }
+fn Frame.height(f: Frame, p: i32) -> i32 { if p == 0 { f.h } else { f.h >> f.format.ssh } }
+fn Frame.stride(f: Frame, p: i32) -> u64 { ((f.width(p) * f.format.bytes + 63) / 64 * 64).to_u64() }
+fn Frame.at(f: Frame, p: i32) -> u64 needs { Stage } { mvu.px.rd<Sheet>(f.sheets[p.to_u64()]).at }
+
+fn format_of(family: i32, sample: i32, bits: i32, ssw: i32, ssh: i32) -> mvu.vs.Format {
+    mvu.vs.Format { family, sample, bits, bytes: if bits <= 8 { 1 } else { if bits <= 16 { 2 } else { 4 } }, ssw, ssh, planes: if family == mvu.vs.GRAY { 1 } else { 3 } }
+}
+/// A frame of the plugin's own, with the properties of `props`. A plane is that of `from`, or a new one full of bytes that no filter
+/// means to write.
+fn new_frame(core: u64, format: mvu.vs.Format, w: i32, h: i32, props: u64, from: [u64; 3]) -> u64 needs { Stage } {
+    let fits = format.planes == (if format.family == mvu.vs.GRAY { 1 } else { 3 }) && w > 0 && h > 0 && w % (1i32 << format.ssw) == 0 && h % (1i32 << format.ssh) == 0
+    if !fits { complain(core, "makes a frame that cannot be") }
+    let f = Frame { held: held(core, 0), format, w, h, props: made<Dict>(Dict { core, first: 0, error: 0 }), sheets: from }
+    for p in 0..format.planes {
+        let i = p.to_u64()
+        if from[i] != 0 { let _ = add(core, from[i], 1) } else {
+            let n = f.stride(p) * f.height(p).to_u64()
+            f.sheets[i] = sheet(core, n)
+            let _ = mvu.vs.Libc.memset(f.at(p), 0xA5, n)
+        }
+    }
+    if props != 0 {
+        used(props)
+        copy(mvu.px.rd<Frame>(props).props, f.props)
+    }
+    lend(listed(made<Frame>(f)))
+}
+fn drop_frame(f: u64) needs { Stage } {
+    let x = mvu.px.rd<Frame>(f)
+    clear(x.props)
+    mvu.vs.Libc.free(x.props)
+    for s in x.sheets { drop_sheet(x.held.core, s) }
+}
+/// Before the plugin writes to a frame: that must be its own alone.
+fn written(f: u64) -> Frame needs { Stage } {
+    let x = mvu.px.rd<Frame>(f)
+    if x.held.lent != 1 || x.held.kept != 0 { complain(x.held.core, "writes to a frame that is not its own") }
+    x
+}
+
+fn same(a: u64, b: u64) -> bool needs { Stage } {
+    let i = 0u64
+    while mvu.px.rd<u8>(a + i) == mvu.px.rd<u8>(b + i) {
+        if mvu.px.rd<u8>(a + i) == 0 { return true }
+        i += 1
+    }
+    false
+}
+/// The entry of a key, 0 if there is none.
+fn entry_of(map: u64, key: u64) -> u64 needs { Stage } {
+    let at = mvu.px.rd<Dict>(map).first
+    while at != 0 {
+        let e = mvu.px.rd<Entry>(at)
+        if same(e.key, key) { return at }
+        at = e.next
+    }
+    0
+}
+/// Where value `i` of a key lies. If there is none of this kind, or this call is the one that fails, it is 0, and `err` gets a 1.
+fn value_of(map: u64, key: u64, kind: i32, i: i32, err: u64) -> u64 needs { Stage } {
+    // A clip that is there VapourSynth always gives.
+    let at = if kind != CLIP && failing(mvu.px.rd<u64>(map)) { 0 } else { entry_of(map, key) }
+    let e = if at == 0 { Entry { next: 0, key: 0, kind, count: 0, values: 0 } } else { mvu.px.rd<Entry>(at) }
+    let there = e.kind == kind && i >= 0 && i < e.count
+    mvu.px.wr<i32>(err, if there { 0 } else { 1 })
+    if there { e.values + 8 * i.to_u64() } else { 0 }
+}
+/// Lets go of the values of an entry, and of the entry.
+fn drop_entry(at: u64) needs { Stage } {
+    let e = mvu.px.rd<Entry>(at)
+    for i in 0..e.count.to_u64() {
+        let x = mvu.px.rd<u64>(e.values + 8 * i)
+        match e.kind {
+            TEXT => mvu.vs.Libc.free(x)
+            CLIP | FRAME => let_go(x, e.kind)
+            _ => {}
+        }
+    }
+    mvu.vs.Libc.free(e.key)
+    mvu.vs.Libc.free(e.values)
+    mvu.vs.Libc.free(at)
+}
+/// Takes a key out of a map. Tells whether it was there.
+fn cut_out(map: u64, key: u64) -> bool needs { Stage } {
+    let at = entry_of(map, key)
+    if at == 0 { return false }
+    // The link that leads to it: `first` in the map or `next` in the entry before.
+    let link = map + 8
+    while mvu.px.rd<u64>(link) != at { link = mvu.px.rd<u64>(link) }
+    mvu.px.wr<u64>(link, mvu.px.rd<Entry>(at).next)
+    drop_entry(at)
+    true
+}
+fn clear(map: u64) needs { Stage } {
+    let d = mvu.px.rd<Dict>(map)
+    mvu.px.wr<Dict>(map, Dict { first: 0, error: 0, ..d })
+    let at = d.first
+    while at != 0 {
+        let next = mvu.px.rd<Entry>(at).next
+        drop_entry(at)
+        at = next
+    }
+    mvu.vs.Libc.free(d.error)
+}
+/// Sets a key to `n` values, or adds them to those it has. The map takes over what they refer to.
+fn put_in(map: u64, key: u64, kind: i32, values: u64, n: i32, append: bool) needs { Stage } {
+    let old = Entry { next: 0, key: 0, kind, count: 0, values: 0 }
+    let at = entry_of(map, key)
+    if append && at != 0 { old = mvu.px.rd<Entry>(at) }
+    let room = mvu.vs.Libc.malloc(8 * (old.count + n + 1).to_u64())
+    let _ = mvu.vs.Libc.memcpy(room, old.values, 8 * old.count.to_u64())
+    let _ = mvu.vs.Libc.memcpy(room + 8 * old.count.to_u64(), values, 8 * n.to_u64())
+    if append && at != 0 {
+        mvu.vs.Libc.free(old.values)
+        mvu.px.wr<Entry>(at, Entry { count: old.count + n, values: room, ..old })
+        return
+    }
+    let _ = cut_out(map, key)
+    let e = Entry { next: mvu.px.rd<Dict>(map).first, key: mvu.filter.c_text(mvu.vs.text_at(key)), kind, count: n, values: room }
+    mvu.px.wr<u64>(map + 8, made<Entry>(e))
+}
+/// The same for a key and values of our own.
+fn set(map: u64, key: str, kind: i32, values: [u64], append: bool) needs { Stage } {
+    let k = mvu.filter.c_text(key)
+    let room = mvu.vs.Libc.malloc(8 * (values.len() + 1))
+    for i in 0..values.len() { mvu.px.wr<u64>(room + 8 * i, values[i]) }
+    put_in(map, k, kind, room, values.len().to_i32(), append)
+    mvu.vs.Libc.free(room)
+    mvu.vs.Libc.free(k)
+}
+fn copy(from: u64, to: u64) needs { Stage } {
+    let at = mvu.px.rd<Dict>(from).first
+    while at != 0 {
+        let e = mvu.px.rd<Entry>(at)
+        put_in(to, e.key, e.kind, e.values, e.count, false)
+        let new = mvu.px.rd<Entry>(entry_of(to, e.key))
+        for i in 0..e.count.to_u64() {
+            let x = mvu.px.rd<u64>(new.values + 8 * i)
+            match e.kind {
+                TEXT => mvu.px.wr<u64>(new.values + 8 * i, mvu.filter.c_text(mvu.vs.text_at(x)))
+                CLIP | FRAME => { let _ = refer(x, 0, 1) }
+                _ => {}
+            }
+        }
+        at = e.next
+    }
+}
+
+/// Gives up a reference of our own to a frame or a clip.
+fn let_go(x: u64, kind: i32) needs { Stage } {
+    if x == 0 { return }
+    if refer(x, 0, -1).unused() { drop_held(x, kind) }
+}
+fn drop_held(x: u64, kind: i32) needs { Stage } {
+    if kind == FRAME { return drop_frame(x) }
+    let c = mvu.px.rd<Clip>(x)
+    if c.frames == 0 { return Plugin.free(c.release, c.inst, c.held.core, api_of(c.held.core)) }
+    for n in 0..c.info.frames.to_u64() { let_go(mvu.px.rd<u64>(c.frames + 8 * n), FRAME) }
+    mvu.vs.Libc.free(c.frames)
+}
+
+/// The function table lies right behind the ledger.
+fn api_of(core: u64) -> u64 { core + std.mem.size_of<Ledger>() }
+const SLOTS: u64 = 126
+
+fn open() -> mvu.vs.Vs needs { Stage } {
+    let core = mvu.vs.Libc.malloc(std.mem.size_of<Ledger>() + 8 * SLOTS)
+    mvu.px.wr<Ledger>(core, Ledger { lent: 0, sheets: 0, asked: 0, fails: 0, wrong: 0, last: 0, lock: [0; 8] })
+    let _ = Locks.init(core + LOCK, 0)
+    // A call of any other function ends the test.
+    let _ = mvu.vs.Libc.memset(api_of(core), 0, 8 * SLOTS)
+    for f in table() { mvu.px.wr<u64>(api_of(core) + 8 * f.0, f.1) }
+    mvu.vs.Vs { api: api_of(core), core }
+}
+fn close(v: mvu.vs.Vs) needs { Stage } {
+    let l = mvu.px.rd<Ledger>(v.core)
+    while l.last != 0 {
+        let before = mvu.px.rd<Held>(l.last).before
+        mvu.vs.Libc.free(l.last)
+        l.last = before
+    }
+    let _ = Locks.destroy(v.core + LOCK)
+    mvu.vs.Libc.free(l.wrong)
+    mvu.vs.Libc.free(v.core)
+}
+
+/// A clip that has all its frames, which nobody may write to any more. A 0 is one that cannot be had.
+fn clip_of(v: mvu.vs.Vs, info: mvu.vs.Info, frames: [u64]) -> u64 needs { Stage } {
+    let at = mvu.vs.Libc.malloc(8 * frames.len())
+    for i in 0..frames.len() {
+        mvu.px.wr<u64>(at + 8 * i, frames[i])
+        if frames[i] != 0 { freeze(frames[i]) }
+    }
+    let about = mvu.vs.Info { frames: frames.len().to_i32(), ..info }
+    listed(made<Clip>(Clip { held: held(v.core, 1), info: about, frames: at, get: 0, release: 0, inst: 0, deps: [Need { node: 0, pattern: 0 }; 8], count: 0 }))
+}
+/// Its frame `n`, or as in VapourSynth the one next to that, where the clip has ended.
+fn frame_of(clip: u64, n: i32) -> u64 needs { Stage } {
+    let c = mvu.px.rd<Clip>(clip)
+    mvu.px.rd<u64>(c.frames + 8 * std.num.clamp(n, 0, c.info.frames - 1).to_u64())
+}
+/// The memory of its planes, and of those in its properties, can only be read from now on.
+fn freeze(f: u64) needs { Stage } {
+    let x = mvu.px.rd<Frame>(f)
+    for p in 0..x.format.planes.to_u64() {
+        let s = mvu.px.rd<Sheet>(x.sheets[p])
+        let _ = Pages.mprotect(s.mapped + PAGE, s.size - 2 * PAGE, 1)
+    }
+    let at = mvu.px.rd<Dict>(x.props).first
+    while at != 0 {
+        let e = mvu.px.rd<Entry>(at)
+        if e.kind == FRAME { for i in 0..e.count.to_u64() { freeze(mvu.px.rd<u64>(e.values + 8 * i)) } }
+        at = e.next
+    }
+}
+/// A number that stands for all bytes of its planes, and for its properties.
+@overflow(wrap)
+fn digest(f: u64) -> u64 needs { Stage } {
+    let x = mvu.px.rd<Frame>(f)
+    let sum = 0u64
+    for p in 0..x.format.planes { for i in 0..x.stride(p) * x.height(p).to_u64() / 8 { sum = mixed(sum, mvu.px.rd<u64>(x.at(p) + 8 * i)) } }
+    let at = mvu.px.rd<Dict>(x.props).first
+    while at != 0 {
+        let e = mvu.px.rd<Entry>(at)
+        if e.kind != TEXT {
+            for i in 0..e.count.to_u64() {
+                let v = mvu.px.rd<u64>(e.values + 8 * i)
+                sum = mixed(sum, if e.kind == FRAME { digest(v) } else { v })
+            }
+        }
+        at = e.next
+    }
+    sum
+}
+@overflow(wrap)
+fn mixed(sum: u64, x: u64) -> u64 { (sum ^ x) * 0x9E3779B97F4A7C15 ^ (sum >> 29) }
+
+/// Frame `n` of a filter, as VapourSynth asks for it; 0 for an error. `lost` stands for one of the requested frames that cannot
+/// be had, if there is none.
+fn draw(v: mvu.vs.Vs, clip: u64, n: i32, lost: bool) -> u64 needs { Stage } {
+    let c = mvu.px.rd<Clip>(clip)
+    let at = made<Visit>(Visit { core: v.core, clip, n, reason: mvu.vs.INITIAL, error: 0, count: 0, asked: [Ask { node: 0, n: 0 }; 32] })
+    defer mvu.vs.Libc.free(at)
+    let early = Plugin.frame(c.get, n, mvu.vs.INITIAL, c.inst, 0, at, v.core, v.api)
+    let first = mvu.px.rd<Visit>(at)
+    if early != 0 || first.error != 0 || first.count == 0 { complain(v.core, "does not begin with requests alone") }
+    let missing = lost
+    for a in first.asked[0..first.count] { if frame_of(a.node, a.n.to_i32()) == 0 { missing = true } }
+    let reason = if missing { FAILED } else { mvu.vs.READY }
+    mvu.px.wr<Visit>(at, Visit { reason, ..first })
+    let f = Plugin.frame(c.get, n, reason, c.inst, 0, at, v.core, v.api)
+    let error = mvu.px.rd<Visit>(at).error
+    defer mvu.vs.Libc.free(error)
+    if (f != 0 || error != 0) && missing { complain(v.core, "does not leave a lost request at that") }
+    if (f != 0) == (error != 0) && !missing { complain(v.core, "gives a frame and an error, or neither") }
+    if f == 0 { return 0 }
+    let x = mvu.px.rd<Frame>(f)
+    if (x.format, x.w, x.h) != (c.info.format, c.info.width, c.info.height) { complain(v.core, "gives a frame of another format or size") }
+    let _ = returned(f, 1, "passes on")
+    f
+}
+/// The reason of a call after a request has failed.
+const FAILED: i32 = -1
+
+/// The addresses of the functions below.
+extern service Table {
+    @c_symbol("mvub_vs_create_filter") fn create_filter() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, i32, u64, i32, u64, u64)>;
+    @c_symbol("mvub_vs_free_node") fn free_node() -> std.ffi.CFn<fn(u64)>;
+    @c_symbol("mvub_vs_about") fn about() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("mvub_vs_new") fn new() -> std.ffi.CFn<fn(u64, i32, i32, u64, u64) -> u64>;
+    @c_symbol("mvub_vs_new2") fn new2() -> std.ffi.CFn<fn(u64, i32, i32, u64, u64, u64, u64) -> u64>;
+    @c_symbol("mvub_vs_free_frame") fn free_frame() -> std.ffi.CFn<fn(u64)>;
+    @c_symbol("mvub_vs_copy") fn copy() -> std.ffi.CFn<fn(u64, u64) -> u64>;
+    @c_symbol("mvub_vs_props") fn props() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("mvub_vs_props_rw") fn props_rw() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("mvub_vs_stride") fn stride() -> std.ffi.CFn<fn(u64, i32) -> u64>;
+    @c_symbol("mvub_vs_read") fn read() -> std.ffi.CFn<fn(u64, i32) -> u64>;
+    @c_symbol("mvub_vs_write") fn write() -> std.ffi.CFn<fn(u64, i32) -> u64>;
+    @c_symbol("mvub_vs_width") fn width() -> std.ffi.CFn<fn(u64, i32) -> i32>;
+    @c_symbol("mvub_vs_height") fn height() -> std.ffi.CFn<fn(u64, i32) -> i32>;
+    @c_symbol("mvub_vs_format") fn format() -> std.ffi.CFn<fn(u64, i32, i32, i32, i32, i32, u64) -> i32>;
+    @c_symbol("mvub_vs_first") fn first() -> std.ffi.CFn<fn(i32, u64, u64, i32) -> u64>;
+    @c_symbol("mvub_vs_fetch") fn fetch() -> std.ffi.CFn<fn(i32, u64, u64) -> u64>;
+    @c_symbol("mvub_vs_request") fn request() -> std.ffi.CFn<fn(i32, u64, u64)>;
+    @c_symbol("mvub_vs_refuse") fn refuse() -> std.ffi.CFn<fn(u64, u64)>;
+    @c_symbol("mvub_vs_set_error") fn set_error() -> std.ffi.CFn<fn(u64, u64)>;
+    @c_symbol("mvub_vs_error") fn error() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("mvub_vs_delete") fn delete() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("mvub_vs_count") fn count() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("mvub_vs_get_i64") fn get_i64() -> std.ffi.CFn<fn(u64, u64, i32, u64) -> i64>;
+    @c_symbol("mvub_vs_get_i32") fn get_i32() -> std.ffi.CFn<fn(u64, u64, i32, u64) -> i32>;
+    @c_symbol("mvub_vs_get_f64") fn get_f64() -> std.ffi.CFn<fn(u64, u64, i32, u64) -> f64>;
+    @c_symbol("mvub_vs_get_f32") fn get_f32() -> std.ffi.CFn<fn(u64, u64, i32, u64) -> f32>;
+    @c_symbol("mvub_vs_get_array") fn get_array() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>;
+    @c_symbol("mvub_vs_get_text") fn get_text() -> std.ffi.CFn<fn(u64, u64, i32, u64) -> u64>;
+    @c_symbol("mvub_vs_get_node") fn get_node() -> std.ffi.CFn<fn(u64, u64, i32, u64) -> u64>;
+    @c_symbol("mvub_vs_get_frame") fn get_frame() -> std.ffi.CFn<fn(u64, u64, i32, u64) -> u64>;
+    @c_symbol("mvub_vs_set_i64") fn set_i64() -> std.ffi.CFn<fn(u64, u64, i64, i32) -> i32>;
+    @c_symbol("mvub_vs_set_array") fn set_array() -> std.ffi.CFn<fn(u64, u64, u64, i32) -> i32>;
+    @c_symbol("mvub_vs_give_frame") fn give_frame() -> std.ffi.CFn<fn(u64, u64, u64, i32) -> i32>;
+    @c_symbol("mvub_vs_thread") fn thread() -> std.ffi.CFn<fn(u64) -> u64>;
+    // The bodies behind the plugin's callbacks, which nobody else calls in a test, and what a finished plugin's runtime has.
+    @c_symbol("mvub_create_guarded") fn guarded_create() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64)>;
+    @c_symbol("mvub_frame_guarded") fn guarded_frame() -> std.ffi.CFn<fn(i32, i32, u64, u64, u64, u64) -> Option<mvu.vs.Frame>>;
+    @c_symbol("blood_last_trap_code") fn trap_code() -> std.ffi.CFn<fn() -> i32>;
+    @c_symbol("blood_last_trap_msg") fn trap_text() -> std.ffi.CFn<fn() -> u64>;
+}
+/// Which function has which place in the table: the numbers of VapourSynth4.h, version 4.2.
+fn table() -> [(u64, u64); 35] needs { Table } {
+    let _ = Table.guarded_create().raw() + Table.guarded_frame().raw() + Table.trap_code().raw() + Table.trap_text().raw()
+    [
+        (0, Table.create_filter().raw()), (7, Table.free_node().raw()), (10, Table.about().raw()), (12, Table.new().raw()), (13, Table.new2().raw())
+        (16, Table.free_frame().raw()), (18, Table.copy().raw()), (19, Table.props().raw()), (20, Table.props_rw().raw()), (21, Table.stride().raw())
+        (22, Table.read().raw()), (23, Table.write().raw()), (24, Table.about().raw()), (27, Table.width().raw()), (28, Table.height().raw())
+        (32, Table.format().raw()), (36, Table.first().raw()), (38, Table.fetch().raw()), (39, Table.request().raw()), (42, Table.refuse().raw())
+        (51, Table.set_error().raw()), (52, Table.error().raw()), (55, Table.delete().raw()), (56, Table.count().raw()), (59, Table.get_i64().raw())
+        (60, Table.get_i32().raw()), (61, Table.get_array().raw()), (62, Table.set_i64().raw()), (63, Table.set_array().raw()), (64, Table.get_f64().raw())
+        (65, Table.get_f32().raw()), (69, Table.get_text().raw()), (73, Table.get_node().raw()), (76, Table.get_frame().raw()), (78, Table.give_frame().raw())
+    ]
+}
+
+// The functions themselves. Frames, clips and so on go by their addresses.
+@c_fn("mvub_vs_create_filter")
+pub fn vs_create_filter(out: u64, _name: u64, vi: u64, get: u64, release: u64, _mode: i32, deps: u64, count: i32, inst: u64, core: u64) {
+    provide { std.Unsafe } { provide { Parts } {
+        let info = mvu.px.rd<mvu.vs.Info>(vi)
+        let rate = (info.fps_num, info.fps_den)
+        let right = info.constant() && info.frames > 0 && (rate == (0, 0) || rate.0 > 0 && rate.1 > 0 && mvu.flowfps.lowest(rate.0, rate.1) == rate)
+        if !right { complain(core, "describes a clip that cannot be") }
+        let c = Clip { held: held(core, 1), info, frames: 0, get, release, inst, deps: [Need { node: 0, pattern: 0 }; 8], count: count.to_u64() }
+        for i in 0..c.count {
+            c.deps[i] = mvu.px.rd<Need>(deps + i * std.mem.size_of<Need>())
+            used(c.deps[i].node)
+        }
+        set(out, "clip", CLIP, [listed(made<Clip>(c))], true)
+    } }
+}
+@c_fn("mvub_vs_free_node") pub fn vs_free_node(x: u64) { provide { std.Unsafe } { provide { Parts } { if returned(x, 0, "releases") { drop_held(x, CLIP) } } } }
+@c_fn("mvub_vs_free_frame") pub fn vs_free_frame(x: u64) { provide { std.Unsafe } { provide { Parts } { if returned(x, 0, "releases") { drop_held(x, FRAME) } } } }
+@c_fn("mvub_vs_about")
+pub fn vs_about(x: u64) -> u64 {
+    provide { std.Unsafe } { provide { Parts } {
+        used(x)
+        x + ABOUT
+    } }
+}
+@c_fn("mvub_vs_new") pub fn vs_new(format: u64, w: i32, h: i32, props: u64, core: u64) -> u64 { provide { std.Unsafe } { provide { Parts } { new_frame(core, mvu.px.rd<mvu.vs.Format>(format), w, h, props, [0; 3]) } } }
+@c_fn("mvub_vs_new2")
+pub fn vs_new2(format: u64, w: i32, h: i32, from: u64, which: u64, props: u64, core: u64) -> u64 {
+    provide { std.Unsafe } { provide { Parts } {
+        let f = mvu.px.rd<mvu.vs.Format>(format)
+        let sheets = [0u64; 3]
+        for p in 0..f.planes {
+            let x = mvu.px.rd<u64>(from + 8 * p.to_u64())
+            if x == 0 { continue }
+            used(x)
+            let old = mvu.px.rd<Frame>(x)
+            let q = mvu.px.rd<i32>(which + 4 * p.to_u64())
+            let new = Frame { format: f, w, h, ..old }
+            if q < 0 || q >= old.format.planes || (old.width(q), old.height(q)) != (new.width(p), new.height(p)) { complain(core, "shares a plane of another size") }
+            sheets[p.to_u64()] = old.sheets[q.to_u64()]
+        }
+        new_frame(core, f, w, h, props, sheets)
+    } }
+}
+@c_fn("mvub_vs_copy")
+pub fn vs_copy(x: u64, core: u64) -> u64 {
+    provide { std.Unsafe } { provide { Parts } {
+        used(x)
+        let f = mvu.px.rd<Frame>(x)
+        new_frame(core, f.format, f.w, f.h, x, f.sheets)
+    } }
+}
+@c_fn("mvub_vs_props")
+pub fn vs_props(x: u64) -> u64 {
+    provide { std.Unsafe } { provide { Parts } {
+        used(x)
+        mvu.px.rd<Frame>(x).props
+    } }
+}
+@c_fn("mvub_vs_props_rw") pub fn vs_props_rw(x: u64) -> u64 { provide { std.Unsafe } { provide { Parts } { written(x).props } } }
+@c_fn("mvub_vs_stride")
+pub fn vs_stride(x: u64, p: i32) -> u64 {
+    provide { std.Unsafe } { provide { Parts } {
+        used(x)
+        mvu.px.rd<Frame>(x).stride(p)
+    } }
+}
+@c_fn("mvub_vs_read")
+pub fn vs_read(x: u64, p: i32) -> u64 {
+    provide { std.Unsafe } { provide { Parts } {
+        used(x)
+        mvu.px.rd<Frame>(x).at(p)
+    } }
+}
+@c_fn("mvub_vs_width")
+pub fn vs_width(x: u64, p: i32) -> i32 {
+    provide { std.Unsafe } { provide { Parts } {
+        used(x)
+        mvu.px.rd<Frame>(x).width(p)
+    } }
+}
+@c_fn("mvub_vs_height")
+pub fn vs_height(x: u64, p: i32) -> i32 {
+    provide { std.Unsafe } { provide { Parts } {
+        used(x)
+        mvu.px.rd<Frame>(x).height(p)
+    } }
+}
+@c_fn("mvub_vs_write")
+pub fn vs_write(x: u64, p: i32) -> u64 {
+    provide { std.Unsafe } { provide { Parts } {
+        // A plane that others have, too, is replaced by a copy, as in VapourSynth.
+        let f = written(x)
+        let old = f.sheets[p.to_u64()]
+        if mvu.px.rd<Sheet>(old).refs > 1 {
+            let n = f.stride(p) * f.height(p).to_u64()
+            let new = sheet(f.held.core, n)
+            let _ = mvu.vs.Libc.memcpy(mvu.px.rd<Sheet>(new).at, mvu.px.rd<Sheet>(old).at, n)
+            f.sheets[p.to_u64()] = new
+            mvu.px.wr<Frame>(x, f)
+            drop_sheet(f.held.core, old)
+        }
+        f.at(p)
+    } }
+}
+@c_fn("mvub_vs_format")
+pub fn vs_format(to: u64, family: i32, sample: i32, bits: i32, ssw: i32, ssh: i32, _core: u64) -> i32 {
+    provide { std.Unsafe } { provide { Parts } {
+        mvu.px.wr<mvu.vs.Format>(to, format_of(family, sample, bits, ssw, ssh))
+        1
+    } }
+}
+@c_fn("mvub_vs_first")
+pub fn vs_first(n: i32, x: u64, text: u64, _size: i32) -> u64 {
+    provide { std.Unsafe } { provide { Parts } {
+        used(x)
+        let f = if failing(mvu.px.rd<u64>(x)) { 0 } else { frame_of(x, n) }
+        if f != 0 { return lend(f) }
+        mvu.px.wr<[u8; 5]>(text, b"none\0")
+        0
+    } }
+}
+@c_fn("mvub_vs_request")
+pub fn vs_request(n: i32, x: u64, at: u64) {
+    provide { std.Unsafe } { provide { Parts } {
+        let v = mvu.px.rd<Visit>(at)
+        let of = mvu.px.rd<Clip>(v.clip)
+        if v.reason != mvu.vs.INITIAL { complain(v.core, "requests a frame too late") }
+        if n < 0 || n >= mvu.px.rd<Clip>(x).info.frames { complain(v.core, "requests frame $n, which the clip does not have") }
+        // VapourSynth relies on what a filter has said about its requests.
+        let told = false
+        for i in 0..of.count { if of.deps[i].node == x && (of.deps[i].pattern != mvu.vs.STRICT_SPATIAL || n == v.n) { told = true } }
+        if !told { complain(v.core, "requests frame $n for frame ${v.n}, which it has not told of when it was made") }
+        v.asked[v.count] = Ask { node: x, n: n.to_i64() }
+        v.count += 1
+        mvu.px.wr<Visit>(at, v)
+    } }
+}
+@c_fn("mvub_vs_fetch")
+pub fn vs_fetch(n: i32, x: u64, at: u64) -> u64 {
+    provide { std.Unsafe } { provide { Parts } {
+        let v = mvu.px.rd<Visit>(at)
+        let asked = false
+        for a in v.asked[0..v.count] { if a.node == x && a.n == n.to_i64() { asked = true } }
+        if v.reason != mvu.vs.READY || !asked { complain(v.core, "fetches frame $n for frame ${v.n}, which it has not requested") }
+        lend(frame_of(x, n))
+    } }
+}
+@c_fn("mvub_vs_refuse")
+pub fn vs_refuse(text: u64, at: u64) {
+    provide { std.Unsafe } { provide { Parts } {
+        let v = mvu.px.rd<Visit>(at)
+        mvu.vs.Libc.free(v.error)
+        mvu.px.wr<Visit>(at, Visit { error: mvu.filter.c_text(mvu.vs.text_at(text)), ..v })
+    } }
+}
+@c_fn("mvub_vs_set_error")
+pub fn vs_set_error(map: u64, text: u64) {
+    provide { std.Unsafe } { provide { Parts } {
+        let error = mvu.filter.c_text(mvu.vs.text_at(text))
+        clear(map)
+        mvu.px.wr<Dict>(map, Dict { error, ..mvu.px.rd<Dict>(map) })
+    } }
+}
+@c_fn("mvub_vs_error") pub fn vs_error(map: u64) -> u64 { provide { std.Unsafe } { provide { Parts } { mvu.px.rd<Dict>(map).error } } }
+@c_fn("mvub_vs_delete") pub fn vs_delete(map: u64, key: u64) -> i32 { provide { std.Unsafe } { provide { Parts } { if cut_out(map, key) { 1 } else { 0 } } } }
+@c_fn("mvub_vs_count")
+pub fn vs_count(map: u64, key: u64) -> i32 {
+    provide { std.Unsafe } { provide { Parts } {
+        let at = if failing(mvu.px.rd<u64>(map)) { 0 } else { entry_of(map, key) }
+        if at == 0 { -1 } else { mvu.px.rd<Entry>(at).count }
+    } }
+}
+@c_fn("mvub_vs_get_i64")
+pub fn vs_get_i64(map: u64, key: u64, i: i32, err: u64) -> i64 {
+    provide { std.Unsafe } { provide { Parts } {
+        let at = value_of(map, key, WHOLE, i, err)
+        if at == 0 { 0 } else { mvu.px.rd<i64>(at) }
+    } }
+}
+@c_fn("mvub_vs_get_i32")
+pub fn vs_get_i32(map: u64, key: u64, i: i32, err: u64) -> i32 {
+    provide { std.Unsafe } { provide { Parts } {
+        let at = value_of(map, key, WHOLE, i, err)
+        if at == 0 { 0 } else { std.num.clamp(mvu.px.rd<i64>(at), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32() }
+    } }
+}
+@c_fn("mvub_vs_get_f64")
+pub fn vs_get_f64(map: u64, key: u64, i: i32, err: u64) -> f64 {
+    provide { std.Unsafe } { provide { Parts } {
+        let at = value_of(map, key, REAL, i, err)
+        if at == 0 { 0.0 } else { mvu.px.rd<f64>(at) }
+    } }
+}
+@c_fn("mvub_vs_get_f32")
+pub fn vs_get_f32(map: u64, key: u64, i: i32, err: u64) -> f32 {
+    provide { std.Unsafe } { provide { Parts } {
+        let at = value_of(map, key, REAL, i, err)
+        if at == 0 { 0.0 } else { mvu.px.rd<f64>(at).to_f32() }
+    } }
+}
+@c_fn("mvub_vs_get_text")
+pub fn vs_get_text(map: u64, key: u64, i: i32, err: u64) -> u64 {
+    provide { std.Unsafe } { provide { Parts } {
+        let at = value_of(map, key, TEXT, i, err)
+        if at == 0 { 0 } else { mvu.px.rd<u64>(at) }
+    } }
+}
+@c_fn("mvub_vs_get_node")
+pub fn vs_get_node(map: u64, key: u64, i: i32, err: u64) -> u64 {
+    provide { std.Unsafe } { provide { Parts } {
+        let at = value_of(map, key, CLIP, i, err)
+        if at == 0 { 0 } else { lend(mvu.px.rd<u64>(at)) }
+    } }
+}
+@c_fn("mvub_vs_get_frame")
+pub fn vs_get_frame(map: u64, key: u64, i: i32, err: u64) -> u64 {
+    provide { std.Unsafe } { provide { Parts } {
+        let at = value_of(map, key, FRAME, i, err)
+        if at == 0 { 0 } else { lend(mvu.px.rd<u64>(at)) }
+    } }
+}
+@c_fn("mvub_vs_get_array") pub fn vs_get_array(map: u64, key: u64, err: u64) -> u64 { provide { std.Unsafe } { provide { Parts } { value_of(map, key, WHOLE, 0, err) } } }
+@c_fn("mvub_vs_set_i64")
+pub fn vs_set_i64(map: u64, key: u64, x: i64, append: i32) -> i32 {
+    provide { std.Unsafe } { provide { Parts } {
+        set(map, mvu.vs.text_at(key), WHOLE, [x.to_u64()], append == mvu.vs.APPEND)
+        0
+    } }
+}
+@c_fn("mvub_vs_set_array")
+pub fn vs_set_array(map: u64, key: u64, values: u64, n: i32) -> i32 {
+    provide { std.Unsafe } { provide { Parts } {
+        put_in(map, key, WHOLE, values, n, false)
+        0
+    } }
+}
+@c_fn("mvub_vs_give_frame")
+pub fn vs_give_frame(map: u64, key: u64, x: u64, append: i32) -> i32 {
+    provide { std.Unsafe } { provide { Parts } {
+        // Fails where values of another kind have the key. The reference is taken in any case.
+        let _ = returned(x, 1, "hands over")
+        if failing(mvu.px.rd<u64>(map)) {
+            let_go(x, FRAME)
+            return 1
+        }
+        set(map, mvu.vs.text_at(key), FRAME, [x], append == mvu.vs.APPEND)
+        0
+    } }
+}
+@c_fn("blood_last_trap_code") pub fn no_trap() -> i32 { 0 }
+@c_fn("blood_last_trap_msg") pub fn no_text() -> u64 { 0 }

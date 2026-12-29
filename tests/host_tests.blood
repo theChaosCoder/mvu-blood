@@ -1,0 +1,404 @@
+/// What the plugin owes to VapourSynth, for every filter, as the ledger of `stand_in.blood` sees it.
+namespace mvu.tests
+
+/// An argument. Clips go by their names in the studio.
+enum Given {
+    Whole { x: Vec<i64> }
+    Real { x: Vec<f64> }
+    Text { x: str }
+    Clips { x: Vec<str> }
+}
+/// A filter with arguments that suit it.
+struct Job {
+    id: u64
+    args: Vec<(str, Given)>
+}
+
+/// The clips that the filters get.
+struct Studio {
+    v: mvu.vs.Vs
+    clips: Vec<(str, u64)>
+}
+
+const W: i32 = 48
+const H: i32 = 40
+
+/// A picture that moves by a pixel or two a frame. From frame 3 on it is another one.
+fn picture(v: mvu.vs.Vs, f: mvu.vs.Format, w: i32, h: i32, n: i32) -> u64 needs { Stage } {
+    let at = new_frame(v.core, f, w, h, 0, [0; 3])
+    let x = mvu.px.rd<Frame>(at)
+    for p in 0..f.planes {
+        for y in 0..x.height(p) {
+            for i in 0..x.width(p) {
+                let light = ((i + 2 * n) * (if n < 3 { 7 } else { 31 }) + (y + n) * 5) % 97 * (if n < 3 { 1 } else { 2 }) + 30
+                put(f.bytes.to_u64(), x.at(p) + y.to_u64() * x.stride(p), i.to_u64(), light.to_u64() * (1u64 << (std.num.min(f.bits, 16i32) - 8).to_u64()))
+            }
+        }
+    }
+    ours(at)
+}
+/// A frame that the plugin gets no more, as if it had come from another filter.
+fn ours(f: u64) -> u64 needs { Stage } {
+    let _ = returned(f, 1, "")
+    f
+}
+
+fn Studio.clip(s: Studio, name: str) -> u64 {
+    for c in s.clips { if c.0 == name { return c.1 } }
+    0
+}
+fn Studio.add(mut s: Studio, name: str, info: mvu.vs.Info, frames: [u64]) needs { Stage } { s.clips.push((name.clone(), clip_of(s.v, info, frames))) }
+/// Frame `n` of a clip once more.
+fn Studio.frame(s: Studio, name: str, n: i32) -> u64 needs { Stage } {
+    let f = frame_of(s.clip(name), n)
+    let _ = refer(f, 0, 1)
+    f
+}
+
+/// The arguments of a job, as a map.
+fn Studio.args(s: Studio, j: Job) -> u64 needs { Stage } {
+    let args = made<Dict>(Dict { core: s.v.core, first: 0, error: 0 })
+    for a in j.args {
+        match a.1 {
+            .Whole { x } => set(args, a.0, WHOLE, x.map { v => v.to_u64() }, false)
+            .Real { x } => set(args, a.0, REAL, x.map { v => std.f64.to_bits(v) }, false)
+            .Text { x } => set(args, a.0, TEXT, [mvu.filter.c_text(x)], false)
+            .Clips { x } => {
+                let clips = x.map { name => s.clip(name) }
+                for c in clips { let _ = refer(c, 0, 1) }
+                set(args, a.0, CLIP, clips, false)
+            }
+        }
+    }
+    args
+}
+/// Calls the plugin as a script would. The map that comes back has the clips, or an error.
+fn create(v: mvu.vs.Vs, id: u64, args: u64) -> u64 needs { Stage } {
+    let out = made<Dict>(Dict { core: v.core, first: 0, error: 0 })
+    Plugin.create(mvu.Callbacks.create().raw(), args, out, id, v.core, v.api)
+    out
+}
+fn Studio.make(s: Studio, j: Job) -> u64 needs { Stage } {
+    let args = s.args(j)
+    defer drop_map(args)
+    create(s.v, j.id, args)
+}
+fn drop_map(map: u64) needs { Stage } {
+    clear(map)
+    mvu.vs.Libc.free(map)
+}
+/// The clips in a map that the plugin has filled.
+fn results(out: u64) -> Vec<u64> needs { Stage } {
+    let first = mvu.px.rd<Dict>(out).first
+    if first == 0 { return [] }
+    let e = mvu.px.rd<Entry>(first)
+    Vec.from_fn(e.count.to_u64()) { i => mvu.px.rd<u64>(e.values + 8 * i) }
+}
+
+/// Adds the clip that a filter makes, all its frames made in advance.
+fn Studio.develop(mut s: Studio, name: str, j: Job) needs { Stage, std.r#test.Asserts } {
+    let out = s.make(j)
+    let made = results(out)
+    std.r#test.assert_eq(name, made.len(), 1)
+    let info = mvu.px.rd<Clip>(made[0]).info
+    let frames = Vec.from_fn(info.frames.to_u64()) { n => draw(s.v, made[0], n.to_i32(), false) }
+    s.add(name, info, frames)
+    drop_map(out)
+    s.fine(name, 0)
+}
+/// Nothing went wrong so far, and the plugin holds `held` references.
+fn Studio.fine(s: Studio, what: str, held: i64) needs { Stage, std.r#test.Asserts } {
+    let l = mvu.px.rd<Ledger>(s.v.core)
+    std.r#test.assert_eq_str(what, if l.wrong == 0 { "" } else { mvu.vs.text_at(l.wrong) }, "")
+    std.r#test.assert_eq("$what: references held", l.lent, held)
+}
+
+fn ints(key: str, x: [i64]) -> (str, Given) { (key.clone(), Given.Whole { x: x.to_vec() }) }
+fn reals(key: str, x: [f64]) -> (str, Given) { (key.clone(), Given.Real { x: x.to_vec() }) }
+fn clips(key: str, x: [str]) -> (str, Given) { (key.clone(), Given.Clips { x: x.to_vec() }) }
+
+fn Studio.open(f: mvu.vs.Format) -> Studio needs { Stage, std.r#test.Asserts } {
+    let v = open()
+    let s = Studio { v, clips: [] }
+    let info = mvu.vs.Info { format: f, fps_num: 24, fps_den: 1, width: W, height: H, frames: 0 }
+    s.add("clip", info, Vec.from_fn(6) { n => picture(v, f, W, H, n.to_i32()) })
+    s.add("wide", mvu.vs.Info { width: 2 * W, height: 2 * H, ..info }, Vec.from_fn(6) { n => picture(v, f, 2 * W, 2 * H, n.to_i32()) })
+    s.develop("super", Job { id: mvu.SUPER, args: [clips("clip", ["clip"]), ints("blksize", [8]), ints("overlap", [4])] })
+    for (name, delta) in [("back", 1i64), ("fore", -1), ("back2", 2), ("fore2", -2)] {
+        s.develop(name, Job { id: mvu.ANALYSE, args: [clips("super", ["super"]), ints("delta", [delta])] })
+    }
+    // From here on clips that no filter can use, or only some of their frames.
+    let small = mvu.vs.Info { width: W / 2, height: H / 2, ..info }
+    for (name, from) in [("short clip", "clip"), ("short super", "super"), ("short vectors", "back")] { s.add(name, info, [s.frame(from, 0), s.frame(from, 1)]) }
+    s.add("small", small, Vec.from_fn(6) { n => picture(v, f, W / 2, H / 2, n.to_i32()) })
+    s.add("lost", info, [0; 6])
+    s.develop("flat", Job { id: mvu.SUPER, args: [clips("clip", ["clip"]), ints("blksize", [8]), ints("overlap", [4]), ints("pel", [1])] })
+    s.develop("coarse", Job { id: mvu.ANALYSE, args: [clips("super", ["super"]), ints("blksize", [16]), ints("overlap", [8])] })
+    s.add("mixed super", info, Vec.from_fn(6) { n => s.frame(if n == 0 { "super" } else { "flat" }, n.to_i32()) })
+    s.add("mixed vectors", info, Vec.from_fn(6) { n => s.frame(if n == 0 { "back" } else { "coarse" }, n.to_i32()) })
+    s.add("wild vectors", info, Vec.from_fn(6) { n => if n == 0 { s.frame("back", 0) } else { s.changed("back", n.to_i32(), "MVUtensilsAnalysisVectors", WHOLE) } })
+    s.add("cut super", info, Vec.from_fn(6) { n => if n == 0 { s.frame("super", 0) } else { s.changed("super", n.to_i32(), "MVUtensilsSuperLevel0", FRAME) } })
+    s
+}
+/// Frame `n` of a clip with another value for each of those that a property has: a frame of another size, or a number that leads
+/// out of every picture.
+fn Studio.changed(s: Studio, name: str, n: i32, key: str, kind: i32) -> u64 needs { Stage } {
+    let old = mvu.px.rd<Frame>(frame_of(s.clip(name), n))
+    let new = ours(new_frame(s.v.core, old.format, old.w, old.h, 0, old.sheets))
+    let props = mvu.px.rd<Frame>(new).props
+    copy(old.props, props)
+    let k = mvu.filter.c_text(key)
+    let at = entry_of(props, k)
+    mvu.vs.Libc.free(k)
+    if at != 0 {
+        let count = mvu.px.rd<Entry>(at).count
+        set(props, key, kind, Vec.from_fn(count.to_u64()) { _ => if kind == FRAME { s.frame("small", n) } else { 1u64 << 30 } }, false)
+    }
+    new
+}
+fn Studio.close(s: Studio) needs { Stage } {
+    for c in s.clips { let_go(c.1, CLIP) }
+    close(s.v)
+}
+
+/// Filter `id` with the clips it takes, each in the argument of that name, some vector clips and other arguments.
+fn job(id: u64, from: [str], vectors: [str], more: [(str, Given)]) -> Job {
+    let args = more.to_vec()
+    for name in from { args.push(clips(name, [name.clone()])) }
+    if !vectors.is_empty() { args.push(clips("vectors", vectors)) }
+    Job { id, args }
+}
+/// Every filter with the arguments that decide what it requests and holds.
+fn jobs() -> Vec<Job> {
+    let both = ["back", "fore"]
+    let all = ["clip", "super"]
+    [
+        job(mvu.SUPER, ["clip"], [], [ints("blksize", [8]), ints("overlap", [4])])
+        job(mvu.SUPER, ["clip"], [], [ints("blksize", [8]), ints("overlap", [4]), clips("pelclip", ["wide"])])
+        job(mvu.ANALYSE, ["super"], [], [])
+        job(mvu.ANALYSE_MANY, ["super"], [], [ints("radius", [2])])
+        job(mvu.RECALCULATE, ["super"], both, [])
+        job(mvu.DEGRAIN, all, both, [])
+        job(mvu.DEGRAIN + 2, all, ["back", "fore", "back2", "fore2"], [clips("centersuper", ["super"]), ints("planes", [0]), reals("limit", [2.0])])
+        job(mvu.COMPENSATE, all, ["back"], [])
+        job(mvu.LENGTH_MASK, [], ["back"], [])
+        job(mvu.SAD_MASK, [], ["back"], [])
+        job(mvu.OCCLUSION_MASK, [], ["back"], [])
+        job(mvu.SCDETECTION, ["clip"], ["back"], [])
+        job(mvu.FLOW, all, ["back"], [])
+        job(mvu.FLOW_BLUR, all, both, [])
+        job(mvu.FLOW_INTER, all, both, [])
+        job(mvu.FLOW_INTER, all, both, [ints("blend", [0])])
+        job(mvu.FLOW_FPS, all, both, [ints("num", [60])])
+        job(mvu.FLOW_FPS, all, both, [ints("num", [60]), ints("extramask", [0]), ints("blend", [0])])
+    ]
+}
+
+/// Takes the first `most` frames that filter `clip` gives, which holds `held` references.
+fn Studio.watch(s: Studio, what: str, clip: u64, most: i32, held: i64) needs { Stage, std.r#test.Asserts } {
+    for n in 0..std.num.min(most, mvu.px.rd<Clip>(clip).info.frames) {
+        let_go(draw(s.v, clip, n, false), FRAME)
+        s.fine("$what, frame $n", held)
+    }
+}
+/// Lets call number `k` from now on fail.
+fn Studio.fail_at(s: Studio, k: i64) needs { Stage } {
+    mvu.px.wr<i64>(s.v.core + ASKED, 0)
+    mvu.px.wr<i64>(s.v.core + ASKED + 8, k)
+}
+/// Whether there was such a call.
+fn Studio.failed(s: Studio) -> bool needs { Stage } { mvu.px.rd<Ledger>(s.v.core).asked >= mvu.px.rd<Ledger>(s.v.core).fails }
+
+test "whichever call fails while a filter is made, it holds nothing afterwards" {
+    provide { std.Unsafe } { provide { Parts } {
+        let s = Studio.open(format_of(mvu.vs.YUV, 0, 8, 1, 1))
+        for j in jobs() {
+            for k in 1i64..10000 {
+                s.fail_at(k)
+                let out = s.make(j)
+                let last = !s.failed()
+                s.fail_at(0)
+                drop_map(out)
+                s.fine("${mvu.entry(j.id).name}, call $k", 0)
+                if last { break }
+            }
+        }
+        s.close()
+    } }
+}
+
+test "whichever call fails while a filter works, it holds nothing afterwards but its clips" {
+    provide { std.Unsafe } { provide { Parts } {
+        let s = Studio.open(format_of(mvu.vs.YUV, 0, 8, 1, 1))
+        for j in jobs() {
+            let what = mvu.entry(j.id).name
+            let out = s.make(j)
+            assert mvu.px.rd<Dict>(out).error == 0
+            let held = mvu.px.rd<Ledger>(s.v.core).lent
+            for clip in results(out) {
+                // The last frames, too, after which the clip ends.
+                for n in 0..mvu.px.rd<Clip>(clip).info.frames {
+                    let _ = draw(s.v, clip, n, true)
+                    s.fine("$what, frame $n, lost", held)
+                    for k in 1i64..10000 {
+                        s.fail_at(k)
+                        let_go(draw(s.v, clip, n, false), FRAME)
+                        let last = !s.failed()
+                        s.fail_at(0)
+                        s.fine("$what, frame $n, call $k", held)
+                        if last { break }
+                    }
+                }
+            }
+            drop_map(out)
+            s.fine(what, 0)
+        }
+        s.close()
+    } }
+}
+
+/// Values for an argument of a type in VapourSynth's notation: those that filters take, those that they refuse, and none.
+fn values(kind: str, of: Studio) -> Vec<Given> {
+    let whole = [std.i64.MIN, -1i64, 0, 1, 2, 3, 4, 16, 200]
+    let real = [-1.0f64, 0.0, 0.5, 70.0, 1e30, std.f64.NAN, std.f64.INFINITY]
+    let out: Vec<Given> = []
+    if kind.starts_with("int") { for x in whole { out.push(.Whole { x: [x] }) } }
+    if kind.starts_with("float") { for x in real { out.push(.Real { x: [x] }) } }
+    if kind == "data" { out.push(.Text { x: "Other" }) }
+    if kind == "int[]" { for x in whole { for y in whole { out.push(.Whole { x: [x, y] }) } } }
+    if kind == "float[]" { for x in real { for y in real { out.push(.Real { x: [x, y] }) } } }
+    if kind.starts_with("vnode") { for c in of.clips { out.push(.Clips { x: [c.0.clone()] }) } }
+    if kind == "vnode[]" { for c in of.clips { for d in of.clips { out.push(.Clips { x: [c.0.clone(), d.0.clone()] }) } } }
+    out
+}
+
+test "whatever an argument is, a filter holds nothing when it is refused or freed" {
+    provide { std.Unsafe } { provide { Parts } {
+        let s = Studio.open(format_of(mvu.vs.YUV, 0, 8, 1, 1))
+        for j in jobs() {
+            for a in mvu.entry(j.id).args.split(";") {
+                if a.is_empty() { continue }
+                let parts = a.split(":")
+                for x in values(parts[1], s) {
+                    let args = j.args.filter { b => b.0 != parts[0] }
+                    args.push((parts[0].clone(), x.clone()))
+                    let out = s.make(Job { id: j.id, args })
+                    let what = "${mvu.entry(j.id).name}, ${parts[0]}"
+                    assert results(out).is_empty() == (mvu.px.rd<Dict>(out).error != 0)
+                    let held = mvu.px.rd<Ledger>(s.v.core).lent
+                    for clip in results(out) { s.watch(what, clip, 3, held) }
+                    drop_map(out)
+                    s.fine(what, 0)
+                }
+            }
+        }
+        s.close()
+    } }
+}
+
+/// A number that stands for all frames of the filters in a map.
+@overflow(wrap)
+fn frames_of(v: mvu.vs.Vs, out: u64) -> u64 needs { Stage } {
+    let sum = 0u64
+    for clip in results(out) {
+        for n in 0..mvu.px.rd<Clip>(clip).info.frames {
+            let f = draw(v, clip, n, false)
+            sum = mixed(sum, if f == 0 { 0 } else { digest(f) })
+            let_go(f, FRAME)
+        }
+    }
+    sum
+}
+/// What a thread has to do: filters with their arguments, each made once for all threads, and what their frames are.
+@repr(C) @derive(Copy)
+struct Task {
+    id: u64
+    args: u64
+    shared: u64
+    want: u64
+}
+@repr(C) @derive(Copy)
+struct Round {
+    core: u64
+    count: u64
+    /// Which filter came out with other frames than alone, plus 1.
+    wrong: u64
+    tasks: [Task; 32]
+}
+/// Makes each filter for itself, too, uses both and frees its own.
+@c_fn("mvub_vs_thread")
+pub fn thread(at: u64) -> u64 {
+    provide { std.Unsafe } { provide { Parts } {
+        let r = mvu.px.rd<Round>(at)
+        let v = mvu.vs.Vs { api: api_of(r.core), core: r.core }
+        for i in 0..4 * r.count {
+            let x = r.tasks[i % r.count]
+            let own = create(v, x.id, x.args)
+            if frames_of(v, own) != x.want || frames_of(v, x.shared) != x.want { mvu.px.wr<u64>(at + 16, i % r.count + 1) }
+            drop_map(own)
+        }
+        0
+    } }
+}
+
+test "threads that make, use and free filters at the same time get the same frames and leave nothing behind" {
+    provide { std.Unsafe } { provide { Parts } {
+        let s = Studio.open(format_of(mvu.vs.YUV, 0, 8, 1, 1))
+        let r = Round { core: s.v.core, count: 0, wrong: 0, tasks: [Task { id: 0, args: 0, shared: 0, want: 0 }; 32] }
+        for j in jobs() {
+            let shared = s.make(j)
+            r.tasks[r.count] = Task { id: j.id, args: s.args(j), shared, want: frames_of(s.v, shared) }
+            r.count += 1
+        }
+        let at = made<Round>(r)
+        let ids = [0u64; 4]
+        for i in 0u64..4u64 { assert Threads.start(mut ids[i], 0, Table.thread().raw(), at) == 0 }
+        for id in ids { assert Threads.join(id, 0) == 0 }
+        let wrong = mvu.px.rd<Round>(at).wrong
+        std.r#test.assert_eq_str("other frames", if wrong == 0 { "" } else { mvu.entry(r.tasks[wrong - 1].id).name }, "")
+        for x in r.tasks[0..r.count] {
+            drop_map(x.args)
+            drop_map(x.shared)
+        }
+        mvu.vs.Libc.free(at)
+        s.fine("threads", 0)
+        s.close()
+    } }
+}
+
+/// Counts the pieces of memory that are in use. Only macOS has this.
+@target(os: "macos")
+extern service Heap { fn statistics(zone: u64, mut out: Blocks) = "malloc_zone_statistics"; }
+@repr(C) @derive(Copy)
+struct Blocks {
+    used: u32
+    bytes: u64
+    most: u64
+    held: u64
+}
+
+@target(os: "macos")
+test "filters that are made, refused, used and freed leave no memory behind" {
+    provide { std.Unsafe } { provide { Parts, Heap } {
+        // The first round leaves what is made once and kept.
+        let used = [0u32; 3]
+        for i in 0..used.len() {
+            let s = Studio.open(format_of(mvu.vs.YUV, 0, 8, 1, 1))
+            for j in jobs() {
+                let out = s.make(j)
+                let _ = frames_of(s.v, out)
+                drop_map(out)
+                for k in 1i64..60 {
+                    s.fail_at(k)
+                    drop_map(s.make(j))
+                }
+                s.fail_at(0)
+            }
+            s.close()
+            let now = Blocks { used: 0, bytes: 0, most: 0, held: 0 }
+            Heap.statistics(0, mut now)
+            used[i] = now.used
+        }
+        assert used[1] == used[0] && used[2] == used[0]
+    } }
+}

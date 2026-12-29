@@ -115,6 +115,9 @@ PYTHON=path/to/venv/bin/python tests/run.sh build/mvub.so
 - `tests/search_tests.blood` holds the motion search against `tests/plain_search.blood`, which leaves nothing out and is easy to
   check by eye: random small pictures, grids and arguments, whose vectors and SADs must be the same. The planes lie between
   pages that nobody may touch, so a search that leaves them crashes the test. Without `--release` this takes too long.
+- `tests/host_tests.blood` runs every filter in `tests/stand_in.blood`, a stand-in for VapourSynth that counts who holds what. It
+  lets one call after the other fail and tries good and bad values for every argument. Whatever happens, a filter must release
+  what it holds, fetch only what it has requested, and write only to frames of its own.
 
 ## Speed
 
