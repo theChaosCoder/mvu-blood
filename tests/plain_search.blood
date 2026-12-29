@@ -106,11 +106,6 @@ fn Plain.apart<T: mvu.px.Px + std.Copy>(s: Plain, plane: u64, x: i64, y: i64) ->
     // Chroma has the same pel, so its vectors are shorter; they are rounded toward zero.
     let across = split(x / ratio.0.to_i64(), b.pel.to_i64())
     let down = split(y / ratio.1.to_i64(), b.pel.to_i64())
-    if plane > 0 {
-        // With a padding of 2 pixels coarse levels may have less of it for chroma than for luma. Vectors end there.
-        across.0 = std.num.min(across.0, (b.w + b.hpad - g.bx).to_i64() - x0)
-        down.0 = std.num.min(down.0, (b.h + b.vpad - g.by).to_i64() - y0)
-    }
     let here = spot(a, 0, x0, y0, g.bx, g.by)
     let there = spot(b, across.1 + down.1 * b.pel.to_i64(), x0 + across.0, y0 + down.0, g.bx, g.by)
     let w = g.bx.to_u64()
@@ -137,7 +132,7 @@ fn Plain.colour<T: mvu.px.Px + std.Copy>(s: Plain, x: i64, y: i64) -> i64 needs 
 }
 
 /// The price of a vector's distance from the prediction.
-/// The one number that may overflow: with a lambda in the billions, or a negative `lsad`, and then the original wraps around, too.
+/// The one number that may overflow: with a lambda in the billions, and then the original wraps around, too.
 @overflow(wrap)
 fn Plain.far(s: Plain, x: i64, y: i64) -> i64 {
     let dx = x - s.pred.x.to_i64()
@@ -424,7 +419,7 @@ fn plain_run<T: mvu.px.Px + std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyram
         }
         // Coarse levels are searched exhaustively, unless the search has but one dimension or takes shortcuts.
         let straight = r.kind == mvu.search.Kind.Horizontal || r.kind == mvu.search.Kind.Vertical
-        let usual = r.kind == mvu.search.Kind.Hex2 && r.param <= 2 && r.pelsearch <= l.geo.pel && r.trymany == 0 && r.lsad >= 0 && l.geo.levels > 1 && l.grid.bx * l.grid.by >= 64
+        let usual = r.kind == mvu.search.Kind.Hex2 && r.param <= 2 && r.pelsearch <= l.geo.pel && r.trymany == 0 && l.geo.levels > 1 && l.grid.bx * l.grid.by >= 64
         let kind = if level == 0 || straight || usual { r.kind } else { mvu.search.Kind.Exhaustive }
         let s = Plain.new(cur, other, level, l, r.satd, if usual && level == 0 { mvu.search.Kind.Cross } else { kind }, if level == 0 { r.pelsearch } else { r.param }, r.pnew, usual, room)
         s.whole_level<T>(mut found, mvu.search.Rules { lambda: lambda_for(usual, r.lambda, l), ..r }, level, k == 1, shared)
@@ -450,9 +445,9 @@ fn Plain.whole_level<T: mvu.px.Px + std.Copy>(mut s: Plain, mut l: mvu.search.Le
 }
 
 fn Plain.whole_block<T: mvu.px.Px + std.Copy>(mut s: Plain, mut l: mvu.search.Level, r: mvu.search.Rules, dir: i32, coarsest: bool, many: bool, mut global: mvu.field.Mv, mut bad: i64) needs { std.Unsafe } {
-    // With `many` each start is refined by itself, and the first of the cheapest results is kept if it costs no more than this.
-    let huge = (s.grid.bx * s.grid.by).to_i64() * (1i64 << r.depth)
-    let kept = (mvu.field.Mv {}, huge + 1)
+    // With `many` each start is refined by itself, and the first of the cheapest results is kept. Nothing costs as much as this.
+    let huge = std.i64.MAX / 2
+    let kept = (mvu.field.Mv {}, huge)
     s.pred = s.clipped(vector(l, s.bx, s.by))
 
     let zero = mvu.field.Mv {}
@@ -473,7 +468,7 @@ fn Plain.whole_block<T: mvu.px.Px + std.Copy>(mut s: Plain, mut l: mvu.search.Le
     if coarsest { s.pred = near[0] }
     // The worse the prediction matched, the less the distance from it counts.
     let scale = r.lsad.to_f64() / std.num.max(r.lsad + s.pred.sad / 2, 1).to_f64()
-    s.lambda = mvu.search.truncated(s.lambda.to_f64() * scale * scale)
+    s.lambda = (s.lambda.to_f64() * scale * scale).to_i64()
     s.start<T>(s.pred, 0, many)
     if many { s.refine_apart<T>(mut kept) }
 
@@ -483,7 +478,7 @@ fn Plain.whole_block<T: mvu.px.Px + std.Copy>(mut s: Plain, mut l: mvu.search.Le
     for m in near {
         if tried.any({ t => t.x == m.x && t.y == m.y }) { continue }
         tried.push(m)
-        if many { s.cost = huge + 1 }
+        if many { s.cost = huge }
         if s.attempt<T>(m.x.to_i64(), m.y.to_i64(), 0) {
             s.start_price = s.far(m.x.to_i64(), m.y.to_i64())
             s.start_penalty = 0
@@ -491,8 +486,7 @@ fn Plain.whole_block<T: mvu.px.Px + std.Copy>(mut s: Plain, mut l: mvu.search.Le
         if many { s.refine_apart<T>(mut kept) }
     }
     if many {
-        // If all of them cost too much the last one stays.
-        if kept.1 <= huge { s.best = kept.0 }
+        s.best = kept.0
         s.cost = kept.1
     } else {
         // Where it matches about as well as the better neighbour, and not badly, a search of its own hardly helps.

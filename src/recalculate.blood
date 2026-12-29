@@ -1,7 +1,7 @@
 /// `Recalculate`: refines vectors on a finer grid, or carries them over to another super clip.
 namespace mvu.recalculate
 
-pub const ARGS: str = "super:vnode;vectors:vnode[];thsad:int:opt;smooth:int:opt;blksize:int[]:opt;search:int:opt;searchparam:int:opt;mvlambda:int:opt;chroma:int:opt;pnew:int:opt;overlap:int[]:opt;meander:int:opt;satd:int:opt;prefix:data:opt;"
+pub const ARGS: str = "super:vnode;vectors:vnode[];thsad:int:opt;smooth:int:opt;blksize:int[]:opt;search:int:opt;searchparam:int:opt;mvlambda:int:opt;chroma:int:opt;pnew:int:opt;overlap:int[]:opt;satd:int:opt;prefix:data:opt;"
 
 @derive(Copy)
 struct Spec {
@@ -44,12 +44,15 @@ fn make(mut m: mvu.filter.Making, i: i32) needs { mvu.vs.Sys, mvu.Callbacks } fa
     let old = mvu.field.describe(m.vs, vectors, m.prefix)?.layout
     let limit = mvu.analyse.to_depth(a.int("thsad", 200).to_i64(), bits) * area / 64
     if chroma { limit += limit / (sup.geo.xr * sup.geo.yr).to_i64() * 2 }
-    mvu.filter.check(old.geo.bits == sup.geo.bits, "wrong source or super clip frame size")?
+    mvu.filter.check(old.of_picture(sup.geo), "the vectors must come from a clip with the same dimensions and bit depth as super")?
     let rules = mvu.search.Again { kind, param: std.num.max(a.int("searchparam", 2), 1), lambda, pnew, limit, smooth: a.flag("smooth", true), satd }
     m.uses(clip, mvu.vs.GENERAL)
     m.uses(vectors, mvu.vs.STRICT_SPATIAL)
     m.finish<Spec>(Spec { clip, vectors, frames: vi.frames, geo: sup.geo, old, grid, chroma, rules }, vi)
 }
+
+/// Whether vectors belong to the picture of a super clip. Its padding, its pel and its levels may be others.
+fn mvu.field.Layout.of_picture(l: mvu.field.Layout, s: mvu.pyramid.Geometry) -> bool { l.geo.bits == s.bits && l.geo.real_w == s.real_w && l.geo.real_h == s.real_h }
 
 /// A frame whose reference lies outside the super clip gets no vectors, even where a longer vector clip has some.
 @overflow(wrap)
@@ -73,8 +76,9 @@ pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad 
     let ref = if paired { c.fetch(to, s.clip) } else { 0 }
     defer v.free_frame(ref)
     let other = if paired { mvu.pyramid.load_like(v, ref, c.prefix(), 1, s.geo)? } else { cur.clone() }
-    mvu.filter.check(old.layout.geo.bits == s.geo.bits, "Incompatible frame format for motion vector recalculation, bitdepth must match")?
+    mvu.filter.check(old.layout.of_picture(s.geo), "Incompatible frame format for motion vector recalculation, bit depth and dimensions must match")?
     mvu.filter.check(old.state != .Invalid, "The vectors passed are not a valid analysis result")?
+    mvu.filter.check(s.geo.real_w > s.grid.ox && s.geo.real_h > s.grid.oy, mvu.field.TOO_SMALL)?
     let found = mvu.field.Field { layout: mvu.field.lay_out(s.geo, s.grid, s.chroma, s.old.delta)?, state: old.state, mv: [] }
     if old.has_vectors() {
         found.mv = match v.format(src).bytes {

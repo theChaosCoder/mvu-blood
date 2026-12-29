@@ -10,8 +10,24 @@ runs:
     - uses: actions/setup-python@v7
       with:
         python-version: "3.12"
-    - shell: bash
-      run: python -m pip install -q vapoursynth==83 vapoursynth-mvutensils==11 numpy==2.5.5
+    - name: Get the original
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      # Version 12 is not on PyPI yet. These are the files that the original's own workflow built from the commit; there is none
+      # for Macs. Once it is there, "pip install vapoursynth-mvutensils==12" does all of it.
+      run: |
+        commit=09c4fb0 run=52531549397
+        python -m pip install -q vapoursynth==83 numpy==2.5.5
+        case $RUNNER_OS in
+          Linux) name=mvutensils-linux_x86_64 file='*manylinux*.whl' sha256=d689edf7275eeeae8e2329c7ab2a4797b65105f73db9bd8f25f2c3f6e1068112 ;;
+          Windows) name=mvutensils-win_amd64 file='*.whl' sha256=ccad1b57254e6e9192a86f74348ce4b2ab38ead1a21397ed8d3bb0dea2e680e5 ;;
+          macOS) brew install -q fftw && python -m pip install -q "git+https://github.com/myrsloik/mvutensils@$commit"; exit ;;
+        esac
+        gh run download $run -R myrsloik/mvutensils -n $name -D ../original
+        cd ../original
+        [ "$(openssl dgst -sha256 -r $file | cut -c1-64)" = $sha256 ]
+        python -m pip install -q $file
     - name: Load and unload
       shell: bash
       run: python -X faulthandler tests/unload.py ${{ inputs.plugin }}

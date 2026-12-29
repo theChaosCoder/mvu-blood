@@ -35,14 +35,18 @@ pub fn mvu.filter.Making.flow(mut m: mvu.filter.Making, both: bool, misfit: str)
     mvu.filter.check(!both || (layout.matches(other) && other.delta >= 0 && layout.delta == -other.delta), "mvfw and mvbw must be compatible with each other and have opposite sign delta")?
     mvu.enlarge.check_axes(layout.axes((1, 1)))?
     mvu.enlarge.check_axes(layout.axes(geo.ratio(1)))?
-    // Vectors never lead a block out of the padded plane, and so no pixel between the blocks either. That is all that keeps
-    // the pixels in it: the blocks have to cover the picture, as those of every vector clip do that is not made up.
-    mvu.filter.check(layout.covers(geo.ratio(1)), "the blocks of the vector clip don't cover the picture")?
     Source { clip, super, vi, geo, vectors: [back, fore], layout, cut }
 }
 
 /// Vectors go up to 32767 in each direction. They are scaled up with this added, so that fractions of them are dropped downwards.
 const MIDDLE: i32 = 32768
+
+/// A part of a vector, given in 256ths of a sub-pel step, rounded to the nearest step. Halves are dropped towards zero: the
+/// shares of both directions are then off to opposite sides, which cancels out where the two are blended.
+@inline(always) @overflow(wrap)
+pub fn nearest(x: i32) -> i32 { (x + 127 - (x >> 31)) >> 8 }
+@inline(always) @overflow(wrap)
+pub fn nearest8(x: simd<i32, 8>) -> simd<i32, 8> { (x + all(127) - (x >> all(31))) >> all(8) }
 
 /// Properties of the blocks that every pixel needs, one layer after the other.
 pub struct Layers {
@@ -104,9 +108,8 @@ fn Layers.rows(l: Layers, vi: mvu.vs.Info, ratio: (i32, i32), first: i32, end: i
 pub struct Way {
     /// The first of the two layers with the vectors.
     pub layer: u64
-    /// The share of the vector, in 256ths, and what is added to it before the rest is dropped.
+    /// The share of the vector, in 256ths.
     pub part: i32
-    pub half: i32
 }
 
 /// Writes a row of samples of `z` bytes, each taken from where the vector of its pixel leads to in plane `p`.
@@ -192,7 +195,7 @@ fn all(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
 @inline(always) @overflow(wrap)
 fn Way.go(w: Way, r: mvu.enlarge.Row, down: u64, x: u64) -> simd<i32, 8> needs { std.Unsafe } {
     let v = r.whole8(w.layer + down, x) - all(MIDDLE)
-    if w.part == 256 { v } else { (v * all(w.part) + all(w.half)) >> all(8) }
+    if w.part == 256 { v } else { nearest8(v * all(w.part)) }
 }
 
 /// Copies the samples from the places in the row's spare room, once it is known that they lie in the plane.
@@ -284,7 +287,7 @@ pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad 
     layers.add_vectors(field)
     layers.each_row(s.vi) { p, r =>
         let to = mvu.mosaic.area(v, dst, p)
-        fetch(s.vi.format.bytes.to_u64(), other.plane(0, p), r, Way { layer: 0, part: spec.part, half: 128 }, to.at + r.y.to_u64() * to.pitch)
+        fetch(s.vi.format.bytes.to_u64(), other.plane(0, p), r, Way { layer: 0, part: spec.part }, to.at + r.y.to_u64() * to.pitch)
     }
     dst
 }

@@ -13,10 +13,8 @@ struct Spec {
     rules: mvu.search.Rules
 }
 
-/// The bits of the scale SADs are on: that of the samples, for floats that of 16 bits.
-pub fn depth(bits: i32) -> i32 { std.num.min(16i32, bits) }
-/// A SAD given for 8-bit samples, on the scale of `bits` deep ones.
-pub fn to_depth(sad: i64, bits: i32) -> i64 { (sad.to_f64() * ((1i32 << depth(bits)) - 1).to_f64() / 255.0 + 0.5).to_i64() }
+/// A SAD given for 8-bit samples, on the scale of `bits` deep ones, for floats on that of 16 bits.
+pub fn to_depth(sad: i64, bits: i32) -> i64 { (sad.to_f64() * ((1i32 << std.num.min(16i32, bits)) - 1).to_f64() / 255.0 + 0.5).to_i64() }
 
 /// The `mvlambda` argument, given for 8x8 blocks of 8-bit samples, on the scale of the clip.
 pub fn lambda_of(m: mvu.filter.Making, area: i64, bits: i32) -> i64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
@@ -38,6 +36,8 @@ pub fn make(mut m: mvu.filter.Making, delta: Option<i32>) needs { mvu.vs.Sys, mv
     let pelsearch = a.int("pelsearch", sup.geo.pel)
     mvu.filter.check(pelsearch > 0, "pelsearch must be positive")?
     let lambda = lambda_of(m, area, bits)?
+    let lsad = a.int("lsad", 400).to_i64()
+    mvu.filter.check(lsad >= 0, "lsad must be non-negative")?
     let trymany = m.within("trymany", 0, 0, 2)?
     let kind = mvu.search.kind_of(a.int("search", 2))?
     let plevel = m.within("plevel", 1, 0, 2)?
@@ -47,7 +47,7 @@ pub fn make(mut m: mvu.filter.Making, delta: Option<i32>) needs { mvu.vs.Sys, mv
         param: std.num.max(a.int("searchparam", 2), 1)
         pelsearch
         lambda
-        lsad: to_depth(a.int("lsad", 400).to_i64(), bits) * area / 64
+        lsad: to_depth(lsad, bits) * area / 64
         pnew
         pzero: m.within("pzero", pnew, 0, 256)?
         pglobal: m.within("pglobal", 0, 0, 256)?
@@ -58,10 +58,10 @@ pub fn make(mut m: mvu.filter.Making, delta: Option<i32>) needs { mvu.vs.Sys, mv
         meander: a.flag("meander", true)
         trymany
         satd
-        depth: depth(bits).to_i64()
     }
     let off = delta ?? a.int("delta", 1)
     mvu.filter.check(off != 0, "delta can't be 0")?
+    mvu.filter.check(off != std.i32.MIN, "delta must be at least -2147483647")?
     // The clip itself may have lost its chroma since `Super`.
     let layout = mvu.field.lay_out(sup.geo, grid, a.flag("chroma", true) && vi.format.family != mvu.vs.GRAY, off)?
     layout.geo.levels = levels_of(layout, a.int("levels", 0), sup.geo.levels)?
@@ -77,7 +77,7 @@ fn levels_of(l: mvu.field.Layout, want: i32, have: i32) -> i32 fails { mvu.vs.Ba
         if n.0 < 1 || n.1 < 1 { break }
         most += 1
     }
-    mvu.filter.check(most >= 1, "the frame is too small to hold a single block at this block size and overlap")?
+    mvu.filter.check(most >= 1, mvu.field.TOO_SMALL)?
     if want > most { fail mvu.vs.Bad { why: "levels is $want but at most $most levels fit a block at this frame and block size" } }
     if want > have { fail mvu.vs.Bad { why: "levels is $want but the super clip only has $have ${if have == 1 { "level" } else { "levels" }}" } }
     let n = if want > 0 { want } else { std.num.min(most + want, have) }
@@ -86,7 +86,6 @@ fn levels_of(l: mvu.field.Layout, want: i32, have: i32) -> i32 fails { mvu.vs.Ba
 }
 
 /// Creates two filters for every distance up to `radius`: backward, then forward.
-@overflow(wrap)
 pub fn make_many(args: mvu.vs.Map, out: mvu.vs.Map) needs { mvu.vs.Sys, mvu.Callbacks } {
     let radius = args.int("radius", 1)
     let delta = args.int("delta", 1)
@@ -96,6 +95,10 @@ pub fn make_many(args: mvu.vs.Map, out: mvu.vs.Map) needs { mvu.vs.Sys, mvu.Call
     }
     if delta < 1 {
         out.set_error("AnalyseMany: delta must be a positive number")
+        return
+    }
+    if radius.to_i64() * delta.to_i64() > std.i32.MAX.to_i64() {
+        out.set_error("AnalyseMany: radius times delta is too large")
         return
     }
     for r in 1..=radius {
@@ -127,7 +130,7 @@ pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad 
         let ref = c.fetch(to, s.clip)
         defer v.free_frame(ref)
         let other = mvu.pyramid.load_like(v, ref, c.prefix(), s.layout.geo.levels, s.geo)?
-        mvu.filter.check(s.layout.suits(s.geo), "Incompatible frame format for motion vector search, bitdepth must match")?
+        mvu.filter.check(s.layout.suits(s.geo), "Incompatible frame format for motion vector search, dimensions, subsampling, padding and pel must match")?
         found.state = .Vectors
         found.mv = match v.format(src).bytes {
             1 => mvu.search.run<u8>(cur, other, s.layout, s.rules)

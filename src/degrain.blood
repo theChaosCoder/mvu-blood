@@ -50,7 +50,7 @@ pub fn make_any(args: mvu.vs.Map, out: mvu.vs.Map) needs { mvu.vs.Sys, mvu.Callb
 pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
     let radius = (m.id - mvu.DEGRAIN).to_i32()
     let process = planes(m)?
-    let share = shares(m, radius)?
+    let weights = weights_of(m, radius)?
     let clip = m.node("clip")?
     let vi = m.vs.info(clip)
     let super = m.node("super")?
@@ -59,6 +59,7 @@ pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails 
     if given != 2 * radius { fail mvu.vs.Bad { why: "the number of vector clips must be exactly ${2 * radius}" } }
     let vectors = [0u64; 50]
     let delta = [0i32; 50]
+    let share = [weights[radius.to_u64()]; 51]
     let layout: Option<mvu.field.Layout> = .None
     for r in 0..given {
         let i = r.to_u64()
@@ -69,6 +70,8 @@ pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails 
         delta[i] = l.delta
         mvu.filter.check(l.matches(first), "The motion vectors passed are not compatible with each other")?
         mvu.filter.check(l.suits(geo), "The motion vectors passed are not compatible with the super clip")?
+        let step = r / 2 + 1
+        share[i + 1] = weights[(radius + (if l.delta > 0 { step } else { -step })).to_u64()]
         if r % 2 == 1 {
             mvu.filter.check(l.delta.to_i64() == -delta[i - 1].to_i64(), "forward and backward vector clips must be symmetric in their delta frame")?
             mvu.filter.check(r < 2 || distance(delta[i - 2]) < distance(l.delta), "vector clips must have increasing number of delta frames")?
@@ -93,8 +96,6 @@ pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails 
     let limit = changes(m, vi.format)?
 
     let windows = m.windows(vi.format, l, geo)?
-    // `Recalculate` makes such clips of pictures no larger than the overlap.
-    mvu.filter.check(l.blocks() > 0, "the vector clip has no blocks")?
 
     m.uses(clip, mvu.vs.STRICT_SPATIAL)
     m.uses(super, mvu.vs.GENERAL)
@@ -136,22 +137,20 @@ fn planes(m: mvu.filter.Making) -> [bool; 3] needs { mvu.vs.Sys } fails { mvu.vs
     on
 }
 
-/// The `weights` argument, given from the last backward to the last forward reference with the current frame in the
-/// middle, in the order current, backward, forward, backward and so on.
-fn shares(m: mvu.filter.Making, radius: i32) -> [i32; 51] needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
-    let share = [1i32; 51]
+/// The `weights` argument: one for each frame in the order they are shown in, with the current one in the middle.
+fn weights_of(m: mvu.filter.Making, radius: i32) -> [i32; 51] needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let weights = [1i32; 51]
     let n = m.args.count("weights")
-    if n < 0 { return share }
+    if n < 0 { return weights }
     if n != 2 * radius + 1 { fail mvu.vs.Bad { why: "weights, if given, must have exactly ${2 * radius + 1} elements" } }
     // The largest weight that keeps the sum of all of them, times 256, in 32 bits.
     let most = 2147483646 / (256 * n)
     for i in 0..n {
-        let from = if i == 0 { radius } else { if i % 2 == 1 { radius - (i + 1) / 2 } else { radius + i / 2 } }
-        let x = m.args.int_at("weights", from) ?? 0
+        let x = m.args.int_at("weights", i) ?? 0
         if x < 0 || x > most { fail mvu.vs.Bad { why: "weights must be between 0 and $most" } }
-        share[i.to_u64()] = x
+        weights[i.to_u64()] = x
     }
-    share
+    weights
 }
 
 /// The SAD thresholds of all references: `near` for the closest ones, turning into `far` for the farthest.
@@ -182,7 +181,7 @@ fn changes(m: mvu.filter.Making, f: mvu.vs.Format) -> [f32; 3] needs { mvu.vs.Sy
             out[p] = any
             continue
         }
-        mvu.filter.check(x > 0.0, "limit must be non-negative")?
+        mvu.filter.check(x >= 0.0, "limit must be non-negative")?
         if f.sample == 0 { out[p] = if x >= ((1i32 << f.bits) - 1).to_f32() { any } else { std.f32.floor(x + 0.5) } }
     }
     out

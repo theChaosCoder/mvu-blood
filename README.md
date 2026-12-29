@@ -1,6 +1,6 @@
 # mvutensils in Blood
 
-A port of [mvutensils](https://github.com/myrsloik/mvutensils) v11, the motion vector filters for
+A port of [mvutensils](https://github.com/myrsloik/mvutensils) v12, the motion vector filters for
 [VapourSynth](https://www.vapoursynth.com), from C++ to [Blood](https://github.com/anomalyco/blood). The Depan filters
 are not part of it.
 
@@ -38,11 +38,13 @@ branch [`fast`](https://github.com/theChaosCoder/mvu-blood/tree/fast), the other
 | `windows-x64` | AVX2, Windows 10 or 11, and the Visual C++ runtime, as VapourSynth does |
 | `macos-arm64` | macOS 15 |
 
+Releases whose number begins with 11 follow version 11 of the original.
+
 macOS refuses to load what a browser has downloaded, until `xattr -d com.apple.quarantine mvub.dylib` allows it.
 
 ## Building
 
-Needs Blood 0.0.25 and its tools: Clang and LLD 16 or newer on Linux, Xcode's command line tools on a Mac, and on Windows Clang
+Needs Blood 0.0.26 and its tools: Clang and LLD 16 or newer on Linux, Xcode's command line tools on a Mac, and on Windows Clang
 and LLD 22 or newer, Visual Studio's C++ build tools and a Windows SDK.
 
 ```sh
@@ -62,36 +64,27 @@ blood build mvutensils_blood --emit cdylib --opt 3 -o build/mvub.so
 For 8 to 16 bits the results are the same bit for bit, and so are the error messages. Exceptions:
 
 - The motion search finds other vectors by default: see [Deviations](#deviations).
-- `Super` replaces the planes of an earlier `Super` instead of storing its own behind them. Chroma levels that shrink to nothing
-  on tiny clips are filled with 0 and not left as the memory was; no filter reads them.
-- The vertical sub-pel filter stays within planes of fewer than 6 rows.
-- `Analyse` stays within the chroma planes also with `pad=2`, where some coarse levels of subsampled clips are smaller than its
-  search allows for.
-- Super clips without padding are refused. `Super` makes none.
-- `Degrain` does not copy planes that it does not process.
-- `Degrain`, `Compensate` and the flow filters refuse vector clips whose blocks do not cover the picture. The first two also
-  refuse blocks outside of the super clip, the flow filters blocks of an odd size on a subsampled one. No clip of `Analyse` or
-  `Recalculate` is like that. But `Recalculate` makes clips without any block of pictures no larger than the overlap. `Degrain`
-  refuses those, where the original returns a picture that it never wrote.
-- `FlowInter` asks for the second frame only if it blends.
-- `FlowFPS` refuses frame rates whose product does not fit in 64 bits. The original crashes there, or counts wrong.
-- `FlowInter` and `FlowFPS` treat a `delta` close to 2^31 like any other that leads beyond the end of the clip.
-- An unreadable vector clip is reported as a vector clip, not as a super clip.
+- `FlowFPS` with `num` or `den` 0, which means twice the rate, refuses clips of 2^62 frames per second and more with another
+  message, since twice that does not fit in 64 bits.
+- A super clip that was converted between 8 bits, 9 to 16 bits and float is refused. The original takes its planes for something
+  else.
+- Super clips whose properties were altered by hand may be refused with another message, or only when the damaged level is used.
+  Where such clips, or vectors that are not whole numbers, make the original crash, the port goes on or refuses them.
 - Float SATD adds its coefficients in another order. The last digits differ, and a few blocks may settle on another vector.
 - On CPUs with AVX-512 and on ARM the original rounds floats in two more places in another way: in the SADs, which may rarely lead
   to another vector, and in `FlowInter`, `FlowFPS` and `FlowBlur`. The port gives what the original gives with AVX2.
-- The original on PyPI for Linux is built with GCC, which rounds floats otherwise than Clang in `Super` and `Degrain`: the last
+- The original's wheels for Linux are built with GCC, which rounds floats otherwise than Clang in `Super` and `Degrain`: the last
   digits differ, by 4e-6 of the value at most, or of 0.01 where it is smaller. The port gives what the original built with Clang
   gives. All other float results were equal in the tests.
 - `SADMask` and `OcclusionMask` with a `gamma` other than 1 may be a step off on Windows and Macs, also with 8 to 16 bits, where
   the original calculates less exactly than on Linux.
 - The plugin stays in memory until the process ends, also when VapourSynth unloads it: Blood's runtime could not be removed
   without a crash.
-- With a negative `lsad` of great size the original's penalties are undefined. The port does on ARM, too, what x86 makes of them.
 
 The port gives the same bits on every system, floats included.
 
-Oddities of the original are kept. [UPSTREAM-FINDINGS.md](UPSTREAM-FINDINGS.md) lists them, with programs that show them.
+Oddities of the original are kept. [UPSTREAM-FINDINGS.md](UPSTREAM-FINDINGS.md) lists them, with programs that show them, and
+what version 12 has fixed of what turned up in version 11.
 
 ## Deviations
 
@@ -99,11 +92,11 @@ With its default arguments the motion search takes shortcuts, and about half of 
 more than a pixel. They match about as well, as the tables below show.
 
 This concerns `Analyse` and `AnalyseMany` with `search=2`, `searchparam` up to 2, `pelsearch` up to `pel`, more than one level,
-and neither `trymany` nor a negative `lsad`, and `Recalculate` with `search=2` and `searchparam` up to 2, all of them with
-blocks of at least 64 pixels. Any other search, such as `search=1`, finds the original's vectors bit for bit. A SAD is always
-the true one of its vector, chroma included, and what the other filters make of a vector clip does not change. Within these
-bounds `pelsearch`, and for `Recalculate` also `searchparam`, make no difference; a `pelsearch` of more than `pel` gives the
-original's wider search. Blocks of 4x4 and 8x4 would lose 1 to 3 % in SAD.
+and no `trymany`, and `Recalculate` with `search=2` and `searchparam` up to 2, all of them with blocks of at least 64 pixels.
+Any other search, such as `search=1`, finds the original's vectors bit for bit. A SAD is always the true one of its vector,
+chroma included, and what the other filters make of a vector clip does not change. Within these bounds `pelsearch`, and for
+`Recalculate` also `searchparam`, make no difference; a `pelsearch` of more than `pel` gives the original's wider search. Blocks
+of 4x4 and 8x4 would lose 1 to 3 % in SAD.
 
 - Vectors are refined by luma alone. Chroma has its say about the vector to start from, and about whether the refined one is
   better. `mvlambda` shrinks by the share of chroma, since it is weighed against luma alone; it stays that small for the choice
@@ -152,8 +145,9 @@ blood check && blood lint && blood test --release
 PYTHON=path/to/venv/bin/python tests/run.sh build/mvub.so --near
 ```
 
-- `tests/compare.py` runs both plugins side by side, about 2800 cases in each of ten formats, and compares every pixel,
-  property and error message. It needs Python with VapourSynth, numpy and the original (`pip install vapoursynth-mvutensils`).
+- `tests/compare.py` runs both plugins side by side, about 2900 cases in each of ten formats, and compares every pixel,
+  property and error message. It needs Python with VapourSynth, numpy and version 12 of the original. PyPI does not have that
+  yet: `pip install git+https://github.com/myrsloik/mvutensils@09c4fb0` builds it, with Clang or GCC and FFTW.
   `--near` allows other vectors where the usual search has shortcuts, and nowhere else. The original then measures them: it must
   come to the same SADs, and these must not be much higher than those of its own vectors. On the pictures of extreme contrast
   only the first is asked for.
@@ -175,6 +169,8 @@ PYTHON=path/to/venv/bin/python tests/run.sh build/mvub.so --near
   this takes too long.
 
 ## Speed
+
+All figures are from version 11 of the original and of the port.
 
 Frames per second, original / port, 1920x1080, `blksize=16`, `overlap=8` unless stated, on a synthetic picture:
 

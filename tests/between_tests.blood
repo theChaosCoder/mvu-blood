@@ -162,18 +162,18 @@ fn plain_cover(f: mvu.field.Field, norm: f32, part: i32) -> Vec<f32> {
     out
 }
 fn darkness(d: i32, units: i32, norm: f32) -> f32 { std.f32.trunc(std.f32.min(255.0 * d.to_f32() * (80.0 * norm / units.to_f32()), 255.0)) }
-/// Whether blocks `i` and `i + 1` cover block `k`: backward vectors those before them, forward ones fewer the larger `d` is.
+/// Whether blocks `i` and `i + 1` cover block `k`: backward vectors those before the second, forward ones those behind the first.
 fn within_reach(backward: bool, i: i32, d: i32, part: i32, units: i32, k: i32) -> bool {
-    let far = i + 1 - d * (part * 16 / units) / 4096
-    d > 0 && (if backward { k >= far && k <= i + 1 } else { k >= i && k <= far })
+    let far = d * (part * 16 / units) / 4096
+    d > 0 && (if backward { k >= i + 1 - far && k <= i + 1 } else { k >= i && k <= i + far })
 }
 
 /// One sample of a picture between the frames `a` and `b`, all in one. `ways` are the vectors as `draw` has them in its layers,
 /// `covers` how much the first two of them cover each block.
 fn plain_picture(ways: [mvu.field.Field], covers: [Vec<f32>; 2], ratio: (i32, i32), a: mvu.pyramid.Plane, b: mvu.pyramid.Plane, time: i32, x: i32, y: i32) -> f64 needs { std.Unsafe } {
     let z = a.bytes.to_u64()
-    let fore = mvu.flow.Way { layer: 0, part: time, half: 0 }
-    let back = mvu.flow.Way { layer: 0, part: 256 - time, half: 0 }
+    let fore = mvu.flow.Way { layer: 0, part: time }
+    let back = mvu.flow.Way { layer: 0, part: 256 - time }
     let axes = ways[0].layout.axes(ratio)
     let mf = std.f64.floor(plain_value(covers[0], axes.0, axes.1, x, y, 0.5).to_f64())
     let mb = std.f64.floor(plain_value(covers[1], axes.0, axes.1, x, y, 0.5).to_f64())
@@ -274,6 +274,23 @@ test "how much two vectors cover each other grows with `ml` and distance as whol
                 before = got[1]
             }
         }
+    }
+}
+
+test "forward vectors cover what backward ones do, seen in a mirror" {
+    let d = Dice { state: 1 }
+    for _ in 0u64..2000u64 {
+        let l = d.scene((1, 1))
+        l.geo.w = l.nx * l.step_x() + l.grid.ox
+        l.geo.h = l.ny * l.step_y() + l.grid.oy
+        let mv: Vec<mvu.field.Mv> = []
+        for _ in 0..l.blocks() { mv.push(mvu.field.Mv { x: d.below(400).to_i32() - 200, y: d.below(400).to_i32() - 200 }) }
+        let back: Vec<mvu.field.Mv> = []
+        for i in 0..mv.len() { back.push(mvu.field.Mv { x: -mv[mv.len() - 1 - i].x, y: -mv[mv.len() - 1 - i].y }) }
+        let part = d.below(257).to_i32()
+        let one = mvu.between.covered(field(l, move mv), 0.01, part)
+        let other = mvu.between.covered(field(mvu.field.Layout { delta: -1, ..l }, move back), 0.01, part)
+        for i in 0..one.len() { assert one[i] == other[one.len() - 1 - i] }
     }
 }
 

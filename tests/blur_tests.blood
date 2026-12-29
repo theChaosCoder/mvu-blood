@@ -11,7 +11,7 @@ fn plain_smear(p: mvu.pyramid.Plane, x: i32, y: i32, vectors: [[i64; 2]; 2], par
     let n = 1i64
     for v in vectors {
         let samples = std.num.max(std.i64.abs(v[0]), std.i64.abs(v[1])) * part / (256 * prec)
-        for k in 1..=samples { sum += get(z, p.at + plain_place(p, own.0 + floored(k * (v[0] * part / samples), 256), own.1 + floored(k * (v[1] * part / samples), 256)).to_u64(), 0) }
+        for k in 1..=samples { sum += get(z, p.at + plain_place(p, own.0 + plain_share(k * (v[0] * part / samples)), own.1 + plain_share(k * (v[1] * part / samples))).to_u64(), 0) }
         n += samples
     }
     if z == 4 { (sum / n.to_f64()).to_f32().to_f64() } else { (sum.to_i64() / n).to_f64() }
@@ -127,7 +127,7 @@ test "eight pixels go the steps that divisions give, and never farther than thei
                             assert one.x == v.0 * part / n && one.y == v.1 * part / n
                             assert std.simd.i32x8.lane(got.x, k) == one.x && std.simd.i32x8.lane(got.y, k) == one.y
                             // The last sample is the farthest one.
-                            assert between_0_and(n * one.x >> 8, v.0) && between_0_and(n * one.y >> 8, v.1)
+                            assert between_0_and(mvu.flow.nearest(n * one.x), v.0) && between_0_and(mvu.flow.nearest(n * one.y), v.1)
                         }
                     }
                 }

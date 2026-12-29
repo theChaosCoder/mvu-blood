@@ -47,26 +47,34 @@ test "the new clip ends with the last frame that begins before the old one does"
         let most = 1u64 << (1 + d.below(20))
         let p = mvu.flowfps.Pace { num: 1 + d.below(most).to_i64(), den: 1 + d.below(most).to_i64() }
         let old = 1 + d.below(1u64 << (1 + d.below(20)))
-        let n = p.frames(old.to_i32()) catch { mvu.vs.Bad { why: _why } => return false }
-        if old.to_i64() * p.den / p.num > 2147483647 { return true }
-        n.to_i64() * p.num <= old.to_i64() * p.den && (n.to_i64() + 1) * p.num > old.to_i64() * p.den && (n == 0 || p.at(n - 1).0.to_i64() < old.to_i64())
+        let whole = old.to_i64() * p.den
+        let n = p.frames(old.to_i32()) catch { mvu.vs.Bad { why } => return if why.contains("no frames") { p.num > whole } else { why.contains("too many frames") && whole / p.num > 2147483647 } }
+        n.to_i64() * p.num <= whole && (n.to_i64() + 1) * p.num > whole && n > 0 && p.at(n - 1).0.to_i64() < old.to_i64()
     }
 }
 
-test "rates whose numbers would not fit are refused, those that shorten to small ones are not" {
+test "rates whose numbers do not fit are refused, and lengths that no clip can have" {
     let big = 1i64 << 40
-    assert refused_pace((big, 1), (1, big))
-    assert refused_pace((1, big), (big, 1))
+    let large = "num or den is too large in combination with the input clip's framerate"
+    assert pace_fault((big, 1), (1, big)) == large && pace_fault((1, big), (big, 1)) == large
+    // Even where one that fits would be left of them in the end.
+    assert pace_fault((big, 1), (big, 1 << 23)) == large
+    assert pace_fault((big, 3), (big, 7)) == ""
     let p = mvu.flowfps.pace_of((big, 3), (big, 7)) catch { mvu.vs.Bad { why: _why } => mvu.flowfps.Pace { num: 0, den: 0 } }
     assert p.num == 7 && p.den == 3
-    assert !refused_frames(mvu.flowfps.Pace { num: 1, den: 1 << 32 }, 2147483647)
-    assert refused_frames(mvu.flowfps.Pace { num: 1, den: (1 << 32) + 3 }, 2147483647)
+    let most = std.i32.MAX
+    assert frames_fault(1, 1, most) == "" && frames_fault(2, 1, 2) == ""
+    assert frames_fault(3, 1, 2) == "the output would have no frames at this framerate"
+    assert frames_fault(1, 2, most) == "the output would have too many frames at this framerate"
+    assert frames_fault(1, 1 << 32, most) == "the output would have too many frames at this framerate"
+    assert frames_fault(1, (1 << 32) + 3, most) == large
 }
-fn refused_pace(old: (i64, i64), new: (i64, i64)) -> bool {
-    let _ = mvu.flowfps.pace_of(old, new) catch { mvu.vs.Bad { why: _why } => return true }
-    false
+/// Why a change of rate, or the length of a clip at another rate, is refused; empty if it is not.
+fn pace_fault(old: (i64, i64), new: (i64, i64)) -> str {
+    let _ = mvu.flowfps.pace_of(old, new) catch { mvu.vs.Bad { why } => return why }
+    ""
 }
-fn refused_frames(p: mvu.flowfps.Pace, n: i32) -> bool {
-    let _ = p.frames(n) catch { mvu.vs.Bad { why: _why } => return true }
-    false
+fn frames_fault(num: i64, den: i64, n: i32) -> str {
+    let _ = mvu.flowfps.Pace { num, den }.frames(n) catch { mvu.vs.Bad { why } => return why }
+    ""
 }
