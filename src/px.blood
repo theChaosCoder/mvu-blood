@@ -440,6 +440,11 @@ pub fn gather32(a: u64, pitch: u64, row: u64, rows: u64) -> [u8; 32] needs { std
 pub fn gather(a: u64, pitch: u64, row: u64, rows: u64) -> [u8; 32] needs { std.Unsafe } {
     if row >= 32 { return rd<[u8; 32]>(a) }
     let o = [0u8; 32]
+    if row == 16 && arm() {
+        // In halves of these the compiler would take them apart on ARM.
+        for i in 0..rows { std.simd.u8x16.store(std.simd.u8x16.from_array(rd<[u8; 16]>(a + i * pitch)), mut o, 16 * i) }
+        return o
+    }
     match row {
         2 => {
             let v = [0i16; 16]
