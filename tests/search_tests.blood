@@ -136,11 +136,10 @@ fn any_number(mut t: std.Tape, bits: u64) -> i64 {
     (if t.pick(4) == 3 { most } else { t.uint_span(0, most) }).to_i64()
 }
 fn any_signed(mut t: std.Tape, bits: u64) -> i64 { if t.pick(2) == 0 { any_number(mut t, bits) } else { -any_number(mut t, bits) } }
-/// An argument that is a SAD, scaled as the filters do it.
-fn any_sad(mut t: std.Tape, l: mvu.field.Layout) -> i64 {
-    let x = if t.pick(4) == 0 { any_signed(mut t, 31) } else { any_number(mut t, 31) }
-    mvu.analyse.to_depth(x, l.geo.bits) * (l.grid.bx * l.grid.by).to_i64() / 64
-}
+/// A SAD given as an argument, on the scale of the filters.
+fn scaled(x: i64, l: mvu.field.Layout) -> i64 { mvu.analyse.to_depth(x, l.geo.bits) * (l.grid.bx * l.grid.by).to_i64() / 64 }
+/// One that may be negative.
+fn any_sad(mut t: std.Tape, l: mvu.field.Layout) -> i64 { scaled(if t.pick(4) == 0 { any_signed(mut t, 31) } else { any_number(mut t, 31) }, l) }
 
 fn any_kind(mut t: std.Tape) -> mvu.search.Kind {
     [mvu.search.Kind.Hex2, mvu.search.Kind.Logarithmic, mvu.search.Kind.Exhaustive, mvu.search.Kind.UnevenMultiHexagon, mvu.search.Kind.Horizontal, mvu.search.Kind.Vertical][t.pick(6)]
@@ -174,7 +173,7 @@ fn any_rules(mut t: std.Tape, l: mvu.field.Layout) -> mvu.search.Rules {
         param: any_param(mut t, mvu.search.Kind.Exhaustive, most)
         pelsearch: any_param(mut t, kind, most)
         lambda: any_lambda(mut t, l)
-        lsad: any_sad(mut t, l)
+        lsad: scaled(any_number(mut t, 31), l)
         pnew: any_penalty(mut t)
         pzero: any_penalty(mut t)
         pglobal: any_penalty(mut t)
@@ -185,7 +184,6 @@ fn any_rules(mut t: std.Tape, l: mvu.field.Layout) -> mvu.search.Rules {
         meander: t.pick(3) > 0
         trymany: t.pick(3).to_i32()
         satd
-        depth: mvu.analyse.depth(l.geo.bits).to_i64()
     }
 }
 
@@ -273,12 +271,6 @@ test "recalculating vectors finds what a plain search does" {
         verify.property(.{ name: "redo", trials: 800 }) { mut t =>
             let l = any_layout(mut t, any_bits(mut t))
             l.geo.levels = 1
-            // A picture no larger than the overlap has no blocks.
-            match t.pick(40) {
-                0 => l.nx = 0
-                1 => l.ny = 0
-                _ => {}
-            }
             // Vectors of any grid and pel will do, even of a picture of another size.
             let from = any_layout(mut t, l.geo.bits)
             let old = field(from, any_vectors(mut t, from.blocks()))

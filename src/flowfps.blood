@@ -19,7 +19,7 @@ pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails 
     let num = m.args.long("num") ?? 25
     let den = m.args.long("den") ?? 1
     mvu.filter.check(num >= 0 && den >= 0, "num and den must not be negative")?
-    // Twice the old rate if there is no new one.
+    // Twice the old rate if there is no new one. Only that product the original does not check.
     let rate = if num != 0 && den != 0 { lowest(num, den) } else { lowest(times(old.0, 2)?, old.1) }
     let pace = pace_of(old, rate)?
     vi.fps_num = rate.0
@@ -35,13 +35,16 @@ struct Pace {
     den: i64
 }
 fn pace_of(old: (i64, i64), new: (i64, i64)) -> Pace fails { mvu.vs.Bad } {
-    // Shortened crosswise before they are multiplied, the numbers stay as small as they can be.
-    let a = lowest(old.0, new.0)
-    let b = lowest(new.1, old.1)
-    Pace { num: times(a.0, b.0)?, den: times(a.1, b.1)? }
+    let (num, den) = lowest(times(old.0, new.1)?, times(old.1, new.0)?)
+    Pace { num, den }
 }
-/// How many new frames there are for `n` old ones. As in the original the number is cut to 32 bits.
-fn Pace.frames(p: Pace, n: i32) -> i32 fails { mvu.vs.Bad } { (times(n.to_i64(), p.den)? / p.num).to_i32() }
+/// How many new frames there are for `n` old ones.
+fn Pace.frames(p: Pace, n: i32) -> i32 fails { mvu.vs.Bad } {
+    let frames = times(n.to_i64(), p.den)? / p.num
+    mvu.filter.check(frames > 0, "the output would have no frames at this framerate")?
+    mvu.filter.check(frames <= std.i32.MAX.to_i64(), "the output would have too many frames at this framerate")?
+    frames.to_i32()
+}
 /// The old frame that new frame `n` follows, and how far it is from that one to the next, in 256ths.
 fn Pace.at(p: Pace, n: i32) -> (i32, i32)
     ensures { r => r.0 >= 0 && r.1 >= 0 && r.1 <= 256 }
@@ -62,8 +65,8 @@ fn lowest(num: i64, den: i64) -> (i64, i64) {
     }
     (num / a, den / a)
 }
-/// A product of two such numbers. Where it passes 64 bits, the original goes on with what is left of it, or crashes.
-fn times(a: i64, b: i64) -> i64 fails { mvu.vs.Bad } { std.i64.checked_mul(a, b) catch { std.Overflow {} => fail mvu.vs.Bad { why: "the numbers of the frame rates are too large" } } }
+/// A product of two such numbers.
+fn times(a: i64, b: i64) -> i64 fails { mvu.vs.Bad } { std.i64.checked_mul(a, b) catch { std.Overflow {} => fail mvu.vs.Bad { why: "num or den is too large in combination with the input clip's framerate" } } }
 
 pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let v = c.vs

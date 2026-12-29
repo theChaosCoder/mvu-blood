@@ -268,6 +268,7 @@ test "vectors lead where plain divisions say" {
                 for (x, y) in [(0i32, 0i32), (2, 4), (6, 2), (64, 32)] {
                     for vx in -70i32..=70i32 {
                         for vy in -70i32..=70i32 {
+                            assert v.compared(x, y, vx, vy) == plain_target(p, first, (x * pel / r.0 + vx / r.0).to_i64(), (y * pel / r.1 + vy / r.1).to_i64())
                             assert v.target(x, y, vx, vy) == plain_target(p, first, floored((x * pel + vx).to_i64(), r.0.to_i64()), floored((y * pel + vy).to_i64(), r.1.to_i64()))
                             assert p.reach(first + x.to_u64(), mvu.pyramid.log2(pel), vx, vy) == plain_target(p, first + x.to_u64(), vx.to_i64(), vy.to_i64())
                         }
@@ -287,14 +288,35 @@ fn plain_target(p: mvu.pyramid.Plane, from: u64, x: i64, y: i64) -> u64 {
 
 test "a level has half the size of the one below, and needs no more than its padding" {
     for ratio in [1i32, 2] {
-        for pad in 0i32..6i32 {
-            for size in 0i32..5000i32 {
+        for pad in 1i32..6i32 {
+            for size in 1i32..5000i32 {
                 let half = mvu.pyramid.halved(size, ratio, pad)
-                assert half % ratio == 0
-                let past = 2 * (half / ratio) - size / ratio
-                assert past == 0 || past == (if pad >= ratio { 1 } else { -1 })
+                // In units of the subsampling, if the padding holds one and the plane, too.
+                let unit = if pad >= ratio && size >= ratio { ratio } else { 1 }
+                assert half > 0 && half % unit == 0
+                let past = 2 * (half / unit) - size / unit
+                assert past == 0 || past == 1
                 // `reduce` reads this far.
                 assert 2 * half <= size + pad
+            }
+        }
+    }
+}
+test "chroma has room on every level for wherever the vectors of luma lead" {
+    for ratio in [1i32, 2] {
+        let log = mvu.pyramid.log2(ratio)
+        for share in 1i32..=20i32 {
+            // Pictures of an odd size, too, which only a clip made up by hand can have.
+            for size in ratio..3000i32 {
+                let luma = size
+                let chroma = size / ratio
+                for level in 0i32..12i32 {
+                    // No block reaches farther than this, as its place is counted on level 0.
+                    assert size >> level <= luma
+                    assert mvu.search.roomy(chroma + share, luma + (share * ratio >> level), size >> level, log)
+                    luma = mvu.pyramid.halved(luma, ratio, share * ratio)
+                    chroma = mvu.pyramid.halved(chroma, ratio, share)
+                }
             }
         }
     }
@@ -329,10 +351,8 @@ fn Dice.pyramid<T: mvu.px.Px + std.Copy>(mut d: Dice, g: mvu.pyramid.Geometry, g
                         mvu.supers.split<T>(p, d.block(z, pitch, (w * p.pel).to_u64(), (h * p.pel).to_u64(), how), pitch * z, w, h)
                     }
                 } else {
-                    if p.w > 0 && p.h > 0 {
-                        mvu.supers.reduce<T>(p, below, d.below(3).to_i32(), z == 1, rows)
-                        mvu.supers.extend<T>(p, 0, p.w, p.h)
-                    }
+                    mvu.supers.reduce<T>(p, below, d.below(3).to_i32(), z == 1, rows)
+                    mvu.supers.extend<T>(p, 0, p.w, p.h)
                 }
             }
             out.planes.push(p)
@@ -369,9 +389,6 @@ fn searched<T: mvu.px.Px + std.Copy>(mut d: Dice, bits: i32) -> bool needs { std
     let g = mvu.pyramid.Geometry {
         real_w: real.0 * r.0
         real_h: real.1 * r.1
-        // With one pixel of padding in subsampled planes (`pad` = 2) coarse chroma levels are rounded down where luma is
-        // rounded up, as in the original, with which super clips are exchangeable. Then vectors may lead past chroma, and
-        // tiny planes shrink to nothing, where no block lies.
         hpad: r.0 * (1 + d.spare())
         vpad: r.1 * (1 + d.spare())
         pel: [1i32, 2, 4][d.below(3)]
@@ -405,13 +422,14 @@ fn searched<T: mvu.px.Px + std.Copy>(mut d: Dice, bits: i32) -> bool needs { std
         meander: d.below(2) == 0
         trymany: d.below(3).to_i32()
         satd: grid.by != 2 && d.below(2) == 0
-        depth: std.num.min(16i32, bits).to_i64()
     }
     let found = field(l, mvu.search.run<T>(cur, other, l, rules))
     if !passes(found) { return false }
     // The same frames searched again with other blocks, where those fit.
     let again = d.grid(r)
     let m = mvu.field.lay_out(g, again, d.below(4) > 0, 1) catch { mvu.vs.Bad { why: _ } => return true }
+    // The filter refuses those that are larger than the picture.
+    if m.blocks() == 0 { return true }
     let more = mvu.search.Again { kind, param: rules.param, lambda: rules.lambda, pnew: rules.pnew, limit: rules.badsad, smooth: d.below(2) == 0, satd: again.by != 2 && rules.satd }
     passes(field(m, mvu.search.redo<T>(cur, other, found, m, more)))
 }

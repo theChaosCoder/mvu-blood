@@ -1,6 +1,7 @@
 /// `VectorLengthMask`, `SADMask` and `OcclusionMask`: a property of every block as brightness, scaled up to the frame.
 namespace mvu.mask
 
+pub const LENGTH_ARGS: str = "vectors:vnode;ml:float:opt;gamma:float:opt;scval:float:opt;thscd1:int:opt;thscd2:float:opt;prefix:data:opt;"
 pub const ARGS: str = "vectors:vnode;ml:float:opt;gamma:float:opt;time:float:opt;scval:float:opt;thscd1:int:opt;thscd2:float:opt;prefix:data:opt;"
 
 /// How a property of a block turns into brightness.
@@ -29,7 +30,8 @@ struct Spec {
 pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
     let gamma = m.args.float_at("gamma", 0) ?? 1.0
     mvu.filter.check(std.f32.is_finite(gamma) && gamma >= 0.0, "gamma must be a finite non-negative value")?
-    let norm = m.norm()?
+    // Even with less than that all but 0 is as bright as can be. Then 1 / `ml` might be infinite, and 0 times that is no number.
+    let norm = 1.0 / std.num.max(m.ml()?, 1e-10f32)
     let part = m.part("time", "0.0 and 100.0")?
     let vectors = m.node("vectors")?
     let layout = mvu.field.describe(m.vs, vectors, m.prefix)?.layout
@@ -52,11 +54,11 @@ pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails 
     m.finish<Spec>(Spec { vectors, vi, layout, cut, shade, part, blank }, vi)
 }
 
-/// The `ml` argument, as 1 / `ml`.
-pub fn mvu.filter.Making.norm(m: mvu.filter.Making) -> f32 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+/// The `ml` argument.
+pub fn mvu.filter.Making.ml(m: mvu.filter.Making) -> f32 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let ml = m.args.float_at("ml", 0) ?? 100.0
     mvu.filter.check(std.f32.is_finite(ml) && ml > 0.0, "ml must be a finite value greater than 0")?
-    1.0 / ml
+    ml
 }
 
 pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
@@ -83,7 +85,7 @@ pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad 
     dst
 }
 
-/// A brightness as the format can hold it. With a tiny `ml` a vector of length 0 has none; integers take 0 for it.
+/// A brightness as the format can hold it.
 fn Shade.held(s: Shade, x: f64) -> f32 {
     let y = if x > s.max { s.max } else { x }
     if s.whole { y.to_i32().to_f32() } else { y.to_f32() }
@@ -144,11 +146,11 @@ fn Shade.cover(s: Shade, l: mvu.field.Layout, part: i32, way: i32, i: i32, n: i3
     if way <= 0 { return }
     let units = step * l.geo.pel
     let norm = 80.0 * s.norm / units.to_f32()
-    let far = i + 1 - way * (part * 16 / units) / 4096
-    // As in the original, a forward vector covers nothing once it is long.
+    let far = way * (part * 16 / units) / 4096
+    // Backward vectors cover what lies before the two, forward ones what lies behind.
     let backward = l.delta > 0
-    let from = if backward { std.num.max(0i32, far) } else { i }
-    let to = if backward { i + 1 } else { std.num.min(far, n - 1) }
+    let from = if backward { std.num.max(0i32, i + 1 - far) } else { i }
+    let to = if backward { i + 1 } else { std.num.min(i + far, n - 1) }
     let x = if s.gamma == 1.0 { (s.max.to_f32() * way.to_f32() * norm).to_f64() } else { (s.max * std.f64.pow((way.to_f32() * norm).to_f64(), s.gamma.to_f64())).to_f32().to_f64() }
     let shade = s.held(x)
     for k in from..to + 1 {

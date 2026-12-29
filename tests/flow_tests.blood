@@ -102,18 +102,21 @@ test "every share of every vector is what a division gives" {
         let d = Dice { state: 1 }
         defer d.release()
         let r = d.row(0, 65536, 2) { _k, x => x.to_f32() }
-        for half in [0i32, 128] {
-            for part in 0i32..=256i32 {
-                let way = mvu.flow.Way { layer: 0, part, half }
-                let wrong = 0i32
-                for run in 0u64..8192u64 {
-                    let got = std.simd.i32x8.to_array(way.go(r, 0, 8 * run))
-                    for i in 0u64..8u64 { wrong = wrong | (got[i] ^ floored((8 * run + i).to_i64() * part.to_i64() - 32768 * part.to_i64() + half.to_i64(), 256).to_i32()) }
-                }
-                assert wrong == 0
+        for part in 0i32..=256i32 {
+            let way = mvu.flow.Way { layer: 0, part }
+            let wrong = 0i32
+            for run in 0u64..8192u64 {
+                let got = std.simd.i32x8.to_array(way.go(r, 0, 8 * run))
+                for i in 0u64..8u64 { wrong = wrong | (got[i] ^ plain_share(((8 * run + i).to_i64() - 32768) * part.to_i64()).to_i32()) }
             }
+            assert wrong == 0
         }
     } }
+}
+/// 256ths of a step as whole steps: the nearest, of two the one closer to zero.
+fn plain_share(x: i64) -> i64 { (if x < 0 { x - 127 } else { x + 127 }) / 256 }
+test "the shares of a vector and of its opposite are opposites" {
+    for x in 0i32..=32768 * 256 { assert mvu.flow.nearest(-x) == -mvu.flow.nearest(x) }
 }
 
 test "vectors are held to 16 bits, and shortened for chroma towards zero" {
@@ -153,7 +156,7 @@ test "every position leads to the byte that divisions give" {
                         defer d.release()
                         // The first 60 pixels of a row, each with a vector that leads to one of the places from `from` on.
                         let r = d.row(20, 60, 2) { k, x => if k == 0 { 32768.0 + ((std.num.min(from + x.to_i32() / pel, 1959) - 30 - x.to_i32()) * pel + x.to_i32() % pel).to_f32() } else { 32768.0 + (y - 30 * pel).to_f32() } }
-                        let seen = mvu.flow.places(p, r, mvu.flow.Way { layer: 0, part: 256, half: 0 }, mvu.pyramid.log2(pel))
+                        let seen = mvu.flow.places(p, r, mvu.flow.Way { layer: 0, part: 256 }, mvu.pyramid.log2(pel))
                         let right = 0i32
                         for x in 0i32..60i32 {
                             let to = std.num.min(from + x / pel, 1959) * pel + x % pel
@@ -242,7 +245,7 @@ fn Dense.at(d: Dense, x: i32, y: i32) -> [i64; 2] { [plain_value(d.vx, d.across,
 fn plain_fetch(f: mvu.field.Field, ratio: (i32, i32), p: mvu.pyramid.Plane, way: mvu.flow.Way, x: i32, y: i32) -> f64 needs { std.Unsafe } {
     let goes = dense(f, ratio).at(x, y)
     let to = [(x + p.hpad).to_i64(), (y + p.vpad).to_i64()]
-    for i in 0u64..2u64 { to[i] = to[i] * p.pel.to_i64() + floored(goes[i] * way.part.to_i64() + way.half.to_i64(), 256) }
+    for i in 0u64..2u64 { to[i] = to[i] * p.pel.to_i64() + plain_share(goes[i] * way.part.to_i64()) }
     get(p.bytes.to_u64(), p.at + plain_place(p, to[0], to[1]).to_u64(), 0)
 }
 
@@ -256,7 +259,7 @@ test "every pixel comes from where its vector leads, and nothing is read outside
             let z = [1u64, 2, 4][d.below(3)]
             let f = d.vectors(l, t.pick(3))
             let part = [256i32, 0, d.below(257).to_i32()][d.below(3)]
-            let way = mvu.flow.Way { layer: 2, part, half: [0i32, 128][d.below(2)] }
+            let way = mvu.flow.Way { layer: 2, part }
             let layers = mvu.flow.Layers.new(l)
             // Others before and behind them, not to be mistaken for them
             layers.add_vectors(d.vectors(l, 0))
@@ -265,7 +268,7 @@ test "every pixel comes from where its vector leads, and nothing is read outside
             let planes = [d.pictured(l, (1, 1), z), d.pictured(l, ratio, z), d.pictured(l, ratio, z)]
             let format = mvu.vs.Format { family: mvu.vs.YUV, sample: 0, bits: 8, bytes: 1, ssw: mvu.pyramid.log2(ratio.0), ssh: mvu.pyramid.log2(ratio.1), planes: if d.below(4) == 0 { 1 } else { 3 } }
             let done = [0i32; 3]
-            let good = l.covers(ratio)
+            let good = l.sane()
             layers.each_row(mvu.vs.Info { format, fps_num: 1, fps_den: 1, width: l.geo.real_w, height: l.geo.real_h, frames: 1 }) { p, r =>
                 let to = d.room(r.w * z)
                 let scale = if p == 0 { (1i32, 1i32) } else { ratio }
@@ -327,7 +330,7 @@ test "rows whose vector changes at any pixel, between vectors up to the corners 
             // Behind its last pixel the row leads out of the plane.
             let r = d.row(y, n.to_u64(), 2) { k, x => if x >= n.to_u64() { 0.0 } else { 32768.0 + (if k == 0 { ways[x].0 } else { ways[x].1 }).to_f32() } }
             let to = d.room(n.to_u64() * z)
-            mvu.flow.fetch(z, p, r, mvu.flow.Way { layer: 0, part: 256, half: 0 }, to)
+            mvu.flow.fetch(z, p, r, mvu.flow.Way { layer: 0, part: 256 }, to)
             let good = true
             for x in 0..n {
                 let (vx, vy) = ways[x.to_u64()]
@@ -346,7 +349,7 @@ test "planes that take more than 32 bits to address are fetched from, too" {
         let layers = mvu.flow.Layers.new(v.0)
         layers.add_vectors(f)
         for part in [256i32, 77] {
-            let way = mvu.flow.Way { layer: 0, part, half: 128 }
+            let way = mvu.flow.Way { layer: 0, part }
             layers.each_row(v.0.gray()) { _p, r =>
                 let to = d.room(64)
                 mvu.flow.fetch(2, v.1, r, way, to)
@@ -393,16 +396,17 @@ test "a pixel never moves farther than the blocks around it" {
     } }
 }
 
-test "the blocks of every clip that Analyse can make cover the picture" {
+test "the blocks that Analyse lays out are those of a valid clip, unless the picture is no larger than their overlap" {
     for size in SIZES {
         for ox in 0..=size.0 / 2 {
             for w in 1i32..700i32 {
                 let g = mvu.pyramid.Geometry { w: 4096, h: 4096, real_w: w, real_h: 700 - w, hpad: 16, vpad: 16, pel: 1, levels: 1, chroma: 0, xr: 1, yr: 1, bits: 8 }
-                let l = mvu.field.lay_out(g, mvu.pyramid.Grid { bx: size.0, by: size.1, ox, oy: std.num.min(ox, size.1 / 2) }, false, 1) catch { mvu.vs.Bad { why } => {
+                let oy = std.num.min(ox, size.1 / 2)
+                let l = mvu.field.lay_out(g, mvu.pyramid.Grid { bx: size.0, by: size.1, ox, oy }, false, 1) catch { mvu.vs.Bad { why } => {
                     assert why == ""
                     return
                 } }
-                assert l.covers((2, 2))
+                assert l.sane() == (w > ox && 700 - w > oy)
             }
         }
     }
@@ -425,7 +429,7 @@ test "positions outside of the plane run into a contract before anything is read
         defer d.release()
         let p = d.pictured(l, (1, 1), 1)
         let to = d.room(9)
-        let way = mvu.flow.Way { layer: 0, part: 256, half: 0 }
+        let way = mvu.flow.Way { layer: 0, part: 256 }
         // Rows of one pixel, and of nine that are taken eight at a time
         for w in [1i32, 9] {
             // The last vectors that stay inside, and the first that don't

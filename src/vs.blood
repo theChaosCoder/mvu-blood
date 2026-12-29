@@ -155,7 +155,8 @@ pub struct Map {
 }
 
 pub fn Map.count(m: Map, key: str) -> i32 needs { Sys } { Host.i_ps(slot(m.vs.api, 56), m.at, "$key\0") }
-pub fn Map.delete(m: Map, key: str) needs { Sys } { let _ = Host.i_ps(slot(m.vs.api, 55), m.at, "$key\0") }
+/// Tells whether there was such a key.
+pub fn Map.delete(m: Map, key: str) -> bool needs { Sys } { Host.i_ps(slot(m.vs.api, 55), m.at, "$key\0") != 0 }
 pub fn Map.set_error(m: Map, msg: str) needs { Sys } { Host.v_ps(slot(m.vs.api, 51), m.at, "$msg\0") }
 
 /// Puts `before` in front of the error in a map; false if there is none.
@@ -231,7 +232,7 @@ pub fn Map.under(m: Map, prefix: str) -> Keys { Keys { map: m, prefix: prefix.cl
 pub fn Keys.set_int(k: Keys, key: str, x: i64) needs { Sys } { k.map.set_int("${k.prefix}$key", x) }
 pub fn Keys.int(k: Keys, key: str) -> i32 needs { Sys } { k.map.int("${k.prefix}$key", 0) }
 pub fn Keys.count(k: Keys, key: str) -> i32 needs { Sys } { k.map.count("${k.prefix}$key") }
-pub fn Keys.delete(k: Keys, key: str) needs { Sys } { k.map.delete("${k.prefix}$key") }
+pub fn Keys.delete(k: Keys, key: str) -> bool needs { Sys } { k.map.delete("${k.prefix}$key") }
 pub fn Keys.frame_at(k: Keys, key: str, i: i32) -> u64 needs { Sys } { k.map.frame_at("${k.prefix}$key", i) }
 pub fn Keys.give_frame(k: Keys, key: str, f: u64, mode: i32) needs { Sys } { k.map.give_frame("${k.prefix}$key", f, mode) }
 pub fn Keys.longs(k: Keys, key: str) -> u64 needs { Sys } { k.map.longs("${k.prefix}$key") }

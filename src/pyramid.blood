@@ -43,6 +43,7 @@ pub fn Geometry.ratio(g: Geometry, plane: i32) -> (i32, i32) { if plane == 0 { (
 /// Whether loaded values can describe a picture at all.
 pub fn Geometry.sane(g: Geometry) -> bool {
     g.xr >= 1 && g.xr <= 2 && g.yr >= 1 && g.yr <= 2 && g.real_w >= 1 && g.real_w <= g.w && g.real_h >= 1 && g.real_h <= g.h
+        && g.w >= g.xr && g.h >= g.yr
         && g.hpad >= 0 && g.vpad >= 0 && g.levels >= 1 && (g.pel == 1 || g.pel == 2 || g.pel == 4)
         && g.bits >= 8 && (g.bits <= 16 || g.bits == 32)
 }
@@ -105,14 +106,12 @@ pub fn block_span(size: i32, blk: i32, overlap: i32) -> i32
     if whole < size { whole + step } else { size }
 }
 
-/// A plane dimension one level further up. Twice as much lies in the plane below, padding included.
+/// A plane dimension one level further up. Twice as much lies in the plane below, padding included. Where there is only one
+/// pixel of that, a multiple of the subsampling would take too much.
 pub fn halved(size: i32, ratio: i32, pad: i32) -> i32
-    requires size >= 0 && (ratio == 1 || ratio == 2) && pad >= 0
-    ensures { r => r >= 0 && r - pad <= size - r }
-{
-    let units = size / ratio
-    (if pad >= ratio { (units + 1) / 2 } else { units / 2 }) * ratio
-}
+    requires size > 0 && (ratio == 1 || ratio == 2) && pad > 0
+    ensures { r => r > 0 && r - pad <= size - r }
+{ if pad >= ratio { std.num.max((size / ratio + 1) / 2 * ratio, 1i32) } else { (size + 1) / 2 } }
 
 /// One plane of one level. Sizes are in pixels, `pitch` and `sub` in bytes.
 @derive(Copy)
@@ -158,7 +157,15 @@ pub struct View {
 pub fn Plane.view_from(p: Plane, ratio: (i32, i32)) -> View
     requires p.at != 0
 { View { plane: p, first: p.inner(), log: log2(p.pel), across: log2(ratio.0), down: log2(ratio.1) } }
-/// The pixel that vector `vx`, `vy` leads to from luma pixel `x`, `y`. Chroma positions are rounded down.
+/// A vector of luma in chroma, rounded toward zero. `log` is the logarithm of the subsampling.
+@inline(always) @overflow(wrap)
+pub fn shrunk(v: i32, log: i32) -> i32 { (v + (if v < 0 { (1i32 << log) - 1 } else { 0 })) >> log }
+/// The pixel that vector `vx`, `vy` leads to from luma pixel `x`, `y`: in chroma the one that the search compared.
+@inline(always) @overflow(wrap)
+pub fn View.compared(v: View, x: i32, y: i32, vx: i32, vy: i32) -> u64 {
+    v.plane.reach(v.first, v.log, ((x << v.log) >> v.across) + shrunk(vx, v.across), ((y << v.log) >> v.down) + shrunk(vy, v.down))
+}
+/// The same, but with chroma positions rounded down.
 @inline(always) @overflow(wrap)
 pub fn View.target(v: View, x: i32, y: i32, vx: i32, vy: i32) -> u64 { v.plane.reach(v.first, v.log, ((x << v.log) + vx) >> v.across, ((y << v.log) + vy) >> v.down) }
 
@@ -201,8 +208,7 @@ pub fn load(v: mvu.vs.Vs, frame: u64, prefix: str, levels: i32) -> Pyramid needs
     p.geo.each { key, mut x => x = keys.int(key) }
     p.grid.each { key, mut x => x = keys.int(key) }
     let g = p.geo
-    // `Super` always pads. Without that a block as large as the picture would have no vector at all, not even a wrong one that
-    // stays within the plane.
+    // Without padding a block as large as the picture would have no vector at all, not even a wrong one that stays within the plane.
     mvu.filter.check(g.sane() && g.hpad > 0 && g.vpad > 0 && (g.chroma == 0 || (g.hpad % g.xr == 0 && g.vpad % g.yr == 0)), "Invalid super frame metadata")?
     p.geo.chroma = if g.chroma != 0 { 1 } else { 0 }
     p.geo.bits = v.format(frame).bits
