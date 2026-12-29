@@ -63,8 +63,10 @@ For 8 to 16 bits the results are the same bit for bit, and so are the error mess
 
 - `FlowFPS` with `num` or `den` 0, which means twice the rate, refuses clips of 2^62 frames per second and more with another
   message, since twice that does not fit in 64 bits.
-- A super clip that was converted to another bit depth is refused. The original takes its planes for something else.
+- A super clip that was converted between 8 bits, 9 to 16 bits and float is refused. The original takes its planes for something
+  else.
 - Super clips whose properties were altered by hand may be refused with another message, or only when the damaged level is used.
+  Where such clips, or vectors that are not whole numbers, make the original crash, the port goes on or refuses them.
 - Float SATD adds its coefficients in another order. The last digits differ, and a few blocks may settle on another vector.
 - On CPUs with AVX-512 and on ARM the original rounds floats in two more places in another way: in the SADs, which may rarely lead
   to another vector, and in `FlowInter`, `FlowFPS` and `FlowBlur`. The port gives what the original gives with AVX2.
@@ -108,6 +110,8 @@ PYTHON=path/to/venv/bin/python tests/run.sh build/mvub.so
   pages that nobody may touch, so a search that leaves them crashes the test. Without `--release` this takes too long.
 
 ## Speed
+
+All figures are from version 11 of the original and of the port.
 
 Frames per second, original / port, 1920x1080, `blksize=16`, `overlap=8` unless stated, on a synthetic picture:
 

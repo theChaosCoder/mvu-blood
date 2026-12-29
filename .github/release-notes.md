@@ -2,7 +2,7 @@ The motion vector filters of [mvutensils](https://github.com/myrsloik/mvutensils
 
 **This is the exact port, made from the branch `main`:** with 8 to 16 bits it gives the original's results bit for bit, and with float samples nearly everywhere. The [differences](https://github.com/theChaosCoder/mvu-blood#differences-from-the-original) are few and small: last digits of floats, and on Windows and Macs a step in masks with a `gamma`. The release named `-fast` searches in less time, but finds other vectors.
 
-Speed of `Super` + `AnalyseMany` + `Degrain` with radius 2 against the original, 1080p with 8 bits, one thread: 122 % on a Ryzen 9600X with a real video (version 11), 160 % on an Apple M4 with a synthetic one. The [readme](https://github.com/theChaosCoder/mvu-blood#speed) has all filters.
+Speed of `Super` + `AnalyseMany` + `Degrain` with radius 2 against the original, 1080p with 8 bits, one thread: 122 % on a Ryzen 9600X with a real video, 160 % on an Apple M4 with a synthetic one, both measured with version 11. The [readme](https://github.com/theChaosCoder/mvu-blood#speed) has all filters.
 
 | File | Needs |
 |---|---|

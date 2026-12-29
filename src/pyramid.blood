@@ -229,7 +229,7 @@ pub fn load(v: mvu.vs.Vs, frame: u64, prefix: str, levels: i32) -> Pyramid needs
                 let subs = (want.pel * want.pel).to_i64()
                 let spare = if level == 0 { 1i64 } else { 0 }
                 let got = v.height(f, 0).to_i64() - spare
-                if v.width(f, 0).to_i64() != w || got != h * subs {
+                if v.width(f, 0).to_i64() != w || got / subs != h {
                     fail mvu.vs.Bad { why: "Level $level plane $plane dimensions mismatch: expected ${w}x$h but got ${v.width(f, 0)}x${got / subs}" }
                 }
                 want = want.placed(v, f, v.read_ptr(f, 0))

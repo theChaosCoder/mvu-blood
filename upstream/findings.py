@@ -363,6 +363,36 @@ def n32():
         print(f"    a picture of value 200 after {f}:", f"{luma(make(), 1).min()} to {luma(make(), 1).max()}" if e == "accepted" else e)
 
 
+def props_of_gray():
+    c = core.std.BlankClip(width=64, height=48, format=vs.YUV420P8, length=2)
+    s = X.Super(c.std.ShufflePlanes(0, vs.GRAY), blksize=8, overlap=0)
+    print(error(lambda: X.Analyse(c.std.CopyFrameProps(s))))
+
+
+def format_varies():
+    c = clip([noise(48, 64, k) for k in range(2)])
+    s = X.Super(c, blksize=8, overlap=0)
+    other = core.std.BlankClip(width=64, height=48, format=vs.YUV420P8, length=1).std.CopyFrameProps(s)
+    print(error(lambda: X.Compensate(c, core.std.Splice([s[0], other], mismatch=True), X.Analyse(s), thscd1=16320)))
+
+
+def broken_numbers():
+    c = clip([noise(48, 64, k) for k in range(2)])
+    def halves(n, f):
+        g = f.copy()
+        g.props[P + "AnalysisVectors"] = [0.5] * (g.props[P + "AnalysisNBlkX"] * g.props[P + "AnalysisNBlkY"])
+        return g
+    v = X.Analyse(X.Super(c, blksize=8, overlap=0))
+    print(error(lambda: X.SCDetection(c, v.std.ModifyFrame(v, halves))))
+
+
+def n36():
+    "Frame properties of another kind of clip end the process"
+    print("    Analyse with the super data of a GRAY clip on YUV frames:", alone("props_of_gray"))
+    print("    Compensate with a super clip whose format varies:", alone("format_varies"))
+    print("    SCDetection with vectors that are not whole numbers:", alone("broken_numbers"))
+
+
 if "--alone" in sys.argv: globals()[sys.argv[-1]]()
 elif __name__ == "__main__":
     tests = {int(k[1:]): v for k, v in list(globals().items()) if k[0] == "n" and k[1:].isdigit()}

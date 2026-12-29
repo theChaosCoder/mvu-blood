@@ -1033,6 +1033,9 @@ pub struct Again {
 /// A vector component in units of another pel, rounded to the nearest, halves away from zero.
 fn rescale(v: i32, from: i32, to: i32) -> i32 {
     if to >= from { return v << (to - from) }
-    let half = 1i32 << (from - to - 1)
-    if v >= 0 { (v + half) >> (from - to) } else { -((half - v) >> (from - to)) }
+    // In 64 bits, since a made-up vector may be as long as 32 allow.
+    let by = (from - to).to_i64()
+    let half = 1i64 << (by - 1)
+    let x = v.to_i64()
+    (if x >= 0 { (x + half) >> by } else { -((half - x) >> by) }).to_i32()
 }

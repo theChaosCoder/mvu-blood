@@ -7,7 +7,7 @@ while porting it. Version 12 (commit `09c4fb0`) fixed most of them. The Depan fi
 |---|---|
 | Fixed in 12 | 1 to 8, 10, 11, 16 to 20, 23, 25, 27, 30 to 33 |
 | Partly fixed in 12 | [9](#9-arguments-that-are-ignored-without-a-word-shown--partly-fixed-in-12), [13](#13-chroma-vectors-are-rounded-in-two-ways-read--partly-fixed-in-12), [21](#21-the-share-of-a-vector-is-rounded-in-three-ways-shown--partly-fixed-in-12), [24](#24-flowfps-multiplies-frame-rates-without-a-check-shown--partly-fixed-in-12) |
-| As before | 12, which the readme now explains, 14, 15, 22, 26, 28, 29, 34, 35 |
+| New or as before | 12, which the readme now explains, 14, 15, 22, 26, 28, 29, 34, 35, 36 |
 
 Everything marked *shown* can be repeated with the original plugin alone:
 
@@ -20,7 +20,8 @@ were shown by the comparison with the port, 28 and 29 on a CPU with AVX-512 or a
 Number 22 needs a CPU with AVX2 but without AVX-512. The rest was read in the source and is marked so.
 
 The entries of what is fixed, or partly so, describe version 11, lines included, unless they speak of version 12. The lines of
-all others are those of version 12. The port reproduces the results of version 12, oddities included, unless the last line of an entry says otherwise.
+all others are those of version 12. The port reproduces the results of version 12, oddities included, unless the last line of an
+entry says otherwise.
 
 ## Wrong results
 
@@ -138,6 +139,23 @@ value 200, 96x8 pixels, comes out as 0 or as whatever the memory held.
 
 A block that fills such a plane allows no vector but zero, and the limits, 0 and -1, end up at -1. `Super` refuses `pad=0`, so it
 takes a super clip whose properties were altered.
+
+### 36. Frame properties of another kind of clip end the process (shown for the first three, in version 12)
+
+`Analyse.cpp:85`, `Compensate.cpp:141`, `MotionBlockPyramid.cpp:1485`, `Degrains.cpp:262`, `SuperPyramid.cpp:976`
+
+The checks of version 12 leave some clips that are made up, or that carry the properties of others:
+
+- The super data of a GRAY clip on frames of a YUV one, as `std.CopyFrameProps` makes them: `Analyse` crashes, since it hands on
+  its argument `chroma` and not what is left of it after a look at the super clip. With `chroma=False` it works.
+- A super clip whose format varies has no planes by its `VSVideoInfo`, so `Compensate` writes to an address that was never set.
+- Vectors or SADs of the right number that are not whole numbers: all filters read them without asking for an error, for which
+  VapourSynth ends the process.
+- `Degrain` steps through all references with the pitch of the current frame's, which only an `assert` checks. With a
+  `centersuper` of another sample size it reads past the planes.
+- `SuperLevels` is believed: 1000000 of them take 641 MB, and more take minutes.
+
+*The port refuses such clips, or gets by with what fits.*
 
 ## Overflows
 

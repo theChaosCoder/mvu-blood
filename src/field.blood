@@ -203,7 +203,10 @@ pub fn load(v: mvu.vs.Vs, frame: u64, prefix: str, vectors: bool) -> Field needs
     f.state = State.Bare
     let n = keys.count("Vectors")
     if !vectors || n != keys.count("SAD") || n.to_i64() != l.nx.to_i64() * l.ny.to_i64() { return f }
-    f.mv = join(keys.longs("Vectors"), keys.longs("SAD"), n.to_u64())
+    let xy = keys.longs("Vectors")
+    let sads = keys.longs("SAD")
+    mvu.filter.check(xy != 0 && sads != 0, "the motion vectors in the frame properties are not whole numbers")?
+    f.mv = join(xy, sads, n.to_u64())
     f.validate()?
     f.state = State.Vectors
     f
