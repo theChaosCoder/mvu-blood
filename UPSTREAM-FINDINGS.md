@@ -7,7 +7,9 @@ while porting it. Version 12 (commit `09c4fb0`) fixed most of them. The Depan fi
 |---|---|
 | Fixed in 12 | 1 to 8, 10, 11, 16 to 20, 23, 25, 27, 30 to 33 |
 | Partly fixed in 12 | [9](#9-arguments-that-are-ignored-without-a-word-shown--partly-fixed-in-12), [13](#13-chroma-vectors-are-rounded-in-two-ways-read--partly-fixed-in-12), [21](#21-the-share-of-a-vector-is-rounded-in-three-ways-shown--partly-fixed-in-12), [24](#24-flowfps-multiplies-frame-rates-without-a-check-shown--partly-fixed-in-12) |
-| New or as before | 12, which the readme now explains, 14, 15, 22, 26, 28, 29, 34 to 39 |
+| New or as before | 12, which the readme now explains, 26, 36 to 39, and of the trivial ones 14, 15, 22, 28, 29, 34, 35 |
+
+What hardly matters is at the end, under [Trivial](#trivial): the last digits of floats, wording, and the like.
 
 Everything marked *shown* can be repeated with the original plugin alone:
 
@@ -99,12 +101,6 @@ The size of the next level is rounded up if the padding is at least as large as 
 Blocks are laid out by luma alone, and the last ones may reach a row or column past the padded chroma plane; in the last
 row that is past the end of the frame's memory. Two calls of `Analyse` on the same 14x14 clip gave other vectors in about
 70 of 300 cases with `pad=2`, and in none with `pad=4`. Rounding by the padding of luma for all planes would solve it.
-
-### 19. `Super` hands out leftover memory for chroma that shrinks to nothing (shown) — fixed in 12
-
-The same rounding makes 0 out of a chroma level 1 pixel wide or high, for example on a 36x2 4:2:0 clip with `blksize=[16, 2]`.
-`ReducePlane` and the padding then work on a picture of 0 rows or columns. What lands in the frame depends on what the memory
-held before, so it differs from call to call. No block lies on such a level, and no filter reads it.
 
 ### 20. The Flow filters trust the number of blocks (shown for `Flow`) — fixed in 12
 
@@ -228,27 +224,6 @@ scene change.
 `MotionBlockPyramid.cpp:1821`, `IsCompatibleForRecalc` compares the bit depth alone. Vectors of a 64x64 clip are accepted for a
 128x128 one, and spread over the wrong places. The readme demands that the resolution match.
 
-### 9. Arguments that are ignored without a word (shown) — partly fixed in 12
-
-- `Super`: `pelclip` with `pel=1`, even if its size is wrong.
-- `Degrain`: `planes=2` on a GRAY clip returns the clip unchanged.
-- `Recalculate`: `meander` cannot change anything, because no block depends on the one before it.
-- `VectorLengthMask`: `time`.
-
-In version 12 the first is an error and the last two arguments are gone. `planes=2` on GRAY is still accepted.
-
-## Misleading messages
-
-### 10. Errors that name the wrong thing (shown) — fixed in 12
-
-- `Degrain`: `limit=0` fails with "limit must be non-negative". The check in `Degrains.cpp:617` is `<= 0`; the message or the
-  check is wrong. Limits below 0.5 are accepted for integer clips and become 0.
-- `MotionBlockPyramid.cpp:1579`: a vector clip that fails is reported as "first frame from super clip".
-- `MotionBlockPyramid.cpp:1606`: a gray clip that still has the super data of a subsampled one, and an overlap that does not suit
-  that chroma, fail with "bitdepth must match".
-- The masks on a clip without vectors: "unsupported block grid for mask resizing". `Recalculate` on one, or on another bit
-  depth: "wrong source or super clip frame size".
-
 ## Lost speed
 
 ### 11. `Degrain` copies planes it does not process (shown) — fixed in 12
@@ -272,31 +247,6 @@ vectors the search therefore compares other chroma pixels than the filters use, 
 In version 12 `Compensate` rounds like the search. `Degrain` still rounds down (`Degrains.h:169`), so that it takes the chroma of
 such blocks from another place than `Compensate` does.
 
-### 14. Predictors drift up and left (read)
-
-`InterpolatePredictorsFromParent` ends in `>> normFactor` (`MotionBlockPyramid.cpp:74`), which rounds negative components down.
-The comment at `RescaleToPel` (`:1071`) describes this very drift as a flaw of MVTools and avoids it there. Uniform motion is
-not affected, and the search corrects the rest, so only the starting points differ.
-
-### 15. The global motion resolves ties in two ways (read)
-
-If several values are equally frequent, `EstimateGlobalMVDoubled` takes the one seen first, and its fallback for more than 64
-distinct values the smallest (`MotionBlockPyramid.cpp:81`, `:152`).
-
-### 16. A tiny `ml` gives still blocks no value (shown by `tests/compare.py`) — fixed in 12
-
-From about `ml=5e-20` down, `1 / ml²` is infinite as a float, and 0 times infinity is not a number. `VectorLengthMask`
-converts that to an integer, which is undefined in C++. It came out as 0 here.
-
-### 18. A negative `lsad` gives undefined penalties (shown by `tests/compare.py`) — fixed in 12
-
-`MotionBlockPyramid.cpp:462` multiplies `mvlambda` by the square of `lsad / max(lsad + sad / 2, 1)` and converts the result to
-64 bits. With a negative `lsad` the divisor is 1 where the match is good, and the result may not fit, which is undefined in C++.
-Both arguments are scaled by the size of a block and the bit depth: with `mvlambda=1000` and `pel=1` it takes `lsad=-96100000`
-for 8x8 blocks of 8 bits, but only `lsad=-46` for 64x64 blocks of 16 bits. On x86 the result is then -2^63, and the search
-prefers vectors an odd distance away from the prediction; on ARM it is 2^63 - 1, and other vectors win. The argument should be
-refused below 0.
-
 ### 21. The share of a vector is rounded in three ways (shown) — partly fixed in 12
 
 For a `time` below 100 `Compensate` rounds it toward zero (`Compensate.cpp:164`), `Flow` to the nearest (`FlowShared.h:301`), and
@@ -306,14 +256,6 @@ way things move, and the picture lies as much too far right and down. With `pel=
 
 In version 12 all flow filters round to the nearest, halves toward zero, and the drift is gone. `Compensate` still rounds toward
 zero (`Compensate.cpp:150`): with `pel=1` and `time=75` a vector of 1 moves nothing there, and a pixel in `Flow`.
-
-### 22. `FlowInter` rounds floats differently at the right edge (shown)
-
-`FlowShared_AVX2.cpp:180` hands tiles of fewer than 8 columns to the plain code, which the compiler contracts to other fused
-multiplications than the vector code has. So the last digit of the last 1 to 7 columns depends on whether the width modulo 64
-is below 8.
-
-*The port does the same.*
 
 ### 23. `FlowBlur` reaches farther left and up than right and down (shown) — fixed in 12
 
@@ -331,11 +273,21 @@ and down.
 goes up to 133. The same holds for `time=100`, and for the times close to them. `FlowFPS` hands on the frame itself where a new
 one falls on it, so around such frames covered pixels jump.
 
-### 27. `FlowInter` asks for a frame it does not need (read) — fixed in 12
+## Trivial
 
-`FlowInter.cpp:86` requests the second frame of `clip` even with `blend=False`, which never reads it. `FlowFPS.cpp` has the check.
+Nobody would notice these in a picture or in use, and nothing crashes. Listed for completeness.
 
-### 28. The SADs of floats depend on the CPU (shown by `tests/compare.py`)
+### Rounding of floats
+
+#### 22. `FlowInter` rounds floats differently at the right edge (shown)
+
+`FlowShared_AVX2.cpp:180` hands tiles of fewer than 8 columns to the plain code, which the compiler contracts to other fused
+multiplications than the vector code has. So the last digit of the last 1 to 7 columns depends on whether the width modulo 64
+is below 8.
+
+*The port does the same.*
+
+#### 28. The SADs of floats depend on the CPU (shown by `tests/compare.py`)
 
 `SADFunctions_AVX512.cpp:240`, chosen in `SADFunctions.cpp:324`
 
@@ -346,7 +298,7 @@ another picture on another computer.
 
 *The port adds in the order of the kernel for AVX2 everywhere.*
 
-### 29. Floats of the flow filters depend on the CPU (shown by `tests/compare.py`)
+#### 29. Floats of the flow filters depend on the CPU (shown by `tests/compare.py`)
 
 `FlowShared_AVX512.cpp:284`, `:290`
 
@@ -362,7 +314,7 @@ value, and so did one vector.
 
 *The port rounds like the code for AVX2 everywhere.*
 
-### 34. Masks with a `gamma` depend on the C++ library (shown by `tests/compare.py`)
+#### 34. Masks with a `gamma` depend on the C++ library (shown by `tests/compare.py`)
 
 `MotionBlockPyramid.cpp:1858`, `:1906`
 
@@ -372,7 +324,7 @@ between Linux and a Mac. A cast to `double`, as `VectorLengthMask` has it in lin
 
 *The port calculates in doubles everywhere, as the original does on Linux.*
 
-### 35. Floats of `Super` and `Degrain` depend on the compiler (shown by `tests/compare.py`)
+#### 35. Floats of `Super` and `Degrain` depend on the compiler (shown by `tests/compare.py`)
 
 `SuperPyramid.cpp:396`, `:451`, `Degrains.h:105`
 
@@ -382,3 +334,60 @@ like Clang. So `Super` with `sharp=2` or `rfilter=2` and `Degrain` give floats w
 apart, relative to the value or to 0.01, whichever is larger. `-ffp-contract=off` for these two files would make them the same.
 
 *The port rounds like the original built with Clang everywhere.*
+
+### Everything else
+
+#### 9. Arguments that are ignored without a word (shown) — partly fixed in 12
+
+- `Super`: `pelclip` with `pel=1`, even if its size is wrong.
+- `Degrain`: `planes=2` on a GRAY clip returns the clip unchanged.
+- `Recalculate`: `meander` cannot change anything, because no block depends on the one before it.
+- `VectorLengthMask`: `time`.
+
+In version 12 the first is an error and the last two arguments are gone. `planes=2` on GRAY is still accepted.
+
+#### 10. Errors that name the wrong thing (shown) — fixed in 12
+
+- `Degrain`: `limit=0` fails with "limit must be non-negative". The check in `Degrains.cpp:617` is `<= 0`; the message or the
+  check is wrong. Limits below 0.5 are accepted for integer clips and become 0.
+- `MotionBlockPyramid.cpp:1579`: a vector clip that fails is reported as "first frame from super clip".
+- `MotionBlockPyramid.cpp:1606`: a gray clip that still has the super data of a subsampled one, and an overlap that does not suit
+  that chroma, fail with "bitdepth must match".
+- The masks on a clip without vectors: "unsupported block grid for mask resizing". `Recalculate` on one, or on another bit
+  depth: "wrong source or super clip frame size".
+
+#### 14. Predictors drift up and left (read)
+
+`InterpolatePredictorsFromParent` ends in `>> normFactor` (`MotionBlockPyramid.cpp:74`), which rounds negative components down.
+The comment at `RescaleToPel` (`:1071`) describes this very drift as a flaw of MVTools and avoids it there. Uniform motion is
+not affected, and the search corrects the rest, so only the starting points differ.
+
+#### 15. The global motion resolves ties in two ways (read)
+
+If several values are equally frequent, `EstimateGlobalMVDoubled` takes the one seen first, and its fallback for more than 64
+distinct values the smallest (`MotionBlockPyramid.cpp:81`, `:152`).
+
+#### 16. A tiny `ml` gives still blocks no value (shown by `tests/compare.py`) — fixed in 12
+
+From about `ml=5e-20` down, `1 / ml²` is infinite as a float, and 0 times infinity is not a number. `VectorLengthMask`
+converts that to an integer, which is undefined in C++. It came out as 0 here.
+
+#### 18. A negative `lsad` gives undefined penalties (shown by `tests/compare.py`) — fixed in 12
+
+`MotionBlockPyramid.cpp:462` multiplies `mvlambda` by the square of `lsad / max(lsad + sad / 2, 1)` and converts the result to
+64 bits. With a negative `lsad` the divisor is 1 where the match is good, and the result may not fit, which is undefined in C++.
+Both arguments are scaled by the size of a block and the bit depth: with `mvlambda=1000` and `pel=1` it takes `lsad=-96100000`
+for 8x8 blocks of 8 bits, but only `lsad=-46` for 64x64 blocks of 16 bits. On x86 the result is then -2^63, and the search
+prefers vectors an odd distance away from the prediction; on ARM it is 2^63 - 1, and other vectors win. The argument should be
+refused below 0.
+
+#### 19. `Super` hands out leftover memory for chroma that shrinks to nothing (shown) — fixed in 12
+
+The rounding of finding 17 makes 0 out of a chroma level 1 pixel wide or high, for example on a 36x2 4:2:0 clip with
+`blksize=[16, 2]`.
+`ReducePlane` and the padding then work on a picture of 0 rows or columns. What lands in the frame depends on what the memory
+held before, so it differs from call to call. No block lies on such a level, and no filter reads it.
+
+#### 27. `FlowInter` asks for a frame it does not need (read) — fixed in 12
+
+`FlowInter.cpp:86` requests the second frame of `clip` even with `blend=False`, which never reads it. `FlowFPS.cpp` has the check.
