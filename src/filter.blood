@@ -5,10 +5,11 @@ const MAX_NODES: u64 = 64
 
 /// What every instance starts with: which filter it is, and what it holds until it is freed.
 @repr(C) @derive(Copy)
-pub struct Head {
-    pub id: u64
-    pub nodes: [u64; 64]
-    pub count: u64
+struct Head {
+    id: u64
+    /// References, of which only `release_instance` disposes.
+    nodes: [u64; 64]
+    count: u64
     /// The prefix of its frame properties, NUL-terminated, and tables of the filter's own. Both come from `malloc`.
     prefix: u64
     tables: u64
@@ -23,80 +24,94 @@ struct Instance<S> {
 
 pub fn check(ok: bool, why: str) fails { mvu.vs.Bad } { if !ok { fail mvu.vs.Bad { why: why.clone() } } }
 
-/// A filter being created: its arguments, and the references taken so far.
-pub struct Making {
+/// A filter being created: its arguments, and the references taken so far. The compiler refuses any path that does not lead to `end`.
+pub linear struct Making {
     pub vs: mvu.vs.Vs
     pub args: mvu.vs.Map
     pub id: u64
     pub prefix: str
     out: mvu.vs.Map
-    head: Head
+    nodes: Vec<mvu.vs.Node>
+    /// None or one.
+    tables: Vec<mvu.vs.Room>
     deps: Vec<mvu.vs.Dep>
 }
 
-/// Starts on filter `id`. What follows ends in `finish`, or in `refuse`.
+/// Starts on filter `id`.
 pub fn Making.new(args: mvu.vs.Map, out: mvu.vs.Map, id: u64) -> Making needs { mvu.vs.Sys } {
-    let prefix = args.text("prefix") ?? mvu.DEFAULT_PREFIX
-    Making { vs: args.vs, args, id, prefix: prefix.clone(), out, head: Head { id, nodes: [0; 64], count: 0, prefix: c_text(prefix), tables: 0 }, deps: [] }
+    Making { vs: args.vs, args, id, prefix: args.text("prefix") ?? mvu.DEFAULT_PREFIX, out, nodes: Vec.new_linear<mvu.vs.Node>(), tables: Vec.new_linear<mvu.vs.Room>(), deps: [] }
 }
 
-/// Reports why the filter cannot be created and lets go of everything taken.
-pub fn Making.refuse(m: Making, why: str) needs { mvu.vs.Sys } {
-    m.out.set_error("${mvu.entry(m.id).name}: $why")
-    m.head.release(m.vs)
-}
-
-/// Hands the filter to VapourSynth, whose instance then owns the nodes.
-pub fn Making.finish<S: std.Copy>(m: Making, spec: S, vi: mvu.vs.Info) needs { mvu.vs.Sys, mvu.Callbacks } {
-    let inst = mvu.vs.Libc.malloc(std.mem.size_of<Instance<S>>())
-    mvu.px.wr<Instance<S>>(inst, Instance { head: m.head, spec })
-    m.vs.create_filter(m.out, mvu.entry(m.id).name, vi, mvu.Callbacks.frame().raw(), mvu.Callbacks.free().raw(), m.deps, inst)
+/// Hands the filter to VapourSynth, whose instance then owns the nodes, or reports why it cannot be created and lets go of them.
+pub fn end<S: std.Copy>(made: Result<(S, mvu.vs.Info), mvu.vs.Bad>, move m: Making) needs { mvu.vs.Sys, mvu.Callbacks } {
+    let Making { vs, args: _, id, prefix, out, nodes, tables, deps } = m
+    let name = mvu.entry(id).name
+    match made {
+        .Ok(x) => {
+            let head = Head { id, nodes: [0; 64], count: 0, prefix: c_text(prefix).into_raw(), tables: 0 }
+            for t in move tables { head.tables = t.into_raw() }
+            for n in move nodes {
+                head.nodes[head.count] = n.into_raw()
+                head.count += 1
+            }
+            let inst = mvu.vs.room(std.mem.size_of<Instance<S>>()).into_raw()
+            mvu.px.wr<Instance<S>>(inst, Instance { head, spec: x.0 })
+            vs.create_filter(out, name, x.1, mvu.Callbacks.frame().raw(), mvu.Callbacks.free().raw(), deps, inst)
+        }
+        .Err(bad) => {
+            out.set_error("$name: ${bad.why}")
+            for n in move nodes { vs.free_node(move n) }
+            for t in move tables { t.free() }
+        }
+    }
 }
 
 /// A NUL-terminated copy of `s`.
-fn c_text(s: str) -> u64 needs { mvu.vs.Sys } {
+fn c_text(s: str) -> mvu.vs.Room needs { std.Unsafe, mvu.vs.Libc } {
     let n = s.len()
-    let p = mvu.vs.Libc.malloc(n + 1)
-    for i in 0..n { mvu.px.wr<u8>(p + i, s.byte(i)) }
-    mvu.px.wr<u8>(p + n, 0)
-    p
+    let room = mvu.vs.room(n + 1)
+    for i in 0..n { mvu.px.wr<u8>(room.at() + i, s.byte(i)) }
+    mvu.px.wr<u8>(room.at() + n, 0)
+    room
 }
 
-fn Head.release(h: Head, v: mvu.vs.Vs) needs { mvu.vs.Sys } {
-    for i in 0..h.count { v.free_node(h.nodes[i]) }
+pub fn release_instance(v: mvu.vs.Vs, inst: u64) needs { mvu.vs.Sys } {
+    let h = mvu.px.rd<Head>(inst)
+    for i in 0..h.count { v.free_node(mvu.vs.Node.from_raw(h.nodes[i])) }
     mvu.vs.Libc.free(h.prefix)
     mvu.vs.Libc.free(h.tables)
-}
-pub fn release_instance(v: mvu.vs.Vs, inst: u64) needs { mvu.vs.Sys } {
-    mvu.px.rd<Head>(inst).release(v)
     mvu.vs.Libc.free(inst)
 }
 
-/// The clip in element `i` of an argument, 0 when absent. The filter holds it until it is freed.
-pub fn Making.node_at(mut m: Making, key: str, i: i32) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
-    let node = m.args.node_at(key, i)
-    if node == 0 { return 0 }
-    if m.head.count == MAX_NODES {
-        m.vs.free_node(node)
-        fail mvu.vs.Bad { why: "too many clips" }
-    }
-    m.head.nodes[m.head.count] = node
-    m.head.count += 1
-    node
+/// The clip in an argument that may be absent. The filter holds it until it is freed.
+pub fn Making.node_if(mut m: Making, key: str, i: i32) -> Option<mvu.vs.Clip> needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let .Some(node) = m.args.node_at(key, i) else { return .None }
+    let clip = node.clip()
+    let full = m.nodes.len_linear() == MAX_NODES
+    m.nodes.push_linear(move node)
+    check(!full, "too many clips")?
+    .Some(clip)
 }
-pub fn Making.node(mut m: Making, key: str) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } { m.node_at(key, 0)? }
+/// The clip in element `i` of an argument that VapourSynth insists on.
+pub fn Making.node_at(mut m: Making, key: str, i: i32) -> mvu.vs.Clip needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let .Some(clip) = m.node_if(key, i)? else { fail mvu.vs.Bad { why: "$key is missing" } }
+    clip
+}
+pub fn Making.node(mut m: Making, key: str) -> mvu.vs.Clip needs { mvu.vs.Sys } fails { mvu.vs.Bad } { m.node_at(key, 0)? }
 
 /// `bytes` bytes that live as long as the filter; to be asked for once.
-pub fn Making.tables(mut m: Making, bytes: u64) -> u64 needs { mvu.vs.Sys }
-    requires m.head.tables == 0
+pub fn Making.tables(mut m: Making, bytes: u64) -> u64 needs { mvu.vs.Libc }
+    requires m.tables.len_linear() == 0
     ensures { r => r != 0 }
 {
-    m.head.tables = mvu.vs.Libc.malloc(bytes)
-    m.head.tables
+    let room = mvu.vs.room(bytes)
+    let at = room.at()
+    m.tables.push_linear(move room)
+    at
 }
 
 /// Names a clip the filter will request frames from.
-pub fn Making.uses(mut m: Making, node: u64, pattern: i32) { m.deps.push(mvu.vs.Dep { node, pattern }) }
+pub fn Making.uses(mut m: Making, node: mvu.vs.Clip, pattern: i32) { m.deps.push(mvu.vs.Dep { node, pattern }) }
 
 /// An `h` or `h, v` argument: absent takes the defaults, one value counts for both.
 pub fn Making.pair(m: Making, key: str, h: i32, v: i32) -> (i32, i32) needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
@@ -127,27 +142,28 @@ pub fn Making.part(m: Making, key: str, bounds: str) -> i32 needs { mvu.vs.Sys }
     (x * 256.0 / 100.0).to_i32()
 }
 /// Frame requests past the end of a clip would silently repeat its last frame.
-pub fn Making.lasts(m: Making, node: u64, name: str, frames: i32, than: str) needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+pub fn Making.lasts(m: Making, node: mvu.vs.Clip, name: str, frames: i32, than: str) needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     if m.vs.info(node).frames < frames { fail mvu.vs.Bad { why: "$name must have at least as many frames as $than" } }
 }
 
-/// VapourSynth asking an instance for frame `n`: first which frames it needs, then, `ready`, for the result.
+/// VapourSynth asking an instance for frame `n`. It does so twice, and `Turn` tells the two calls apart: in the `First` the
+/// filter requests the frames it needs, in the `Second` it fetches them and gives the result.
 @derive(Copy)
-pub struct Call {
+pub struct Call<Turn> {
     pub vs: mvu.vs.Vs
     pub n: i32
-    pub ready: bool
-    ctx: u64
-    inst: u64
+    priv ctx: u64
+    priv inst: u64
 }
+@derive(Copy) pub struct First {}
+@derive(Copy) pub struct Second {}
+/// Which turn it is, VapourSynth tells; nothing checks that here.
+pub fn Call.new<Turn>(vs: mvu.vs.Vs, n: i32, ctx: u64, inst: u64) -> Call<Turn> { Call { vs, n, ctx, inst } }
 
-pub fn Call.id(c: Call) -> u64 needs { std.Unsafe } { mvu.px.rd<Head>(c.inst).id }
-pub fn Call.spec<S: std.Copy>(c: Call) -> S needs { std.Unsafe } { mvu.px.rd<Instance<S>>(c.inst).spec }
-pub fn Call.prefix(c: Call) -> str needs { std.Unsafe } { mvu.vs.text_at(mvu.px.rd<Head>(c.inst).prefix) }
-pub fn Call.request(c: Call, n: i32, node: u64) needs { mvu.vs.Sys } { c.vs.request(n, node, c.ctx) }
-/// A requested frame, which the caller must free.
-pub fn Call.fetch(c: Call, n: i32, node: u64) -> u64 needs { mvu.vs.Sys } { c.vs.fetch(n, node, c.ctx) }
-pub fn Call.refuse(c: Call, why: str) -> u64 needs { mvu.vs.Sys } {
-    c.vs.filter_error("${mvu.entry(c.id()).name}: $why", c.ctx)
-    0
-}
+pub fn Call.id<Turn>(c: Call<Turn>) -> u64 needs { std.Unsafe } { mvu.px.rd<Head>(c.inst).id }
+pub fn Call.spec<Turn, S: std.Copy>(c: Call<Turn>) -> S needs { std.Unsafe } { mvu.px.rd<Instance<S>>(c.inst).spec }
+pub fn Call.prefix<Turn>(c: Call<Turn>) -> str needs { std.Unsafe } { mvu.vs.text_at(mvu.px.rd<Head>(c.inst).prefix) }
+pub fn Call.request(c: Call<First>, n: i32, node: mvu.vs.Clip) needs { mvu.vs.Sys } { c.vs.request(n, node, c.ctx) }
+/// A frame requested in the first call.
+pub fn Call.fetch(c: Call<Second>, n: i32, node: mvu.vs.Clip) -> mvu.vs.Frame needs { mvu.vs.Sys } { c.vs.fetch(n, node, c.ctx) }
+pub fn Call.refuse<Turn>(c: Call<Turn>, why: str) needs { mvu.vs.Sys } { c.vs.filter_error("${mvu.entry(c.id()).name}: $why", c.ctx) }

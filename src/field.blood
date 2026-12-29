@@ -190,8 +190,16 @@ fn cut(v: simd<i32, 4>, n: i32) -> simd<i32, 4>
     std.simd.i32x4.from_array([std.simd.i32x4.lane(v, 0) / n, std.simd.i32x4.lane(v, 1) / n, 0, 0])
 }
 
+/// The frame that the vectors of frame `n` lead to, and whether a clip of `frames` frames has it. A `delta` that leads past the
+/// largest frame number there is turns it negative, which is outside of the clip as well.
+@overflow(wrap)
+pub fn Layout.led(l: Layout, n: i32, frames: i32) -> (i32, bool) {
+    let to = n + l.delta
+    (to, to >= 0 && to < frames)
+}
+
 /// Reads the vector field of a frame.
-pub fn load(v: mvu.vs.Vs, frame: u64, prefix: str, vectors: bool) -> Field needs { mvu.vs.Sys } fails { mvu.vs.Bad }
+pub fn load(v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str, vectors: bool) -> Field needs { mvu.vs.Sys } fails { mvu.vs.Bad }
     ensures { f => f.state is .Invalid | .Bare || f.mv.len() == (f.layout.nx * f.layout.ny).to_u64() }
 {
     let keys = v.props(frame).under("${prefix}Analysis")
@@ -254,42 +262,40 @@ fn Field.validate(f: Field) fails { mvu.vs.Bad } {
     if f.sound() { return }
     // Once more block by block, to say what is wrong, or that nothing is after all.
     let l = f.layout
-    let g = l.geo
-    let pel = g.pel.to_i64()
     for by in 0..l.ny {
-        let y = g.vpad.to_i64() + l.step_y().to_i64() * by.to_i64()
-        let max_y = (g.h.to_i64() + 2 * g.vpad.to_i64() - y - l.grid.by.to_i64()) * pel
         for bx in 0..l.nx {
-            let x = g.hpad.to_i64() + l.step_x().to_i64() * bx.to_i64()
-            let max_x = (g.w.to_i64() + 2 * g.hpad.to_i64() - x - l.grid.bx.to_i64()) * pel
             let v = f.at(bx, by)
             mvu.filter.check(v.sad >= 0, "Motion vector data contains a negative SAD value")?
-            mvu.filter.check(
-                v.x.to_i64() >= -x * pel && v.x.to_i64() < max_x && v.y.to_i64() >= -y * pel && v.y.to_i64() < max_y,
-                "Motion vector out of bounds; it would cause an out-of-bounds reference read"
-            )?
+            mvu.filter.check(l.keeps(l.step_x().to_i64() * bx.to_i64(), l.step_y().to_i64() * by.to_i64(), v), "Motion vector out of bounds; it would cause an out-of-bounds reference read")?
         }
     }
 }
+/// Whether a vector leaves the block at `x`, `y` in the padded plane.
+fn Layout.keeps(l: Layout, x: i64, y: i64, m: Mv) -> bool {
+    let g = l.geo
+    let pel = g.pel.to_i64()
+    m.x.to_i64() >= -(x + g.hpad.to_i64()) * pel && m.x.to_i64() < (g.w.to_i64() + g.hpad.to_i64() - x - l.grid.bx.to_i64()) * pel
+        && m.y.to_i64() >= -(y + g.vpad.to_i64()) * pel && m.y.to_i64() < (g.h.to_i64() + g.vpad.to_i64() - y - l.grid.by.to_i64()) * pel
+}
 
 /// The same, for a frame of a clip whose first frame had the layout `first`.
-pub fn load_like(v: mvu.vs.Vs, frame: u64, prefix: str, vectors: bool, first: Layout) -> Field needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+pub fn load_like(v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str, vectors: bool, first: Layout) -> Field needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let f = load(v, frame, prefix, vectors)?
     mvu.filter.check(!f.has_vectors() || f.layout.same(first), "a vector clip frame was made with different Analyse/Recalculate arguments than its first frame")?
     f
 }
 
 /// What the first frame of a vector clip says about it.
-pub fn describe(v: mvu.vs.Vs, node: u64, prefix: str) -> Field needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+pub fn describe(v: mvu.vs.Vs, node: mvu.vs.Clip, prefix: str) -> Field needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let frame = v.first_frame(node, "vector")?
-    defer v.free_frame(frame)
+    defer v.free_frame(move frame)
     let f = load(v, frame, prefix, false)?
     mvu.filter.check(f.state != .Invalid, "the clip has no valid motion vectors, it must come from Analyse or Recalculate with the same prefix")?
     f
 }
 
 /// Stores the field in a frame of the caller's own.
-pub fn Field.store(f: Field, v: mvu.vs.Vs, frame: u64, prefix: str) needs { mvu.vs.Sys }
+pub fn Field.store(f: Field, v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str) needs { mvu.vs.Sys }
     requires f.state is .Invalid | .Bare || f.mv.len() == (f.layout.nx * f.layout.ny).to_u64()
 {
     let keys = v.props_mut(frame).under("${prefix}Analysis")

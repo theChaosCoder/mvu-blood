@@ -5,9 +5,9 @@ pub const ARGS: str = "clip:vnode;blksize:int[];overlap:int[];pad:int[]:opt;onel
 
 @derive(Copy)
 pub struct Spec {
-    clip: u64
-    /// 0 unless the sub-pel planes come from a clip.
-    pelclip: u64
+    clip: mvu.vs.Clip
+    /// Where the sub-pel planes come from, if not from `clip`.
+    pelclip: Option<mvu.vs.Clip>
     hpad: i32
     vpad: i32
     pel: i32
@@ -30,7 +30,7 @@ fn max_levels(w: i32, h: i32, xr: i32, yr: i32, s: Spec) -> i32 {
     if n < 1 { 1 } else { n }
 }
 
-pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
+pub fn make(mut m: mvu.filter.Making) -> (Spec, mvu.vs.Info) needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let a = m.args
     let pad = m.pair("pad", 16, 16)?
     mvu.filter.check(pad.0 > 0 && pad.1 > 0, "pad must be positive")?
@@ -55,36 +55,39 @@ pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails 
         "pad must be divisible by the chroma subsampling: the horizontal pad must be even for 4:2:0 and 4:2:2, the vertical pad for 4:2:0 and 4:4:0"
     )?
     let grid = m.grid(mvu.pyramid.Grid { bx: 8, by: 8 }, f, false)?
-
-    let s = Spec { clip, pelclip: 0, hpad: pad.0, vpad: pad.1, pel, levels: 1, sharp, rfilter, grid }
+    let s = Spec { clip, pelclip: .None, hpad: pad.0, vpad: pad.1, pel, levels: 1, sharp, rfilter, grid }
     if !a.flag("onelevel", false) { s.levels = max_levels(vi.width, vi.height, xr, yr, s) }
 
-    let pc = m.node("pelclip")?
-    if pc != 0 {
+    if m.node_if("pelclip", 0)? is .Some(pc) {
         mvu.filter.check(pel > 1, "pelclip can't be used with pel=1, it supplies the sub-pixel positions of pel=2 and 4")?
         let pi = m.vs.info(pc)
         mvu.filter.check(pi.constant() && pi.format == f, "pelclip must have the same format as the input clip, and it must have constant dimensions")?
         mvu.filter.check(pi.width == vi.width * pel && pi.height == vi.height * pel, "pelclip's dimensions must be pel times the input clip's dimensions")?
         mvu.filter.check(pi.frames == vi.frames, "pelclip's length must match the input clip's length")?
-        s.pelclip = pc
+        s.pelclip = .Some(pc)
     }
+    // The kernels take pitches below 2^28 bytes (`mvu.px.span`), which VapourSynth rounds up to 64, and it counts rows in 32 bits.
+    let row = (mvu.pyramid.block_span(vi.width, grid.bx, grid.ox).to_i64() + 2 * pad.0.to_i64()) * f.bytes.to_i64()
+    let rows = (mvu.pyramid.block_span(vi.height, grid.by, grid.oy).to_i64() + 2 * pad.1.to_i64()) * (pel * pel).to_i64() + 1
+    mvu.filter.check(row <= (1i64 << 28) - 64 && rows <= std.i32.MAX.to_i64(), "pad is too large")?
     m.uses(clip, mvu.vs.STRICT_SPATIAL)
-    if pc != 0 { m.uses(pc, mvu.vs.STRICT_SPATIAL) }
-    m.finish<Spec>(s, vi)
+    if s.pelclip is .Some(pc) { m.uses(pc, mvu.vs.STRICT_SPATIAL) }
+    (s, vi)
 }
 
-pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } {
+pub fn request(c: mvu.filter.Call<mvu.filter.First>) needs { mvu.vs.Sys } {
+    let s: Spec = c.spec()
+    c.request(c.n, s.clip)
+    if s.pelclip is .Some(pc) { c.request(c.n, pc) }
+}
+
+pub fn frame(c: mvu.filter.Call<mvu.filter.Second>) -> mvu.vs.Frame needs { mvu.vs.Sys } {
     let v = c.vs
-    let s = c.spec<Spec>()
-    if !c.ready {
-        c.request(c.n, s.clip)
-        if s.pelclip != 0 { c.request(c.n, s.pelclip) }
-        return 0
-    }
+    let s: Spec = c.spec()
     let src = c.fetch(c.n, s.clip)
-    defer v.free_frame(src)
-    let pel = if s.pelclip != 0 { c.fetch(c.n, s.pelclip) } else { 0 }
-    defer v.free_frame(pel)
+    defer v.free_frame(move src)
+    let pel: Option<mvu.vs.Frame> = if s.pelclip is .Some(pc) { .Some(c.fetch(c.n, pc)) } else { .None }
+    defer v.free_any(move pel)
     let dst = v.copy_frame(src)
     let keys = v.props_mut(dst).under("${c.prefix()}Super")
     match v.format(src).bytes {
@@ -96,7 +99,7 @@ pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } {
 }
 
 /// Builds all levels of all planes and stores them, with the geometry, in `keys`.
-fn build<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, s: Spec, src: u64, pel: u64, keys: mvu.vs.Keys) needs { mvu.vs.Sys } {
+fn build<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, s: Spec, src: mvu.vs.Frame, pel: Option<mvu.vs.Frame>, keys: mvu.vs.Keys) needs { mvu.vs.Sys } {
     let f = v.format(src)
     let g = mvu.pyramid.Geometry {
         w: mvu.pyramid.block_span(v.width(src, 0), s.grid.bx, s.grid.ox)
@@ -114,36 +117,43 @@ fn build<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, s: Spec, src: u64, pel: u64, key
     }
     let gray = v.gray(f.sample, f.bits)
     // Twice the width of level 1, which may be larger than half of level 0 by its padding.
-    let tmp = mvu.vs.Libc.malloc(((g.w + g.hpad) * f.bytes).to_u64())
-    defer mvu.vs.Libc.free(tmp)
+    let tmp = mvu.vs.room(((g.w + g.hpad) * f.bytes).to_u64())
+    defer tmp.free()
     // Planes of a clip that already is a super clip would otherwise stay in front of the new ones.
     let old = 0i32
     while keys.delete("Level$old") { old += 1 }
 
     for plane in 0..g.planes() {
-        let p = g.base(plane)
         let small = f.bytes == 1 || small_samples(v, src, plane, f.bits)
-        // Each level is made from the one below, which has to live until then. A map frees what it does not take, as with a prefix
-        // that is no name for a property.
-        let made: Vec<u64> = []
+        // Each level is made from the one below. So all stay here until the last is done: a map frees what it does not take, as
+        // with a prefix that is no name for a property.
+        let made = Vec.new_linear<mvu.vs.Frame>()
+        let p = g.base(plane)
+        for level in 0..s.levels {
+            if level > 0 { p = p.above(g) }
+            made.push_linear(v.new_frame(gray, p.full_w(), p.stored_h(level), .None))
+        }
+        p = g.base(plane)
         for level in 0..s.levels {
             let below = p
             if level > 0 { p = p.above(g) }
-            let frame = v.new_frame(gray, p.full_w(), p.stored_h(level), 0)
-            p = p.placed(v, frame, v.write_ptr(frame, 0))
+            p = p.placed(made[level.to_u64()], v.write_ptr(made[level.to_u64()], 0), v.stride(made[level.to_u64()], 0))
             if level == 0 {
                 let w = v.width(src, plane)
                 let h = v.height(src, plane)
                 mvu.px.copy_rows(p.inner(), p.pitch, v.read_ptr(src, plane), v.stride(src, plane), (w * f.bytes).to_u64(), h.to_u64())
                 extend<T>(p, 0, w, h)
-                if pel != 0 { split<T>(p, v.read_ptr(pel, plane), v.stride(pel, plane), w, h) } else { refine<T>(p, s.sharp, f.bits, small) }
+                if pel is .Some(f) { split<T>(p, v.read_ptr(f, plane), v.stride(f, plane), w, h) } else { refine<T>(p, s.sharp, f.bits, small) }
             } else {
-                reduce<T>(p, below, s.rfilter, small, tmp)
+                reduce<T>(p, below, s.rfilter, small, tmp.at())
                 extend<T>(p, 0, p.w, p.h)
             }
-            made.push(frame)
         }
-        for level in 0..s.levels { keys.give_frame("Level$level", made[level.to_u64()], mvu.vs.APPEND) }
+        let level = 0i32
+        for frame in move made {
+            keys.give_frame("Level$level", move frame, mvu.vs.APPEND)
+            level += 1
+        }
     }
     g.each { key, mut x => keys.set_int(key, x.to_i64()) }
     let grid = s.grid
@@ -152,7 +162,7 @@ fn build<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, s: Spec, src: u64, pel: u64, key
 
 /// Whether the samples of a plane are few enough for sums in 16 bits: 10 bits at most, and none above their range, which
 /// VapourSynth does not rule out.
-fn small_samples(v: mvu.vs.Vs, src: u64, plane: i32, bits: i32) -> bool needs { mvu.vs.Sys } {
+fn small_samples(v: mvu.vs.Vs, src: mvu.vs.Frame, plane: i32, bits: i32) -> bool needs { mvu.vs.Sys } {
     let max = (1i32 << std.num.min(bits, 16i32)) - 1
     if max > mvu.px.SMALL { return false }
     let at = v.read_ptr(src, plane)

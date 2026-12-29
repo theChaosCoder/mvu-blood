@@ -39,6 +39,22 @@ pub extern service Libc {
     fn memset(d: u64, c: i32, n: u64) -> u64 = "memset";
 }
 
+/// Memory from `malloc`. On every path it has to go exactly once, or the compiler refuses: back with `free`, or into an instance
+/// with `into_raw`.
+@repr(transparent)
+pub linear struct Room { priv at: u64 }
+pub fn room(bytes: u64) -> Room needs { Libc } { Room.sure(Libc.malloc(bytes)) }
+/// Where there is no more memory the call ends here.
+fn Room.sure(at: u64) -> Room
+    requires at != 0
+{ Room { at } }
+pub fn Room.at(r: Room) -> u64 { r.at }
+pub fn Room.into_raw(move r: Room) -> u64 {
+    let Room { at } = r
+    at
+}
+pub fn Room.free(move r: Room) needs { Libc } { Libc.free(r.into_raw()) }
+
 /// Everything a filter body needs: the host table, libc's memory functions and raw addresses.
 pub bundle Sys = { Host, Libc, std.Unsafe }
 
@@ -81,9 +97,36 @@ pub struct Info {
 
 @repr(C) @derive(Copy)
 pub struct Dep {
-    pub node: u64
+    pub node: Clip
     pub pattern: i32
 }
+
+/// A reference to a frame. On every path it has to go exactly once, or the compiler refuses: to VapourSynth as the result of a
+/// call, into a map with `give_frame`, or back with `free_frame`. A frame that may be missing is an `Option<Frame>`.
+@repr(transparent)
+pub linear struct Frame { priv at: u64 }
+/// A look at a frame that may be missing. What is read through it may hold on to the frame, which a pattern alone does not allow
+/// for the elements of a list.
+pub fn peek(f: Option<Frame>) -> Option<view Frame> from { f } { if f is .Some(there) { .Some(there) } else { .None } }
+fn Frame.at(p: u64) -> Option<Frame> { if p == 0 { .None } else { .Some(Frame { at: p }) } }
+/// The same where there must be one. Without it the call ends here, before anything is read at address 0.
+fn Frame.sure(p: u64) -> Frame
+    requires p != 0
+{ Frame { at: p } }
+
+/// A reference to a node, which has to go exactly once as well: into an instance with `into_raw`, or back with `free_node`.
+@repr(transparent)
+pub linear struct Node { priv at: u64 }
+/// Takes back what `into_raw` gave. That it does so once is up to the caller.
+pub fn Node.from_raw(at: u64) -> Node { Node { at } }
+pub fn Node.into_raw(move n: Node) -> u64 {
+    let Node { at } = n
+    at
+}
+/// A node to ask for frames and to look at, which is good for as long as someone else holds a reference.
+@repr(transparent) @derive(Copy)
+pub struct Clip { at: u64 }
+pub fn Node.clip(n: Node) -> Clip { Clip { at: n.at } }
 
 /// Constant format and dimensions.
 pub fn Info.constant(v: Info) -> bool { v.width > 0 && v.height > 0 && v.format.family != 0 }
@@ -98,30 +141,39 @@ pub struct Vs {
 /// The address in `slot` of a table of function pointers.
 @inline pub fn slot(table: u64, i: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(table + i * 8).read() }
 
-pub fn Vs.free_node(v: Vs, node: u64) needs { Sys } { if node != 0 { Host.v_p(slot(v.api, 7), node) } }
-pub fn Vs.free_frame(v: Vs, f: u64) needs { Sys } { if f != 0 { Host.v_p(slot(v.api, 16), f) } }
-pub fn Vs.info(v: Vs, node: u64) -> Info needs { Sys } { std.ffi.Ptr.from_raw<Info>(Host.p_p(slot(v.api, 10), node)).read() }
-pub fn Vs.format(v: Vs, f: u64) -> Format needs { Sys } { std.ffi.Ptr.from_raw<Format>(Host.p_p(slot(v.api, 24), f)).read() }
-pub fn Vs.copy_frame(v: Vs, f: u64) -> u64 needs { Sys } { Host.p_pp(slot(v.api, 18), f, v.core) }
-pub fn Vs.props(v: Vs, f: u64) -> Map needs { Sys } { Map { vs: v, at: Host.p_p(slot(v.api, 19), f) } }
-pub fn Vs.props_mut(v: Vs, f: u64) -> Map needs { Sys } { Map { vs: v, at: Host.p_p(slot(v.api, 20), f) } }
-pub fn Vs.stride(v: Vs, f: u64, plane: i32) -> u64 needs { Sys } { Host.p_pi(slot(v.api, 21), f, plane) }
-pub fn Vs.read_ptr(v: Vs, f: u64, plane: i32) -> u64 needs { Sys } { Host.p_pi(slot(v.api, 22), f, plane) }
-pub fn Vs.write_ptr(v: Vs, f: u64, plane: i32) -> u64 needs { Sys } { Host.p_pi(slot(v.api, 23), f, plane) }
-pub fn Vs.width(v: Vs, f: u64, plane: i32) -> i32 needs { Sys } { Host.i_pi(slot(v.api, 27), f, plane) }
-pub fn Vs.height(v: Vs, f: u64, plane: i32) -> i32 needs { Sys } { Host.i_pi(slot(v.api, 28), f, plane) }
-pub fn Vs.request(v: Vs, n: i32, node: u64, ctx: u64) needs { Sys } { Host.v_ipp(slot(v.api, 39), n, node, ctx) }
-pub fn Vs.fetch(v: Vs, n: i32, node: u64, ctx: u64) -> u64 needs { Sys } { Host.p_ipp(slot(v.api, 38), n, node, ctx) }
+pub fn Vs.free_node(v: Vs, move n: Node) needs { Sys } { Host.v_p(slot(v.api, 7), n.into_raw()) }
+pub fn Vs.free_frame(v: Vs, move f: Frame) needs { Sys } {
+    let Frame { at } = f
+    Host.v_p(slot(v.api, 16), at)
+}
+pub fn Vs.free_any(v: Vs, move f: Option<Frame>) needs { Sys } { if move f is .Some(there) { v.free_frame(move there) } }
+pub fn Vs.free_all(v: Vs, move fs: Vec<Option<Frame>>) needs { Sys } { for f in move fs { v.free_any(move f) } }
+pub fn Vs.info(v: Vs, c: Clip) -> Info needs { Sys } { std.ffi.Ptr.from_raw<Info>(Host.p_p(slot(v.api, 10), c.at)).read() }
+pub fn Vs.format(v: Vs, f: Frame) -> Format needs { Sys } { std.ffi.Ptr.from_raw<Format>(Host.p_p(slot(v.api, 24), f.at)).read() }
+pub fn Vs.copy_frame(v: Vs, f: Frame) -> Frame needs { Sys } { Frame.sure(Host.p_pp(slot(v.api, 18), f.at, v.core)) }
+pub fn Vs.props(v: Vs, f: Frame) -> Props from { f } needs { Sys } { Props { map: Map { vs: v, at: Host.p_p(slot(v.api, 19), f.at) }, frame: f } }
+pub fn Vs.props_mut(v: Vs, f: Frame) -> Props from { f } needs { Sys } { Props { map: Map { vs: v, at: Host.p_p(slot(v.api, 20), f.at) }, frame: f } }
+pub fn Vs.stride(v: Vs, f: Frame, plane: i32) -> u64 needs { Sys } { Host.p_pi(slot(v.api, 21), f.at, plane) }
+pub fn Vs.read_ptr(v: Vs, f: Frame, plane: i32) -> u64 needs { Sys } { Host.p_pi(slot(v.api, 22), f.at, plane) }
+pub fn Vs.write_ptr(v: Vs, f: Frame, plane: i32) -> u64 needs { Sys } { Host.p_pi(slot(v.api, 23), f.at, plane) }
+pub fn Vs.width(v: Vs, f: Frame, plane: i32) -> i32 needs { Sys } { Host.i_pi(slot(v.api, 27), f.at, plane) }
+pub fn Vs.height(v: Vs, f: Frame, plane: i32) -> i32 needs { Sys } { Host.i_pi(slot(v.api, 28), f.at, plane) }
+pub fn Vs.request(v: Vs, n: i32, c: Clip, ctx: u64) needs { Sys } { Host.v_ipp(slot(v.api, 39), n, c.at, ctx) }
+/// Only frames that were requested are there.
+pub fn Vs.fetch(v: Vs, n: i32, c: Clip, ctx: u64) -> Frame needs { Sys } { Frame.sure(Host.p_ipp(slot(v.api, 38), n, c.at, ctx)) }
 pub fn Vs.filter_error(v: Vs, msg: str, ctx: u64) needs { Sys } { Host.v_sp(slot(v.api, 42), "$msg\0", ctx) }
 
-pub fn Vs.new_frame(v: Vs, f: Format, w: i32, h: i32, props: u64) -> u64 needs { Sys } {
-    Host.new_frame(slot(v.api, 12), f, w, h, props, v.core)
+/// A frame with the properties of another, or with none.
+pub fn Vs.new_frame(v: Vs, f: Format, w: i32, h: i32, props: Option<view Frame>) -> Frame needs { Sys } {
+    Frame.sure(Host.new_frame(slot(v.api, 12), f, w, h, if props is .Some(from) { from.at } else { 0 }, v.core))
 }
 
-/// A frame whose planes with a non-zero `src` are shared with that frame.
-pub fn Vs.new_frame_sharing(v: Vs, vi: Info, src: [u64], props: u64) -> u64 needs { Sys } {
+/// A frame with the properties of `src`, which also shares its planes but for those that are `fresh`.
+pub fn Vs.new_frame_sharing(v: Vs, vi: Info, src: Frame, fresh: [bool; 3]) -> Frame needs { Sys } {
+    let from = [src.at; 3]
+    for p in 0u64..3u64 { if fresh[p] { from[p] = 0 } }
     let planes: [i32; 3] = [0, 1, 2]
-    Host.new_frame2(slot(v.api, 13), vi.format, vi.width, vi.height, src, planes, props, v.core)
+    Frame.sure(Host.new_frame2(slot(v.api, 13), vi.format, vi.width, vi.height, from, planes, src.at, v.core))
 }
 
 pub fn Vs.gray(v: Vs, sample: i32, bits: i32) -> Format needs { Sys } {
@@ -131,10 +183,9 @@ pub fn Vs.gray(v: Vs, sample: i32, bits: i32) -> Format needs { Sys } {
 }
 
 /// Frame 0 of a node, for the metadata a filter is created from.
-pub fn Vs.first_frame(v: Vs, node: u64, what: str) -> u64 needs { Sys } fails { Bad } {
+pub fn Vs.first_frame(v: Vs, c: Clip, what: str) -> Frame needs { Sys } fails { Bad } {
     let msg = [0u8; 1024]
-    let f = Host.get_frame(slot(v.api, 36), 0, node, mut msg, 1024)
-    if f == 0 {
+    let .Some(f) = Frame.at(Host.get_frame(slot(v.api, 36), 0, c.at, mut msg, 1024)) else {
         let end = 0u64
         while end < 1024 && msg[end] != 0 { end += 1 }
         let text = std.text.from_utf8_lossy(msg[0..end])
@@ -199,9 +250,11 @@ priv fn Map.pointer(m: Map, table_slot: u64, key: str, i: i32) -> u64 needs { Sy
     let p = Host.get_ptr(slot(m.vs.api, table_slot), m.at, "$key\0", i, mut err)
     if err == 0 { p } else { 0 }
 }
-pub fn Map.node_at(m: Map, key: str, i: i32) -> u64 needs { Sys } { m.pointer(73, key, i) }
-pub fn Map.node(m: Map, key: str) -> u64 needs { Sys } { m.pointer(73, key, 0) }
-pub fn Map.frame_at(m: Map, key: str, i: i32) -> u64 needs { Sys } { m.pointer(76, key, i) }
+pub fn Map.node_at(m: Map, key: str, i: i32) -> Option<Node> needs { Sys } {
+    let at = m.pointer(73, key, i)
+    if at == 0 { .None } else { .Some(Node { at }) }
+}
+pub fn Map.frame_at(m: Map, key: str, i: i32) -> Option<Frame> needs { Sys } { Frame.at(m.pointer(76, key, i)) }
 pub fn Map.text(m: Map, key: str) -> Option<str> needs { Sys } {
     let p = m.pointer(69, key, 0)
     if p == 0 { .None } else { .Some(text_at(p)) }
@@ -218,23 +271,33 @@ pub fn Map.flag(m: Map, key: str, default: bool) -> bool needs { Sys } { if m.lo
 
 pub fn Map.set_int(m: Map, key: str, x: i64) needs { Sys } { let _ = Host.set_i64(slot(m.vs.api, 62), m.at, "$key\0", x, REPLACE) }
 pub fn Map.set_longs(m: Map, key: str, xs: [i64]) needs { Sys } { let _ = Host.set_array(slot(m.vs.api, 63), m.at, "$key\0", xs) }
-/// Hands over a node reference.
-pub fn Map.give_node(m: Map, key: str, node: u64, mode: i32) needs { Sys } { let _ = Host.set_ptr(slot(m.vs.api, 75), m.at, "$key\0", node, mode) }
-/// Hands over a frame reference.
-pub fn Map.give_frame(m: Map, key: str, f: u64, mode: i32) needs { Sys } { let _ = Host.set_ptr(slot(m.vs.api, 78), m.at, "$key\0", f, mode) }
-
-/// The entries of a map whose names start with a prefix.
-pub struct Keys {
-    pub map: Map
-    pub prefix: str
+/// Hands over a frame reference. VapourSynth takes it even if it refuses the key.
+pub fn Map.give_frame(m: Map, key: str, move f: Frame, mode: i32) needs { Sys } {
+    let Frame { at } = f
+    let _ = Host.set_ptr(slot(m.vs.api, 78), m.at, "$key\0", at, mode)
 }
-pub fn Map.under(m: Map, prefix: str) -> Keys { Keys { map: m, prefix: prefix.clone() } }
+
+/// The properties of a frame. The compiler refuses to let go of that before their last use.
+@derive(Copy)
+pub struct Props {
+    map: Map
+    frame: view Frame
+}
+pub fn Props.set_int(p: Props, key: str, x: i64) needs { Sys } { p.map.set_int(key, x) }
+
+/// Those whose names start with a prefix.
+pub struct Keys {
+    map: Map
+    frame: view Frame
+    prefix: str
+}
+pub fn Props.under(p: Props, prefix: str) -> Keys from { p } { Keys { map: p.map, frame: p.frame, prefix: prefix.clone() } }
 pub fn Keys.set_int(k: Keys, key: str, x: i64) needs { Sys } { k.map.set_int("${k.prefix}$key", x) }
 pub fn Keys.int(k: Keys, key: str) -> i32 needs { Sys } { k.map.int("${k.prefix}$key", 0) }
 pub fn Keys.count(k: Keys, key: str) -> i32 needs { Sys } { k.map.count("${k.prefix}$key") }
 pub fn Keys.delete(k: Keys, key: str) -> bool needs { Sys } { k.map.delete("${k.prefix}$key") }
-pub fn Keys.frame_at(k: Keys, key: str, i: i32) -> u64 needs { Sys } { k.map.frame_at("${k.prefix}$key", i) }
-pub fn Keys.give_frame(k: Keys, key: str, f: u64, mode: i32) needs { Sys } { k.map.give_frame("${k.prefix}$key", f, mode) }
+pub fn Keys.frame_at(k: Keys, key: str, i: i32) -> Option<Frame> needs { Sys } { k.map.frame_at("${k.prefix}$key", i) }
+pub fn Keys.give_frame(k: Keys, key: str, move f: Frame, mode: i32) needs { Sys } { k.map.give_frame("${k.prefix}$key", move f, mode) }
 pub fn Keys.longs(k: Keys, key: str) -> u64 needs { Sys } { k.map.longs("${k.prefix}$key") }
 pub fn Keys.set_longs(k: Keys, key: str, xs: [i64]) needs { Sys } { k.map.set_longs("${k.prefix}$key", xs) }
 

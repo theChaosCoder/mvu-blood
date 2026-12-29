@@ -1,0 +1,132 @@
+/// The planes of super clips against the formulas as one would write them down, one pixel at a time.
+namespace mvu.tests
+
+/// How much the samples at -2 .. +3 around a position count: for the half behind a pixel by `sharp`, and for halving by `rfilter`.
+const SHARP: [[i32; 6]; 3] = [[0, 0, 1, 1, 0, 0], [0, -1, 9, 9, -1, 0], [1, -5, 20, 20, -5, 1]]
+const HALVE: [[i32; 6]; 3] = [[0, 0, 1, 1, 0, 0], [0, 1, 3, 3, 1, 0], [1, 5, 10, 10, 5, 1]]
+
+/// The mean of six samples by such weights. Whole samples are rounded and held between 0 and `max`.
+fn weighed(w: [i32; 6], v: [f64; 6], max: f64) -> f64 {
+    let sum = 0.0f64
+    let all = 0i32
+    for i in 0u64..6u64 {
+        sum += w[i].to_f64() * v[i]
+        all += w[i]
+    }
+    in_range(sum / all.to_f64(), max)
+}
+/// A `max` of 0 stands for floats, which are left as they are.
+fn in_range(x: f64, max: f64) -> f64 { if max == 0.0 { x } else { std.f64.min(std.f64.max(std.f64.floor(x + 0.5), 0.0), max) } }
+
+/// A sample of sub-pel plane `i`, counted from the start of the padding. Outside of the plane it is the nearest one.
+fn sample(p: mvu.pyramid.Plane, i: i32, x: i32, y: i32) -> f64 needs { std.Unsafe } {
+    get(p.bytes.to_u64(), p.at + i.to_u64() * p.sub + std.num.clamp(y, 0, p.full_h() - 1).to_u64() * p.pitch, std.num.clamp(x, 0, p.full_w() - 1).to_u64())
+}
+/// The one `right` and `down` quarters of a pixel behind pixel `x`, `y`.
+fn quarter(p: mvu.pyramid.Plane, right: i32, down: i32, x: i32, y: i32) -> f64 needs { std.Unsafe } { sample(p, (down % 4 * p.pel + right % 4) * p.pel / 4, x + right / 4, y + down / 4) }
+/// The mean of four that lie side by side.
+fn four(p: mvu.pyramid.Plane, x: i32, y: i32, max: f64) -> f64 needs { std.Unsafe } { in_range((sample(p, 0, x, y) + sample(p, 0, x + 1, y) + sample(p, 0, x, y + 1) + sample(p, 0, x + 1, y + 1)) / 4.0, max) }
+
+/// What the sub-pel plane has to hold that lies `right` and `down` quarters behind the whole pixels, made of planes that lie closer
+/// to them.
+fn plain_part(p: mvu.pyramid.Plane, right: i32, down: i32, x: i32, y: i32, sharp: i32, max: f64) -> f64 needs { std.Unsafe } {
+    // An odd quarter is the mean of its two neighbours.
+    if right % 2 == 1 { return in_range((quarter(p, right - 1, down, x, y) + quarter(p, right + 1, down, x, y)) / 2.0, max) }
+    if down % 2 == 1 { return in_range((quarter(p, right, down - 1, x, y) + quarter(p, right, down + 1, x, y)) / 2.0, max) }
+    if right == 2 && down == 2 && sharp == 0 { return four(p, x, y, max) }
+    // The sharp formulas want all of their samples, and one more behind them.
+    let (at, n) = if right == 2 { (x, p.full_w()) } else { (y, p.full_h()) }
+    let how = if at >= sharp && at < n - 2 - sharp { sharp } else { 0 }
+    let v = [0.0f64; 6]
+    for k in 0i32..6i32 { v[k.to_u64()] = if right == 2 { quarter(p, 0, down, x + k - 2, y) } else { sample(p, 0, x, y + k - 2) } }
+    weighed(SHARP[how.to_u64()], v, max)
+}
+
+/// What pixel `x`, `y` of the next level has to be: first halved down, then across. At the edges that is the mean of two.
+fn plain_half(s: mvu.pyramid.Plane, d: mvu.pyramid.Plane, x: i32, y: i32, rfilter: i32, max: f64) -> f64 needs { std.Unsafe } {
+    let x2 = s.hpad + 2 * x
+    let y2 = s.vpad + 2 * y
+    if rfilter == 0 { return four(s, x2, y2, max) }
+    let v = [0.0f64; 6]
+    for i in 0i32..6i32 {
+        let w = [0.0f64; 6]
+        for k in 0i32..6i32 { w[k.to_u64()] = sample(s, 0, x2 + i - 2, y2 + k - 2) }
+        v[i.to_u64()] = weighed(HALVE[(if y > 0 && y < d.h - 1 { rfilter } else { 0 }).to_u64()], w, max)
+    }
+    weighed(HALVE[(if x > 0 && x < d.w - 1 { rfilter } else { 0 }).to_u64()], v, max)
+}
+
+/// Whether `right` holds for every pixel of plane `i` of `p`, padding included.
+@inline
+fn everywhere(p: mvu.pyramid.Plane, i: i32, right: (i32, i32) -> f64) -> bool needs { std.Unsafe } {
+    let good = true
+    for y in 0..p.full_h() { for x in 0..p.full_w() { good = good && near(sample(p, i, x, y), right(x, y), if p.bytes == 4 { 1e-6 } else { 0.0 }) } }
+    good
+}
+/// Where the pixel of a `w` x `h` picture lies that the padding around it repeats.
+fn inside(p: mvu.pyramid.Plane, w: i32, h: i32, x: i32, y: i32) -> (i32, i32) { (std.num.clamp(x, p.hpad, p.hpad + w - 1), std.num.clamp(y, p.vpad, p.vpad + h - 1)) }
+
+/// Makes a plane with its sub-pel planes and the one above it, and looks at every pixel.
+fn levels_right<T: mvu.px.Px + std.Copy>(mut d: Dice, bits: i32) -> bool needs { std.Unsafe, mvu.vs.Libc, Pages } {
+    let z = std.mem.size_of<T>()
+    let max = if z == 4 { 0u64 } else { (1u64 << bits.to_u64()) - 1 }
+    let how = d.below(3)
+    let small = bits <= 10
+    let ratio = 1 + d.below(2).to_i32()
+    let p = mvu.pyramid.Plane { w: 1 + d.below(40).to_i32(), h: 1 + d.below(40).to_i32(), hpad: 1 + d.below(9).to_i32(), vpad: 1 + d.below(9).to_i32(), pel: [1i32, 2, 4][d.below(3)], bytes: z.to_i32() }
+    // The picture may be smaller than the blocks that cover it.
+    let w = p.w - d.below(std.num.min(p.w, 5).to_u64()).to_i32()
+    let h = p.h - d.below(std.num.min(p.h, 5).to_u64()).to_i32()
+    p = d.fenced(p, how, max)
+    mvu.supers.extend<T>(p, 0, w, h)
+    let good = everywhere(p, 0) { x, y => {
+        let (a, b) = inside(p, w, h, x, y)
+        sample(p, 0, a, b)
+    } }
+    let m = max.to_f64()
+    if d.below(4) > 0 {
+        let sharp = d.below(3).to_i32()
+        mvu.supers.refine<T>(p, sharp, bits, small)
+        for i in 1..p.pel * p.pel { good = good && everywhere(p, i) { x, y => plain_part(p, i % p.pel * 4 / p.pel, i / p.pel * 4 / p.pel, x, y, sharp, m) } }
+    } else {
+        // Taken from a larger picture.
+        let large = d.fenced(mvu.pyramid.Plane { w: w * p.pel, h: h * p.pel, hpad: 0, vpad: 0, pel: 1, ..p }, how, max)
+        mvu.supers.split<T>(p, large.at, large.pitch, w, h)
+        for i in 1..p.pel * p.pel { good = good && everywhere(p, i) { x, y => {
+            let (a, b) = inside(p, w, h, x, y)
+            sample(large, 0, (a - p.hpad) * p.pel + i % p.pel, (b - p.vpad) * p.pel + i / p.pel)
+        } } }
+    }
+    let up = d.fenced(p.above(mvu.pyramid.Geometry { xr: ratio, yr: ratio }), how, max)
+    let rfilter = d.below(3).to_i32()
+    mvu.supers.reduce<T>(up, p, rfilter, small, d.room(2 * up.w.to_u64() * z))
+    mvu.supers.extend<T>(up, 0, up.w, up.h)
+    good && everywhere(up, 0) { x, y => {
+        let (a, b) = inside(up, up.w, up.h, x, y)
+        plain_half(p, up, a - up.hpad, b - up.vpad, rfilter, m)
+    } }
+}
+/// The plane with a place for each of its sub-pel planes between fences, all full of random samples.
+fn Dice.fenced(mut d: Dice, p: mvu.pyramid.Plane, how: u64, max: u64) -> mvu.pyramid.Plane needs { std.Unsafe, Pages } {
+    let z = p.bytes.to_u64()
+    let pitch = p.full_w().to_u64() + d.below(40)
+    let n = pitch * (p.full_h().to_u64() - 1) + p.full_w().to_u64()
+    let (at, sub) = d.rooms(n * z, (p.pel * p.pel).to_u64())
+    for i in 0..(p.pel * p.pel).to_u64() { for k in 0..n { put(z, at + i * sub, k, d.sample(how, if max == 0 { 65535 } else { max })) } }
+    mvu.pyramid.Plane { at, sub, pitch: pitch * z, ..p }
+}
+
+test "every pixel of a super clip is what the formulas make of the picture" {
+    provide { std.Unsafe } { provide { mvu.vs.Libc, Pages } {
+        verify.property(.{ name: "super", trials: 1000 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            defer d.release()
+            match t.pick(4) {
+                0 => levels_right<u8>(mut d, 8)
+                1 => levels_right<u16>(mut d, 10)
+                2 => levels_right<u16>(mut d, 16)
+                _ => levels_right<f32>(mut d, 32)
+            }
+        }
+    } }
+}

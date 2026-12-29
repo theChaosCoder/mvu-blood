@@ -10,7 +10,7 @@ With --digest DIR it runs the port alone, also on the super and vector clips tha
 for each case, one file per format. The files must be the same on every system; the original's results depend on processor
 and compiler.
 """
-import argparse, hashlib, itertools, os, platform, sys, time
+import argparse, gc, hashlib, itertools, os, platform, sys, time
 import numpy as np
 import vapoursynth as vs
 
@@ -138,17 +138,20 @@ def emptied(vectors):
     return vectors.std.ModifyFrame(vectors, drop)
 
 
-def altered(vectors, **props):
-    """The same clip with other analysis properties. A function gets the frame's properties, without their prefix."""
-    prefix = "MVUtensilsAnalysis"
+def altered(clip, prefix="MVUtensilsAnalysis", **props):
+    """The same clip with other analysis properties, or those of a super clip. A function gets the frame's properties, without their prefix;
+    None takes one away."""
     def change(n, f):
         g = f.copy()
         old = {k[len(prefix):]: x for k, x in f.props.items() if k.startswith(prefix)}
         for k, x in props.items():
-            if not callable(x): g.props[prefix + k] = x
-            elif k in old: g.props[prefix + k] = x(old)
+            if callable(x):
+                if k not in old: continue
+                x = x(old)
+            if x is not None: g.props[prefix + k] = x
+            elif k in old: del g.props[prefix + k]
         return g
-    return keep(vectors.std.ModifyFrame(vectors, change))
+    return keep(clip.std.ModifyFrame(clip, change))
 
 
 def regridded(vectors, bx, by):
@@ -197,6 +200,15 @@ def any_bits(node, seed=6):
     return keep(node.std.ModifyFrame(node, fill))
 
 
+def spoilt(node, y, x):
+    """The same clip of 9 to 16 bits with the largest number there is at one place of each plane."""
+    def fill(n, f):
+        g = f.copy()
+        for p in range(g.format.num_planes): np.asarray(g[p])[y, x] = 65535
+        return g
+    return keep(node.std.ModifyFrame(node, fill))
+
+
 ARM = platform.machine().lower() in ("arm64", "aarch64")
 # With AVX-512 the original adds up the SADs of floats in another order than without, finding 28, and on ARM it runs other code.
 OTHER = ARM or np._core._multiarray_umath.__cpu_features__["AVX512F"]
@@ -239,7 +251,8 @@ def checksum(x):
 
 def spared(name, value):
     """The value of a property, without the line below level 0 that is never written."""
-    return [np.asarray(x[0])[:-1] for x in (value if isinstance(value, (list, tuple)) else [value])] if name.endswith("SuperLevel0") else value
+    if not name.endswith("SuperLevel0"): return value
+    return [np.asarray(x[0])[:-1] if isinstance(x, vs.VideoFrame) else x for x in (value if isinstance(value, (list, tuple)) else [value])]
 
 
 FIELD = ("AnalysisVectors", "AnalysisSAD")
@@ -413,6 +426,10 @@ def test_super(t, A, B, fmt):
     both("prefix", blksize=8, overlap=4, prefix="Other")
     # No property can have such a name, so VapourSynth keeps nothing of what the filter hands over.
     both("prefix", blksize=8, overlap=4, prefix="a-b")
+    if fmt.endswith("P10"):
+        # One sample above the range is enough for other sums, wherever it is.
+        for y, x in itertools.product((0, 7, -1), repeat=2):
+            t.case(f"{fmt} Super of a wrong sample at {y}, {x}", *(lambda X=X: X.Super(spoilt(src, y, x), blksize=8, overlap=4, pel=2, sharp=2) for X in (A, B)))
     # What it finds of an earlier one must not stay behind.
     old = keep(A.Super(src, blksize=8, overlap=4))
     for kw in (dict(blksize=8, overlap=0, onelevel=True), dict(blksize=16, overlap=8), dict(blksize=8, overlap=4, prefix="Other")):
@@ -423,8 +440,12 @@ def test_super(t, A, B, fmt):
         for pel, sharp in itertools.product((2, 4), (0, 1, 2)):
             t.case(f"{fmt} Super {w}x{h} {pel} {sharp}", *(lambda X=X: X.Super(tiny, blksize=4, overlap=2, pad=2, pel=pel, sharp=sharp, onelevel=True) for X in (A, B)))
     for kw in (dict(pad=0), dict(pad=[1, 2, 3]), dict(pel=3), dict(sharp=3), dict(rfilter=-1), dict(blksize=5), dict(overlap=5), dict(overlap=-2),
-               dict(overlap=1), dict(pad=3), dict(pelclip=src), dict(pelclip=src, pel=1)):
+               dict(overlap=1), dict(pad=3), dict(pad=[3, 4]), dict(pad=[4, 3]), dict(pelclip=src), dict(pelclip=src, pel=1)):
         both("errors", **{"blksize": 8, "overlap": 4, **kw})
+    for pad, pel in ((2**30, 2), (2**31 - 2, 2), ([2**27, 2], 1), ([2, 2**30], 1), ([2, 2**28], 2), ([2, 2**26], 4)):
+        t.refused(f"{fmt} Super with pad={pad}, pel={pel}", lambda: B.Super(src, blksize=8, overlap=4, pad=pad, pel=pel), "pad is too large")
+    # All that is wrong with a pelclip comes first.
+    for kw in (dict(pel=1), dict(pel=2), dict(pel=2, pelclip=src.resize.Point(format=vs.GRAY12))): both("errors", **{"blksize": 8, "overlap": 4, "pad": 2**30, "pelclip": src, **kw})
 
 
 def even(fmt):
@@ -483,6 +504,9 @@ def test_analyse(t, A, B, fmt):
     t.case(f"{fmt} Analyse unpadded", *(lambda X=X: X.Analyse(bare, blksize=16, overlap=0) for X in (A, B)))
     other = keep(A.Super(src, blksize=8, overlap=4).resize.Point(format=core.query_video_format(src.format.color_family, vs.INTEGER, 16 if src.format.bytes_per_sample == 1 else 8, src.format.subsampling_w, src.format.subsampling_h).id))
     t.refused(f"{fmt} Analyse of a converted super clip", lambda: B.Analyse(other), "converted to another bit depth")
+    # What the properties say of the depth may be right, and the frames still have one that there are no planes for.
+    deep = core.std.BlankClip(src, format=core.query_video_format(vs.GRAY, vs.INTEGER, 17, 0, 0).id).std.CopyFrameProps(A.Super(src, blksize=8, overlap=4, pad=16))
+    t.refused(f"{fmt} Analyse of frames with 17 bits", lambda: B.Analyse(deep), "Invalid super frame metadata")
     # The vectors that a clip brings along are replaced, also in frames that get none.
     s = keep(A.Analyse(A.Super(src, blksize=8, overlap=4, pad=16)))
     for delta in (1, 2): t.case(f"{fmt} Analyse of a vector clip {delta}", *(lambda X=X: X.Analyse(s, delta=-delta) for X in (A, B)), loose=rounded(fmt, False), yardstick=measured(A, s, dict(delta=-delta)))
@@ -537,8 +561,9 @@ def test_recalculate(t, A, B, fmt):
                       ("wider", other(src.std.AddBorders(right=2))), ("higher", other(src.std.AddBorders(bottom=2))), ("deeper", other(src.resize.Point(format=vs.GRAY12))),
                       ("cut", altered(v, NBlkY=lambda p: p["NBlkY"] - 3)), ("cut later", v[:1] + altered(v, NBlkY=lambda p: p["NBlkY"] - 3)[1:]), ("lowest delta", altered(v, DeltaFrame=-2**31))):
         t.case(f"{fmt} Recalculate {what}", *(lambda X=X: X.Recalculate(s, vec) for X in (A, B)), loose=rounded(fmt, False))
-    # An overlap as large as the picture leaves no room for a block. The second one is larger than the padded picture.
-    for (w, h), blk, ov in (((8, 8), 16, 8), ((8, 16), [32, 16], [16, 2])):
+    # An overlap as large as the picture leaves no room for a block. The second one is larger than the padded picture, the last is so
+    # in height only.
+    for (w, h), blk, ov in (((8, 8), 16, 8), ((8, 16), [32, 16], [16, 2]), ((64, 4), 8, [0, 4])):
         s = keep(A.Super(source(fmt, w, h, 3), blksize=[8, 8], overlap=0, pad=[2, 16], pel=1))
         t.case(f"{fmt} Recalculate {w}x{h} without blocks", *(lambda X=X: X.Recalculate(s, A.Analyse(s), blksize=blk, overlap=ov) for X in (A, B)))
 
@@ -667,6 +692,9 @@ def test_masks(t, A, B, fmt):
     timed = ("SADMask", "OcclusionMask")
     for pel, delta, time in itertools.product((1, 2, 4), (-1, 1, 2), (0, 40, 100)):
         both("time", dict(pel=pel), dict(delta=delta), timed, time=time, ml=30)
+    # Blocks that are not as high as wide, for which a vector is not worth as many blocks across as down
+    for blk, ov in ([16, 8], 0), ([16, 8], [8, 0]), ([8, 4], 2):
+        both("time", dict(blksize=blk, overlap=ov), only=timed, time=20, ml=30)
     # Long vectors that run into each other cover many blocks.
     for pel, delta, time in itertools.product((1, 2), (-1, 1), (30, 100)):
         both("strewn", dict(pel=pel), dict(delta=delta), change=lambda s, v: strewn(v), only=timed, time=time, ml=300)
@@ -960,6 +988,57 @@ def between_more(t, A, B, fmt, f, src, kw):
     both("too few blocks later", over=lambda s, v: dict(vectors=[v[0], v[1][:2] + fewer(v[1])[2:]]), **kw)
 
 
+def test_crafted(t, A, B, fmt):
+    """Super and vector clips that a script has changed in one place: nothing may be read that is not there."""
+    # Nearly all cases are the same few blocks, so a single miss counts hundreds of times.
+    t.limit = 1.06
+    src = source(fmt, 64, 48, 3)
+    ssw, ssh, planes = src.format.subsampling_w, src.format.subsampling_h, src.format.num_planes
+    sup = keep(A.Super(src, blksize=8, overlap=4, pad=16))
+    vectors = [keep(A.Analyse(sup, delta=d)) for d in (1, -1)]
+    def both(name, only, s=sup, v=vectors):
+        for f, args in dict(Analyse=(s,), Recalculate=(s, v[:1]), Compensate=(src, s, v[0]), FlowInter=(src, s, v), SADMask=(v[0],), SCDetection=(src, v[0])).items():
+            if f not in only: continue
+            free = f == "Analyse" and shortcuts(lambda: A.Analyse(s))
+            t.case(f"{fmt} crafted {name} {f}", *(lambda X=X: getattr(X, f)(*args) for X in (A, B)), loose=f in ("Analyse", "Recalculate") and rounded(fmt, False), apart=fused(fmt),
+                   yardstick=measured(A, s, {}) if free else None)
+    takes_super, takes_vectors = ("Analyse", "Recalculate", "FlowInter"), ("Recalculate", "Compensate", "FlowInter", "SADMask", "SCDetection")
+    for prefix, clip in (("MVUtensilsSuper", sup), ("MVUtensilsAnalysis", vectors[0])):
+        for k, x in clip.get_frame(0).props.items():
+            if not k.startswith(prefix) or not isinstance(x, int): continue
+            k = k[len(prefix):]
+            for y in (x + 1, x - 1, 0, -1, None):
+                # Told that it has no chroma, such a super clip crashes the original. And it wants all levels, the port those it needs.
+                if clip is sup and (k == "Chroma" and not y and planes == 3 or (k, y) == ("Levels", x + 1)): continue
+                if clip is sup: both(f"super {k}={y}", takes_super, s=altered(sup, prefix, **{k: y}))
+                else: both(f"{k}={y}", takes_vectors, v=[altered(c, **{k: y}) for c in vectors])
+    for k in ("Vectors", "SAD"):
+        for name, change in dict(fewer=lambda x: x[:-1], more=lambda x: x + [0], no=lambda x: None).items():
+            both(f"{name} {k}", takes_vectors, v=[altered(c, **{k: lambda p: change(list(p[k]))}) for c in vectors])
+    # A picture of another size or format than the super clip was made from
+    for name, clip in dict(wider=src.std.AddBorders(right=2), higher=src.std.AddBorders(bottom=2), narrower=src.std.Crop(right=2), lower=src.std.Crop(bottom=2),
+                           deeper=src.resize.Point(format=src.format.replace(bits_per_sample=12, sample_type=vs.INTEGER).id)).items():
+        for f, args in dict(Degrain1=vectors, Compensate=vectors[0], Flow=vectors[0], FlowInter=vectors).items():
+            t.case(f"{fmt} crafted {name} source {f}", *(lambda X=X: getattr(X, f)(clip, sup, args) for X in (A, B)))
+    blank = lambda w, h, f: core.std.BlankClip(width=w, height=h, format=f, length=1).get_frame(0)
+    for level in ("Level0", "Level1"):
+        old = sup.get_frame(0).props["MVUtensilsSuper" + level]
+        old = [old] if planes == 1 else list(old)
+        for i, f in enumerate(old):
+            with_planes = lambda x: altered(sup, "MVUtensilsSuper", **{level: x})
+            other = lambda w, h, form: with_planes(old[:i] + [blank(w, h, form)] + old[i + 1:])
+            both(f"{level} without plane {i}", ("Analyse",), s=with_planes(old[:i] or None))
+            both(f"{level} with a narrow plane {i}", ("Analyse",), s=other(f.width - 1, f.height, f.format.id))
+            both(f"{level} with a low plane {i}", ("Analyse",), s=other(f.width, f.height - 1, f.format.id))
+            # The original reads it as if it had the format of the others.
+            t.refused(f"{fmt} crafted {level} with another format in plane {i}", lambda: B.Analyse(other(f.width, f.height, vs.GRAY16 if fmt.endswith("8") else vs.GRAY8)), "converted to another bit depth")
+    # Padding of which chroma would have half a pixel
+    for k, w, h in ("HPad", 15, 16), ("VPad", 16, 15):
+        if planes == 1 or not (ssw if k == "HPad" else ssh): continue
+        sizes = [(64 + 2 * w, 48 + 2 * h + 1)] + [((64 >> ssw) + 2 * (w >> ssw), (48 >> ssh) + 2 * (h >> ssh) + 1)] * 2
+        both(f"super odd {k}", takes_super, s=altered(sup, "MVUtensilsSuper", Levels=1, Pel=1, HPad=w, VPad=h, Level0=[blank(*x, f.format.id) for x in sizes]))
+
+
 def test_harsh(t, A, B, fmt):
     """Every filter on the largest contrasts there are, for every block size."""
     src = harsh(fmt, 160, 128, 4)
@@ -977,6 +1056,15 @@ def test_harsh(t, A, B, fmt):
             for f, args in (("Degrain1", (src, s[0], v[0])), ("Compensate", (src, s[0], v[0][0])), ("Recalculate", (s[0], v[0][0])), ("SADMask", (v[0][0],)), ("SCDetection", (src, v[0][0]))):
                 kw = {k: x for k, x in wide.items() if f in ("Degrain1", "Compensate") or (k == "thscd1" and f == "SADMask")}
                 t.case(f"{name} {f}", *(lambda X=X: getattr(X, f)(*args, **kw) for X in (A, B)), loose=f == "Recalculate" and rounded(fmt, False))
+
+
+def test_filters(t, A, B, fmt):
+    """The same filters with the same arguments, but for those of Depan."""
+    a, b = ({f.name: (f.signature, f.return_signature) for f in X.functions() if "Depan" not in f.name} for X in (A, B))
+    t.cases += 1
+    if a != b:
+        t.bad += 1
+        print(f"DIFF {fmt} filters: {sorted(set(a.items()) ^ set(b.items()))}", flush=True)
 
 
 TESTS = {k[5:]: v for k, v in list(globals().items()) if k.startswith("test_")}
@@ -1003,6 +1091,14 @@ def main():
             if gcc and name in FUSED and fmt.endswith("S"): t.least = 1e-5
             start = time.time()
             TESTS[name](t, core.mvub if a.digest else core.mvu, core.mvub, fmt)
+            # With all clips of the test gone no frame may be left, whether it was drawn or refused.
+            gc.collect()
+            # The threads of VapourSynth may be about to let go of the last one.
+            late = time.time() + 5
+            while core.used_cache_size > 0 and time.time() < late: time.sleep(0.001)
+            if core.used_cache_size > 0:
+                t.bad += 1
+                print(f"DIFF {fmt} {name}: {core.used_cache_size} bytes of frames were never freed", flush=True)
             note = f", largest relative error {t.worst:.2e}" if fmt.endswith("S") else ""
             if t.passed: note += f", {t.passed} values within the tolerance"
             if t.sads[0] and t.limit < float("inf"):

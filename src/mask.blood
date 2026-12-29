@@ -17,7 +17,7 @@ pub struct Shade {
 
 @derive(Copy)
 struct Spec {
-    vectors: u64
+    vectors: mvu.vs.Clip
     vi: mvu.vs.Info
     layout: mvu.field.Layout
     cut: mvu.field.Cut
@@ -27,7 +27,7 @@ struct Spec {
     blank: f32
 }
 
-pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
+pub fn make(mut m: mvu.filter.Making) -> (Spec, mvu.vs.Info) needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let gamma = m.args.float_at("gamma", 0) ?? 1.0
     mvu.filter.check(std.f32.is_finite(gamma) && gamma >= 0.0, "gamma must be a finite non-negative value")?
     // Even with less than that all but 0 is as bright as can be. Then 1 / `ml` might be infinite, and 0 times that is no number.
@@ -51,7 +51,7 @@ pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails 
     m.uses(vectors, mvu.vs.STRICT_SPATIAL)
     let whole = vi.format.sample == 0
     let shade = Shade { norm, gamma, max: if whole { ((1i32 << vi.format.bits) - 1).to_f64() } else { 1.0 }, whole }
-    m.finish<Spec>(Spec { vectors, vi, layout, cut, shade, part, blank }, vi)
+    (Spec { vectors, vi, layout, cut, shade, part, blank }, vi)
 }
 
 /// The `ml` argument.
@@ -61,17 +61,18 @@ pub fn mvu.filter.Making.ml(m: mvu.filter.Making) -> f32 needs { mvu.vs.Sys } fa
     ml
 }
 
-pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+pub fn request(c: mvu.filter.Call<mvu.filter.First>) needs { mvu.vs.Sys } {
+    let s: Spec = c.spec()
+    c.request(c.n, s.vectors)
+}
+
+pub fn frame(c: mvu.filter.Call<mvu.filter.Second>) -> mvu.vs.Frame needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let v = c.vs
-    let s = c.spec<Spec>()
-    if !c.ready {
-        c.request(c.n, s.vectors)
-        return 0
-    }
+    let s: Spec = c.spec()
     let vf = c.fetch(c.n, s.vectors)
-    defer v.free_frame(vf)
+    defer v.free_frame(move vf)
     let field = mvu.field.load_like(v, vf, c.prefix(), true, s.layout)?
-    let dst = v.new_frame(s.vi.format, s.vi.width, s.vi.height, 0)
+    let dst = v.new_frame(s.vi.format, s.vi.width, s.vi.height, .None)
     let to = mvu.mosaic.area(v, dst, 0)
     if field.usable(s.cut) {
         let shades = match c.id() {
@@ -162,7 +163,7 @@ fn Shade.cover(s: Shade, l: mvu.field.Layout, part: i32, way: i32, i: i32, n: i3
 
 /// Scales the values of the blocks up to the frame.
 @overflow(wrap)
-fn draw(to: mvu.mosaic.Area, z: u64, shades: [f32], a: (mvu.enlarge.Axis, mvu.enlarge.Axis)) needs { mvu.vs.Sys } {
+fn draw(to: mvu.mosaic.Area, z: u64, shades: [f32], a: (mvu.enlarge.Axis, mvu.enlarge.Axis)) needs { std.Unsafe, mvu.vs.Libc } {
     mvu.enlarge.each_row(shades, 1, a.0, a.1, to.w, to.h, if z == 4 { 0.0 } else { 0.5 }) { r =>
         let row = to.at + r.y.to_u64() * to.pitch
         match z {

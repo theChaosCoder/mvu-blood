@@ -8,7 +8,7 @@ pub const DEFAULT_PREFIX: str = "MVUtensils"
 /// Addresses of the callbacks VapourSynth keeps.
 pub extern service Callbacks {
     @c_symbol("mvub_create") fn create() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64)>;
-    @c_symbol("mvub_frame") fn frame() -> std.ffi.CFn<fn(i32, i32, u64, u64, u64, u64, u64) -> u64>;
+    @c_symbol("mvub_frame") fn frame() -> std.ffi.CFn<fn(i32, i32, u64, u64, u64, u64, u64) -> Option<mvu.vs.Frame>>;
     @c_symbol("mvub_free") fn free() -> std.ffi.CFn<fn(u64, u64, u64)>;
 }
 
@@ -16,7 +16,7 @@ pub extern service Callbacks {
 /// overflow) ends only the call, which returns 0 and leaves a code and a text behind.
 pub extern service Guarded {
     fn create(args: u64, out: u64, id: u64, core: u64, api: u64) = "mvub_create_guarded";
-    fn frame(n: i32, reason: i32, inst: u64, ctx: u64, core: u64, api: u64) -> u64 = "mvub_frame_guarded";
+    fn frame(n: i32, reason: i32, inst: u64, ctx: u64, core: u64, api: u64) -> Option<mvu.vs.Frame> = "mvub_frame_guarded";
     fn trap() -> i32 = "blood_last_trap_code";
     fn trap_text() -> u64 = "blood_last_trap_msg";
 }
@@ -90,22 +90,39 @@ pub fn entry(id: u64) -> Entry {
 }
 
 /// Creates one filter. The others, which create several or choose between them, see to that themselves.
-fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, Callbacks } fails { mvu.vs.Bad } {
+fn make(move m: mvu.filter.Making) needs { mvu.vs.Sys, Callbacks } {
     match m.id {
-        SUPER => mvu.supers.make(mut m)?
-        ANALYSE => mvu.analyse.make(mut m, .None)?
-        COMPENSATE => mvu.compensate.make(mut m)?
-        LENGTH_MASK | SAD_MASK | OCCLUSION_MASK => mvu.mask.make(mut m)?
-        SCDETECTION => mvu.scdetection.make(mut m)?
-        FLOW => mvu.flow.make(mut m)?
-        FLOW_BLUR => mvu.blur.make(mut m)?
-        FLOW_INTER => mvu.flowinter.make(mut m)?
-        FLOW_FPS => mvu.flowfps.make(mut m)?
-        _ => mvu.degrain.make(mut m)?
+        SUPER => mvu.filter.end(try mvu.supers.make(mut m), move m)
+        ANALYSE => mvu.filter.end(try mvu.analyse.make(mut m, .None), move m)
+        COMPENSATE => mvu.filter.end(try mvu.compensate.make(mut m), move m)
+        LENGTH_MASK | SAD_MASK | OCCLUSION_MASK => mvu.filter.end(try mvu.mask.make(mut m), move m)
+        SCDETECTION => mvu.filter.end(try mvu.scdetection.make(mut m), move m)
+        FLOW => mvu.filter.end(try mvu.flow.make(mut m), move m)
+        FLOW_BLUR => mvu.filter.end(try mvu.blur.make(mut m), move m)
+        FLOW_INTER => mvu.filter.end(try mvu.flowinter.make(mut m), move m)
+        FLOW_FPS => mvu.filter.end(try mvu.flowfps.make(mut m), move m)
+        _ => mvu.filter.end(try mvu.degrain.make(mut m), move m)
     }
 }
 
-fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+/// The first call for a frame: asks for all that the second will fetch.
+fn request(c: mvu.filter.Call<mvu.filter.First>) needs { mvu.vs.Sys } {
+    match c.id() {
+        SUPER => mvu.supers.request(c)
+        ANALYSE => mvu.analyse.request(c)
+        RECALCULATE => mvu.recalculate.request(c)
+        COMPENSATE => mvu.compensate.request(c)
+        LENGTH_MASK | SAD_MASK | OCCLUSION_MASK => mvu.mask.request(c)
+        SCDETECTION => mvu.scdetection.request(c)
+        FLOW => mvu.flow.request(c)
+        FLOW_BLUR => mvu.blur.request(c)
+        FLOW_INTER => mvu.flowinter.request(c)
+        FLOW_FPS => mvu.flowfps.request(c)
+        _ => mvu.degrain.request(c)
+    }
+}
+
+fn frame(c: mvu.filter.Call<mvu.filter.Second>) -> mvu.vs.Frame needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     match c.id() {
         SUPER => mvu.supers.frame(c)
         ANALYSE => mvu.analyse.frame(c)?
@@ -145,31 +162,44 @@ pub fn create_guarded(args: u64, out: u64, id: u64, core: u64, api: u64) {
             ANALYSE_MANY => mvu.analyse.make_many(a, o)
             RECALCULATE => mvu.recalculate.make_all(a, o)
             DEGRAIN => mvu.degrain.make_any(a, o)
-            _ => {
-                let m = mvu.filter.Making.new(a, o, id)
-                make(mut m) catch { mvu.vs.Bad { why } => m.refuse(why) }
-            }
+            _ => make(mvu.filter.Making.new(a, o, id))
         }
     } }
 }
 
 @c_fn("mvub_frame")
-pub fn on_frame(n: i32, reason: i32, inst: u64, _data: u64, ctx: u64, core: u64, api: u64) -> u64 {
+pub fn on_frame(n: i32, reason: i32, inst: u64, _data: u64, ctx: u64, core: u64, api: u64) -> Option<mvu.vs.Frame> {
     provide { std.Unsafe } { provide { Env } {
+        let v = mvu.vs.Vs { api, core }
         let f = Guarded.frame(n, reason, inst, ctx, core, api)
-        if trapped() is .Some(why) { call(n, reason, inst, ctx, core, api).refuse(why) } else { f }
+        let .Some(why) = trapped() else { return f }
+        v.free_any(move f)
+        // To refuse is the same in both calls.
+        mvu.filter.Call.new<mvu.filter.Second>(v, n, ctx, inst).refuse(why)
+        .None
     } }
 }
 @c_fn("mvub_frame_guarded")
-pub fn frame_guarded(n: i32, reason: i32, inst: u64, ctx: u64, core: u64, api: u64) -> u64 {
+pub fn frame_guarded(n: i32, reason: i32, inst: u64, ctx: u64, core: u64, api: u64) -> Option<mvu.vs.Frame> {
     provide { std.Unsafe } { provide { Env } {
-        if reason != mvu.vs.INITIAL && reason != mvu.vs.READY { return 0 }
-        let c = call(n, reason, inst, ctx, core, api)
-        frame(c) catch { mvu.vs.Bad { why } => c.refuse(why) }
+        let v = mvu.vs.Vs { api, core }
+        match reason {
+            mvu.vs.INITIAL => {
+                request(mvu.filter.Call.new<mvu.filter.First>(v, n, ctx, inst))
+                .None
+            }
+            mvu.vs.READY => {
+                let c = mvu.filter.Call.new<mvu.filter.Second>(v, n, ctx, inst)
+                try { .Some(frame(c)?) } catch {
+                    mvu.vs.Bad { why } => {
+                        c.refuse(why)
+                        .None
+                    }
+                }
+            }
+            _ => .None
+        }
     } }
-}
-fn call(n: i32, reason: i32, inst: u64, ctx: u64, core: u64, api: u64) -> mvu.filter.Call {
-    mvu.filter.Call { vs: mvu.vs.Vs { api, core }, n, ready: reason == mvu.vs.READY, ctx, inst }
 }
 
 @c_fn("mvub_free")

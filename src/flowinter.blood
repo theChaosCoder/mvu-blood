@@ -9,16 +9,18 @@ struct Spec {
     time: i32
 }
 
-pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
+pub fn make(mut m: mvu.filter.Making) -> (Spec, mvu.vs.Info) needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let time = m.args.float_at("time", 0) ?? 50.0
     mvu.filter.check(time >= 0.0 && time <= 100.0, "time must be between 0 and 100%")?
     let recipe = m.recipe(true)?
-    m.finish<Spec>(Spec { recipe, time: (time * 256.0 / 100.0).to_i32() }, recipe.from.vi)
+    (Spec { recipe, time: (time * 256.0 / 100.0).to_i32() }, recipe.from.vi)
 }
 
-pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
-    let s = c.spec<Spec>()
-    if c.ready { return s.recipe.picture(c, c.n, s.time)? }
+pub fn request(c: mvu.filter.Call<mvu.filter.First>) needs { mvu.vs.Sys } {
+    let s: Spec = c.spec()
     s.recipe.request(c, c.n)
-    0
+}
+pub fn frame(c: mvu.filter.Call<mvu.filter.Second>) -> mvu.vs.Frame needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let s: Spec = c.spec()
+    s.recipe.picture(c, c.n, s.time)?
 }

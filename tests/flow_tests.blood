@@ -283,11 +283,13 @@ test "every pixel comes from where its vector leads, and nothing is read outside
     } }
 }
 
-/// Blocks, and a plane for them that takes more than 32 bits to address: 16 sub-pel planes of 40 rows, 8 MiB apart. Only the
-/// pages with pixels may be touched, so the rest takes no memory.
-fn Dice.vast(mut d: Dice) -> (mvu.field.Layout, mvu.pyramid.Plane) needs { std.Unsafe, Pages } {
+/// How far the rows of a vast plane are apart: its places fit 32 bits, but only without a sign, or do not fit.
+const VAST: [u64; 2] = [1 << 22, 1 << 23]
+/// Blocks, and a plane for them: 16 sub-pel planes of 40 rows, 2.5 or 5 GiB. Only the pages with pixels may be touched, so
+/// the rest takes no memory.
+fn Dice.vast(mut d: Dice, pitch: u64) -> (mvu.field.Layout, mvu.pyramid.Plane) needs { std.Unsafe, Pages } {
     let l = mvu.field.Layout { geo: mvu.pyramid.Geometry { w: 32, h: 24, real_w: 32, real_h: 24, hpad: 8, vpad: 8, pel: 4, levels: 1, xr: 1, yr: 1, bits: 16 }, grid: mvu.pyramid.Grid { bx: 8, by: 8 }, nx: 4, ny: 3, delta: 1 }
-    let p = mvu.pyramid.Plane { pitch: 1 << 23, sub: 40 << 23, w: 32, h: 24, hpad: 8, vpad: 8, pel: 4, bytes: 2 }
+    let p = mvu.pyramid.Plane { pitch, sub: 40 * pitch, w: 32, h: 24, hpad: 8, vpad: 8, pel: 4, bytes: 2 }
     p.at = blank(16 * p.sub, 0)
     d.mapped.push((p.at, 16 * p.sub))
     for row in 0u64..640u64 {
@@ -341,22 +343,26 @@ test "rows whose vector changes at any pixel, between vectors up to the corners 
     } }
 }
 
-test "planes that take more than 32 bits to address are fetched from, too" {
+test "planes that take 32 bits to address, or more, are fetched from, too" {
     provide { std.Unsafe } { provide { Pages, mvu.vs.Libc } {
-        let d = Dice { state: 1 }
-        let v = d.vast()
-        let f = d.vectors(v.0, 0)
-        let layers = mvu.flow.Layers.new(v.0)
-        layers.add_vectors(f)
-        for part in [256i32, 77] {
-            let way = mvu.flow.Way { layer: 0, part }
-            layers.each_row(v.0.gray()) { _p, r =>
-                let to = d.room(64)
-                mvu.flow.fetch(2, v.1, r, way, to)
-                for x in 0u64..32u64 { assert get(2, to, x) == plain_fetch(f, (1, 1), v.1, way, x.to_i32(), r.y) }
+        for pitch in VAST {
+            let d = Dice { state: 1 }
+            let v = d.vast(pitch)
+            // Any vectors, or all the same, into the last of the sub-pel planes
+            for f in [d.vectors(v.0, 0), field(v.0, Vec.filled<mvu.field.Mv>(12, mvu.field.Mv { x: 3, y: 3 }))] {
+                let layers = mvu.flow.Layers.new(v.0)
+                layers.add_vectors(f)
+                for part in [256i32, 77] {
+                    let way = mvu.flow.Way { layer: 0, part }
+                    layers.each_row(v.0.gray()) { _p, r =>
+                        let to = d.room(64)
+                        mvu.flow.fetch(2, v.1, r, way, to)
+                        for x in 0u64..32u64 { assert get(2, to, x) == plain_fetch(f, (1, 1), v.1, way, x.to_i32(), r.y) }
+                    }
+                }
             }
+            d.release()
         }
-        d.release()
     } }
 }
 

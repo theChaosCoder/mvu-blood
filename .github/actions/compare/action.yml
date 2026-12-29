@@ -31,6 +31,9 @@ runs:
     - name: Load and unload
       shell: bash
       run: python -X faulthandler tests/unload.py ${{ inputs.plugin }}
+    - name: Nothing left behind
+      shell: bash
+      run: python -X faulthandler tests/leaks.py --plugin ${{ inputs.plugin }} --fmt YUV420P8
     - name: Speed
       shell: bash
       run: PYTHONUTF8=1 python bench/versus.py ${{ inputs.plugin }} --frames 10 | tee -a "$GITHUB_STEP_SUMMARY"

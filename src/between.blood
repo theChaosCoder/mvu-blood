@@ -32,7 +32,7 @@ pub fn Recipe.second(r: Recipe, n: i32) -> (i32, bool) {
 }
 
 /// Asks for all that the picture between frame `n` and its second may need.
-pub fn Recipe.request(r: Recipe, c: mvu.filter.Call, n: i32) needs { mvu.vs.Sys } {
+pub fn Recipe.request(r: Recipe, c: mvu.filter.Call<mvu.filter.First>, n: i32) needs { mvu.vs.Sys } {
     let s = r.from
     let (to, exists) = r.second(n)
     c.request(n, s.clip)
@@ -46,20 +46,20 @@ pub fn Recipe.request(r: Recipe, c: mvu.filter.Call, n: i32) needs { mvu.vs.Sys 
 }
 
 /// The forward vectors of frame `fore` and the backward ones of frame `back`, or none if not both are usable.
-fn Recipe.vectors(r: Recipe, c: mvu.filter.Call, fore: i32, back: i32) -> Vec<mvu.field.Field> needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+fn Recipe.vectors(r: Recipe, c: mvu.filter.Call<mvu.filter.Second>, fore: i32, back: i32) -> Vec<mvu.field.Field> needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let s = r.from
     let both: Vec<mvu.field.Field> = [c.field(fore, s.vectors[1], s.layout)?, c.field(back, s.vectors[0], mvu.field.Layout { delta: r.ahead(), ..s.layout })?]
     if both[0].usable(s.cut) && both[1].usable(s.cut) { both } else { [] }
 }
-fn mvu.filter.Call.field(c: mvu.filter.Call, n: i32, vectors: u64, layout: mvu.field.Layout) -> mvu.field.Field needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+fn mvu.filter.Call.field(c: mvu.filter.Call<mvu.filter.Second>, n: i32, vectors: mvu.vs.Clip, layout: mvu.field.Layout) -> mvu.field.Field needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let f = c.fetch(n, vectors)
-    defer c.vs.free_frame(f)
+    defer c.vs.free_frame(move f)
     mvu.field.load_like(c.vs, f, c.prefix(), true, layout)?
 }
 
 /// The picture `time` 256ths of the way from frame `n` to its second: a frame of its own, or `n` itself.
 @overflow(wrap)
-pub fn Recipe.picture(r: Recipe, c: mvu.filter.Call, n: i32, time: i32) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad }
+pub fn Recipe.picture(r: Recipe, c: mvu.filter.Call<mvu.filter.Second>, n: i32, time: i32) -> mvu.vs.Frame needs { mvu.vs.Sys } fails { mvu.vs.Bad }
     requires time >= 0 && time <= 256
 {
     let v = c.vs
@@ -71,10 +71,10 @@ pub fn Recipe.picture(r: Recipe, c: mvu.filter.Call, n: i32, time: i32) -> u64 n
     }
     let src = c.fetch(n, s.clip)
     if !r.blend { return src }
-    defer v.free_frame(src)
+    defer v.free_frame(move src)
     let ref = c.fetch(to, s.clip)
-    defer v.free_frame(ref)
-    let dst = v.new_frame(s.vi.format, s.vi.width, s.vi.height, src)
+    defer v.free_frame(move ref)
+    let dst = v.new_frame(s.vi.format, s.vi.width, s.vi.height, .Some(src))
     for p in 0..s.vi.format.planes {
         let a = mvu.mosaic.area(v, dst, p)
         for y in 0..a.h.to_u64() { blend(s.vi.format.bytes.to_u64(), a.at + y * a.pitch, a.w.to_u64(), v.read_ptr(src, p) + y * v.stride(src, p), v.read_ptr(ref, p) + y * v.stride(ref, p), time) }
@@ -83,13 +83,13 @@ pub fn Recipe.picture(r: Recipe, c: mvu.filter.Call, n: i32, time: i32) -> u64 n
 }
 
 /// The same from pixels moved along the vectors `ways`.
-fn Recipe.moved(r: Recipe, c: mvu.filter.Call, n: i32, to: i32, time: i32, ways: Vec<mvu.field.Field>) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+fn Recipe.moved(r: Recipe, c: mvu.filter.Call<mvu.filter.Second>, n: i32, to: i32, time: i32, ways: Vec<mvu.field.Field>) -> mvu.vs.Frame needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let v = c.vs
     let s = r.from
     let f1 = c.fetch(n, s.super)
-    defer v.free_frame(f1)
+    defer v.free_frame(move f1)
     let f2 = c.fetch(to, s.super)
-    defer v.free_frame(f2)
+    defer v.free_frame(move f2)
     let first = mvu.pyramid.load_like(v, f1, c.prefix(), 1, s.geo)?
     let second = mvu.pyramid.load_like(v, f2, c.prefix(), 1, s.geo)?
     let others = if r.more { r.vectors(c, n, to)? } else { [] }
@@ -99,8 +99,8 @@ fn Recipe.moved(r: Recipe, c: mvu.filter.Call, n: i32, to: i32, time: i32, ways:
     layers.add(covered(ways[0], r.norm, time))
     layers.add(covered(ways[1], r.norm, 256 - time))
     let src = c.fetch(n, s.clip)
-    defer v.free_frame(src)
-    let dst = v.new_frame(s.vi.format, s.vi.width, s.vi.height, src)
+    defer v.free_frame(move src)
+    let dst = v.new_frame(s.vi.format, s.vi.width, s.vi.height, .Some(src))
     let sheets: Vec<Sheet> = []
     for p in 0..s.vi.format.planes { sheets.push(Sheet { to: mvu.mosaic.area(v, dst, p), first: first.plane(0, p), second: second.plane(0, p) }) }
     draw(layers, s.vi, time, sheets)
@@ -140,8 +140,9 @@ fn draw(l: mvu.flow.Layers, vi: mvu.vs.Info, time: i32, sheets: [Sheet]) needs {
     let back = mvu.flow.Way { layer: 2, part: 256 - time }
     // Six rows of samples or masks. `Row.bytes` writes up to 31 more than there are pixels.
     let size = (vi.width.to_u64() + 32) * z
-    let room = mvu.vs.Libc.malloc(6 * size)
-    defer mvu.vs.Libc.free(room)
+    let taken = mvu.vs.room(6 * size)
+    defer taken.free()
+    let room = taken.at()
     let x = Rows { fore: room, back: room + size, fore2: room + 2 * size, back2: room + 3 * size, fore_mask: room + 4 * size, back_mask: room + 5 * size }
     l.each_row(vi) { p, r =>
         let s = sheets[p.to_u64()]
