@@ -368,7 +368,7 @@ pub fn paint(to: Area, z: u64, x: f32) needs { std.Unsafe } {
 /// the mean of `n` blocks, weighted by the `n` values in `weights` that belong to it and add up to 256; one alone needs
 /// none. `find` gets the number of a row of blocks and a table to fill with their addresses: `n` for each block.
 @overflow(wrap)
-pub fn lay(z: u64, to: Area, g: mvu.pyramid.Grid, nx: i32, ny: i32, windows: u64, bits: i32, n: u64, pitch: u64, weights: [u16], find: (i32, mut [u64]) -> ()) needs { mvu.vs.Sys }
+pub fn lay(z: u64, to: Area, g: mvu.pyramid.Grid, nx: i32, ny: i32, windows: u64, bits: i32, n: u64, pitch: u64, weights: [u16], find: (i32, mut [u64]) -> ()) needs { std.Unsafe, mvu.vs.Libc }
     requires n >= 1 && n <= 51 && nx > 0 && ny > 0 && (n == 1 || weights.len() == (nx * ny).to_u64() * n)
     requires g.known()
     requires to.w <= nx * (g.bx - g.ox) + g.ox && to.h <= ny * (g.by - g.oy) + g.oy

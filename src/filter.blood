@@ -67,7 +67,7 @@ pub fn end<S: std.Copy>(made: Result<(S, mvu.vs.Info), mvu.vs.Bad>, move m: Maki
 }
 
 /// A NUL-terminated copy of `s`.
-fn c_text(s: str) -> mvu.vs.Room needs { mvu.vs.Sys } {
+fn c_text(s: str) -> mvu.vs.Room needs { std.Unsafe, mvu.vs.Libc } {
     let n = s.len()
     let room = mvu.vs.room(n + 1)
     for i in 0..n { mvu.px.wr<u8>(room.at() + i, s.byte(i)) }
@@ -100,7 +100,7 @@ pub fn Making.node_at(mut m: Making, key: str, i: i32) -> mvu.vs.Clip needs { mv
 pub fn Making.node(mut m: Making, key: str) -> mvu.vs.Clip needs { mvu.vs.Sys } fails { mvu.vs.Bad } { m.node_at(key, 0)? }
 
 /// `bytes` bytes that live as long as the filter; to be asked for once.
-pub fn Making.tables(mut m: Making, bytes: u64) -> u64 needs { mvu.vs.Sys }
+pub fn Making.tables(mut m: Making, bytes: u64) -> u64 needs { mvu.vs.Libc }
     requires m.tables.len_linear() == 0
     ensures { r => r != 0 }
 {

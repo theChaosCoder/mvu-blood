@@ -163,7 +163,7 @@ fn Shade.cover(s: Shade, l: mvu.field.Layout, part: i32, way: i32, i: i32, n: i3
 
 /// Scales the values of the blocks up to the frame.
 @overflow(wrap)
-fn draw(to: mvu.mosaic.Area, z: u64, shades: [f32], a: (mvu.enlarge.Axis, mvu.enlarge.Axis)) needs { mvu.vs.Sys } {
+fn draw(to: mvu.mosaic.Area, z: u64, shades: [f32], a: (mvu.enlarge.Axis, mvu.enlarge.Axis)) needs { std.Unsafe, mvu.vs.Libc } {
     mvu.enlarge.each_row(shades, 1, a.0, a.1, to.w, to.h, if z == 4 { 0.0 } else { 0.5 }) { r =>
         let row = to.at + r.y.to_u64() * to.pitch
         match z {

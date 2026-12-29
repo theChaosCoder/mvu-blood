@@ -95,6 +95,9 @@ PYTHON=path/to/venv/bin/python tests/run.sh build/mvub.so
   yet: `pip install git+https://github.com/myrsloik/mvutensils@09c4fb0` builds it, with Clang or GCC and FFTW.
   With `--digest DIR` it writes checksums of the port's results instead, which must be the same on every system. Each release
   has passed both on all three.
+- `tests/traps.py` counts the checks for overflow, bounds and null that the compiler has left in the fastest loops. If a change
+  brings them back, no pixel is different, but a filter can lose half of its speed. It needs an ARM Mac and a plugin built with
+  `--symbols`.
 - `tests/unload.py` lets VapourSynth unload the plugin while threads that used it live on.
 - `tests/leaks.py` runs the cases of `compare.py` with the port alone, and clips whose properties are missing or of another kind.
   Nothing may be left when VapourSynth frees the core, no frame that a filter was given may change, and several threads must get
@@ -102,7 +105,8 @@ PYTHON=path/to/venv/bin/python tests/run.sh build/mvub.so
 - `blood test` does not know the original. It checks the vector kernels against plain formulas on random blocks, and
   properties that must hold in any case: the weights of overlapping blocks add up at every pixel, those of `Degrain` to 256,
   and no vector that passes the validation leads out of the padded planes. The first and the last go through every block size.
-  Whatever the kernels read or write there lies between two pages of memory that nobody may touch.
+  Whatever the kernels read or write there lies between two pages of memory that nobody may touch. The buffers that the plugin
+  gets for itself do not: `blood test --release --asan` watches them, too, but takes minutes.
 - Where there are few enough cases, the tests try all of them: all pairs of samples for SAD, every share of a vector, the place
   every vector leads to, the divisions of `FlowBlur`, and the times of the first 260,000 new frames, three hours of film, at all
   usual frame rates.

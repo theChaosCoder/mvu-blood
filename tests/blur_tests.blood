@@ -59,29 +59,31 @@ test "every pixel is the mean of those that its vectors pass, and nothing is rea
     } }
 }
 
-test "planes that take more than 32 bits to address are blurred, too" {
+test "planes that take 32 bits to address, or more, are blurred, too" {
     provide { std.Unsafe } { provide { Pages, mvu.vs.Libc } {
-        let d = Dice { state: 1 }
-        let v = d.vast()
-        let l = v.0
-        let p = v.1
-        let desk = d.desk(32)
-        let good = true
-        for part in [256i32, 77] {
-            let fore = d.vectors(l, 0)
-            let back = d.vectors(l, 1)
-            let layers = mvu.flow.Layers.new(l)
-            layers.add_vectors(fore)
-            layers.add_vectors(back)
-            let ways = (dense(fore, (1, 1)), dense(back, (1, 1)))
-            layers.each_row(l.gray()) { _p, r =>
-                let to = d.room(64)
-                mvu.blur.smear(2, p, r.y, 32, desk, mvu.blur.trace(p, r, desk), mvu.blur.Shutter { part, gap: 256 }, to)
-                for x in 0i32..32i32 { good = good && get(2, to, x.to_u64()) == plain_smear(p, x, r.y, [ways.0.at(x, r.y), ways.1.at(x, r.y)], part.to_i64(), 1) }
+        for pitch in VAST {
+            let d = Dice { state: 1 }
+            let v = d.vast(pitch)
+            let l = v.0
+            let p = v.1
+            let desk = d.desk(32)
+            let good = true
+            for part in [256i32, 77] {
+                let fore = d.vectors(l, 0)
+                let back = d.vectors(l, 1)
+                let layers = mvu.flow.Layers.new(l)
+                layers.add_vectors(fore)
+                layers.add_vectors(back)
+                let ways = (dense(fore, (1, 1)), dense(back, (1, 1)))
+                layers.each_row(l.gray()) { _p, r =>
+                    let to = d.room(64)
+                    mvu.blur.smear(2, p, r.y, 32, desk, mvu.blur.trace(p, r, desk), mvu.blur.Shutter { part, gap: 256 }, to)
+                    for x in 0i32..32i32 { good = good && get(2, to, x.to_u64()) == plain_smear(p, x, r.y, [ways.0.at(x, r.y), ways.1.at(x, r.y)], part.to_i64(), 1) }
+                }
             }
+            assert good
+            d.release()
         }
-        assert good
-        d.release()
     } }
 }
 
