@@ -32,13 +32,14 @@ pub linear struct Making {
     pub prefix: str
     out: mvu.vs.Map
     nodes: Vec<mvu.vs.Node>
-    tables: u64
+    /// None or one.
+    tables: Vec<mvu.vs.Room>
     deps: Vec<mvu.vs.Dep>
 }
 
 /// Starts on filter `id`.
 pub fn Making.new(args: mvu.vs.Map, out: mvu.vs.Map, id: u64) -> Making needs { mvu.vs.Sys } {
-    Making { vs: args.vs, args, id, prefix: args.text("prefix") ?? mvu.DEFAULT_PREFIX, out, nodes: Vec.new_linear<mvu.vs.Node>(), tables: 0, deps: [] }
+    Making { vs: args.vs, args, id, prefix: args.text("prefix") ?? mvu.DEFAULT_PREFIX, out, nodes: Vec.new_linear<mvu.vs.Node>(), tables: Vec.new_linear<mvu.vs.Room>(), deps: [] }
 }
 
 /// Hands the filter to VapourSynth, whose instance then owns the nodes, or reports why it cannot be created and lets go of them.
@@ -47,30 +48,31 @@ pub fn end<S: std.Copy>(made: Result<(S, mvu.vs.Info), mvu.vs.Bad>, move m: Maki
     let name = mvu.entry(id).name
     match made {
         .Ok(x) => {
-            let head = Head { id, nodes: [0; 64], count: 0, prefix: c_text(prefix), tables }
+            let head = Head { id, nodes: [0; 64], count: 0, prefix: c_text(prefix).into_raw(), tables: 0 }
+            for t in move tables { head.tables = t.into_raw() }
             for n in move nodes {
                 head.nodes[head.count] = n.into_raw()
                 head.count += 1
             }
-            let inst = mvu.vs.Libc.malloc(std.mem.size_of<Instance<S>>())
+            let inst = mvu.vs.room(std.mem.size_of<Instance<S>>()).into_raw()
             mvu.px.wr<Instance<S>>(inst, Instance { head, spec: x.0 })
             vs.create_filter(out, name, x.1, mvu.Callbacks.frame().raw(), mvu.Callbacks.free().raw(), deps, inst)
         }
         .Err(bad) => {
             out.set_error("$name: ${bad.why}")
             for n in move nodes { vs.free_node(move n) }
-            mvu.vs.Libc.free(tables)
+            for t in move tables { t.free() }
         }
     }
 }
 
 /// A NUL-terminated copy of `s`.
-fn c_text(s: str) -> u64 needs { mvu.vs.Sys } {
+fn c_text(s: str) -> mvu.vs.Room needs { mvu.vs.Sys } {
     let n = s.len()
-    let p = mvu.vs.Libc.malloc(n + 1)
-    for i in 0..n { mvu.px.wr<u8>(p + i, s.byte(i)) }
-    mvu.px.wr<u8>(p + n, 0)
-    p
+    let room = mvu.vs.room(n + 1)
+    for i in 0..n { mvu.px.wr<u8>(room.at() + i, s.byte(i)) }
+    mvu.px.wr<u8>(room.at() + n, 0)
+    room
 }
 
 pub fn release_instance(v: mvu.vs.Vs, inst: u64) needs { mvu.vs.Sys } {
@@ -99,11 +101,13 @@ pub fn Making.node(mut m: Making, key: str) -> mvu.vs.Clip needs { mvu.vs.Sys } 
 
 /// `bytes` bytes that live as long as the filter; to be asked for once.
 pub fn Making.tables(mut m: Making, bytes: u64) -> u64 needs { mvu.vs.Sys }
-    requires m.tables == 0
+    requires m.tables.len_linear() == 0
     ensures { r => r != 0 }
 {
-    m.tables = mvu.vs.Libc.malloc(bytes)
-    m.tables
+    let room = mvu.vs.room(bytes)
+    let at = room.at()
+    m.tables.push_linear(move room)
+    at
 }
 
 /// Names a clip the filter will request frames from.

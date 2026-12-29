@@ -62,7 +62,7 @@ fn Studio.args(s: Studio, j: Job) -> u64 needs { Stage } {
         match a.1 {
             .Whole { x } => set(args, a.0, WHOLE, x.map { v => v.to_u64() }, false)
             .Real { x } => set(args, a.0, REAL, x.map { v => std.f64.to_bits(v) }, false)
-            .Text { x } => set(args, a.0, TEXT, [mvu.filter.c_text(x)], false)
+            .Text { x } => set(args, a.0, TEXT, [mvu.filter.c_text(x).into_raw()], false)
             .Clips { x } => {
                 let clips = x.map { name => s.clip(name) }
                 for c in clips { let _ = refer(c, 0, 1) }
@@ -147,7 +147,7 @@ fn Studio.changed(s: Studio, name: str, n: i32, key: str, kind: i32) -> u64 need
     let new = ours(new_frame(s.v.core, old.format, old.w, old.h, 0, old.sheets))
     let props = mvu.px.rd<Frame>(new).props
     copy(old.props, props)
-    let k = mvu.filter.c_text(key)
+    let k = mvu.filter.c_text(key).into_raw()
     let at = entry_of(props, k)
     mvu.vs.Libc.free(k)
     if at != 0 {

@@ -118,8 +118,8 @@ fn build<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, s: Spec, src: mvu.vs.Frame, pel:
     }
     let gray = v.gray(f.sample, f.bits)
     // Twice the width of level 1, which may be larger than half of level 0 by its padding.
-    let tmp = mvu.vs.Libc.malloc(((g.w + g.hpad) * f.bytes).to_u64())
-    defer mvu.vs.Libc.free(tmp)
+    let tmp = mvu.vs.room(((g.w + g.hpad) * f.bytes).to_u64())
+    defer tmp.free()
     // Planes of a clip that already is a super clip would otherwise stay in front of the new ones.
     let old = 0i32
     while keys.delete("Level$old") { old += 1 }
@@ -146,7 +146,7 @@ fn build<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, s: Spec, src: mvu.vs.Frame, pel:
                 extend<T>(p, 0, w, h)
                 if pel is .Some(f) { split<T>(p, v.read_ptr(f, plane), v.stride(f, plane), w, h) } else { refine<T>(p, s.sharp, f.bits, small) }
             } else {
-                reduce<T>(p, below, s.rfilter, small, tmp)
+                reduce<T>(p, below, s.rfilter, small, tmp.at())
                 extend<T>(p, 0, p.w, p.h)
             }
         }

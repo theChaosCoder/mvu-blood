@@ -140,8 +140,9 @@ fn draw(l: mvu.flow.Layers, vi: mvu.vs.Info, time: i32, sheets: [Sheet]) needs {
     let back = mvu.flow.Way { layer: 2, part: 256 - time }
     // Six rows of samples or masks. `Row.bytes` writes up to 31 more than there are pixels.
     let size = (vi.width.to_u64() + 32) * z
-    let room = mvu.vs.Libc.malloc(6 * size)
-    defer mvu.vs.Libc.free(room)
+    let taken = mvu.vs.room(6 * size)
+    defer taken.free()
+    let room = taken.at()
     let x = Rows { fore: room, back: room + size, fore2: room + 2 * size, back2: room + 3 * size, fore_mask: room + 4 * size, back_mask: room + 5 * size }
     l.each_row(vi) { p, r =>
         let s = sheets[p.to_u64()]

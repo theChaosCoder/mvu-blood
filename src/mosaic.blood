@@ -377,8 +377,9 @@ pub fn lay(z: u64, to: Area, g: mvu.pyramid.Grid, nx: i32, ny: i32, windows: u64
     let by = g.by.to_u64()
     let step_x = (g.bx - g.ox).to_u64()
     let step_y = (g.by - g.oy).to_u64()
-    let own = mvu.vs.Libc.malloc((bx * by + 32) * z)
-    defer mvu.vs.Libc.free(own)
+    let block = mvu.vs.room((bx * by + 32) * z)
+    defer block.free()
+    let own = block.at()
     let count = nx.to_u64()
     let blocks: Vec<u64> = Vec.filled(count * n, 0)
     let some = if n > 1 { count * n } else { 0 }
@@ -404,8 +405,9 @@ pub fn lay(z: u64, to: Area, g: mvu.pyramid.Grid, nx: i32, ny: i32, windows: u64
     let size = weight_size(z)
     let step = (count * step_x + g.ox.to_u64() + 32) * size * (if z == 2 { 2 } else { 1 })
     // The rows of one row of blocks; those that the next one overlaps move to the top.
-    let sums = mvu.vs.Libc.malloc(step * by)
-    defer mvu.vs.Libc.free(sums)
+    let rows = mvu.vs.room(step * by)
+    defer rows.free()
+    let sums = rows.at()
     let kept = 0u64
     let small = z == 2 && bits <= SMALL
     let y = 0i32

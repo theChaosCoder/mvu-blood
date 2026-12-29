@@ -86,8 +86,9 @@ pub fn frame(c: mvu.filter.Call<mvu.filter.Second>) -> mvu.vs.Frame needs { mvu.
     let layers = mvu.flow.Layers.new(s.layout)
     layers.add_vectors(fore)
     layers.add_vectors(back)
-    let desk = Desk.new(s.vi.width.to_u64())
-    defer mvu.vs.Libc.free(desk.at)
+    let room = mvu.vs.room(Desk.size(s.vi.width.to_u64()))
+    defer room.free()
+    let desk = Desk.over(room.at(), s.vi.width.to_u64())
     let seen = mvu.flow.Seen { low: 0, right: 0, bottom: 0 }
     layers.each_row(s.vi) { p, r =>
         let to = mvu.mosaic.area(v, dst, p)
@@ -113,8 +114,6 @@ struct Desk {
 }
 /// The numbers go on behind the row, for whoever takes them in groups.
 const MORE: u64 = 32
-@overflow(wrap)
-fn Desk.new(w: u64) -> Desk needs { mvu.vs.Libc } { Desk.over(mvu.vs.Libc.malloc(Desk.size(w)), w) }
 @overflow(wrap)
 fn Desk.size(w: u64) -> u64 { 20 * (w + MORE) + 8 * MOST.to_u64() }
 @overflow(wrap)

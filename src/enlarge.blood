@@ -91,9 +91,9 @@ fn room(layers: u64, across: Axis, w: i32) -> u64 { (3 * layers + 1) * reach(acr
 /// whole numbers to be rounded.
 @inline @overflow(wrap)
 pub fn each_row(values: [f32], layers: u64, across: Axis, down: Axis, w: i32, h: i32, half: f32, go: Row -> ()) needs { std.Unsafe, mvu.vs.Libc } {
-    let rows = mvu.vs.Libc.malloc(room(layers, across, w))
-    defer mvu.vs.Libc.free(rows)
-    each_row_at(rows, values, layers, across, down, w, h, half, go)
+    let rows = mvu.vs.room(room(layers, across, w))
+    defer rows.free()
+    each_row_at(rows.at(), values, layers, across, down, w, h, half, go)
 }
 @inline @overflow(wrap)
 fn each_row_at(rows: u64, values: [f32], layers: u64, across: Axis, down: Axis, w: i32, h: i32, half: f32, go: Row -> ()) needs { std.Unsafe }

@@ -39,6 +39,22 @@ pub extern service Libc {
     fn memset(d: u64, c: i32, n: u64) -> u64 = "memset";
 }
 
+/// Memory from `malloc`. On every path it has to go exactly once, or the compiler refuses: back with `free`, or into an instance
+/// with `into_raw`.
+@repr(transparent)
+pub linear struct Room { priv at: u64 }
+pub fn room(bytes: u64) -> Room needs { Libc } { Room.sure(Libc.malloc(bytes)) }
+/// Where there is no more memory the call ends here.
+fn Room.sure(at: u64) -> Room
+    requires at != 0
+{ Room { at } }
+pub fn Room.at(r: Room) -> u64 { r.at }
+pub fn Room.into_raw(move r: Room) -> u64 {
+    let Room { at } = r
+    at
+}
+pub fn Room.free(move r: Room) needs { Libc } { Libc.free(r.into_raw()) }
+
 /// Everything a filter body needs: the host table, libc's memory functions and raw addresses.
 pub bundle Sys = { Host, Libc, std.Unsafe }
 

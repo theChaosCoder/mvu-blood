@@ -144,7 +144,7 @@ fn add(core: u64, at: u64, by: i64) -> i64 needs { Stage } {
 fn complain(core: u64, what: str) needs { Stage } {
     let _ = Locks.lock(core + LOCK)
     let l = mvu.px.rd<Ledger>(core)
-    if l.wrong == 0 { mvu.px.wr<u64>(core + WRONG, mvu.filter.c_text(what)) }
+    if l.wrong == 0 { mvu.px.wr<u64>(core + WRONG, mvu.filter.c_text(what).into_raw()) }
     let _ = Locks.unlock(core + LOCK)
 }
 /// Counts a call that may fail. Tells whether this one does.
@@ -324,12 +324,12 @@ fn put_in(map: u64, key: u64, kind: i32, values: u64, n: i32, append: bool) need
         return
     }
     let _ = cut_out(map, key)
-    let e = Entry { next: mvu.px.rd<Dict>(map).first, key: mvu.filter.c_text(mvu.vs.text_at(key)), kind, count: n, values: room }
+    let e = Entry { next: mvu.px.rd<Dict>(map).first, key: mvu.filter.c_text(mvu.vs.text_at(key)).into_raw(), kind, count: n, values: room }
     mvu.px.wr<u64>(map + 8, made<Entry>(e))
 }
 /// The same for a key and values of our own.
 fn set(map: u64, key: str, kind: i32, values: [u64], append: bool) needs { Stage } {
-    let k = mvu.filter.c_text(key)
+    let k = mvu.filter.c_text(key).into_raw()
     let room = mvu.vs.Libc.malloc(8 * (values.len() + 1))
     for i in 0..values.len() { mvu.px.wr<u64>(room + 8 * i, values[i]) }
     put_in(map, k, kind, room, values.len().to_i32(), append)
@@ -345,7 +345,7 @@ fn copy(from: u64, to: u64) needs { Stage } {
         for i in 0..e.count.to_u64() {
             let x = mvu.px.rd<u64>(new.values + 8 * i)
             match e.kind {
-                TEXT => mvu.px.wr<u64>(new.values + 8 * i, mvu.filter.c_text(mvu.vs.text_at(x)))
+                TEXT => mvu.px.wr<u64>(new.values + 8 * i, mvu.filter.c_text(mvu.vs.text_at(x)).into_raw())
                 CLIP | FRAME => { let _ = refer(x, 0, 1) }
                 _ => {}
             }
@@ -680,13 +680,13 @@ pub fn vs_refuse(text: u64, at: u64) {
     provide { std.Unsafe } { provide { Parts } {
         let v = mvu.px.rd<Visit>(at)
         mvu.vs.Libc.free(v.error)
-        mvu.px.wr<Visit>(at, Visit { error: mvu.filter.c_text(mvu.vs.text_at(text)), ..v })
+        mvu.px.wr<Visit>(at, Visit { error: mvu.filter.c_text(mvu.vs.text_at(text)).into_raw(), ..v })
     } }
 }
 @c_fn("mvub_vs_set_error")
 pub fn vs_set_error(map: u64, text: u64) {
     provide { std.Unsafe } { provide { Parts } {
-        let error = mvu.filter.c_text(mvu.vs.text_at(text))
+        let error = mvu.filter.c_text(mvu.vs.text_at(text)).into_raw()
         clear(map)
         mvu.px.wr<Dict>(map, Dict { error, ..mvu.px.rd<Dict>(map) })
     } }
