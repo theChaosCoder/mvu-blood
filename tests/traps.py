@@ -19,6 +19,7 @@ MOST = [
     (r"blur\.smear", r"std/ffi/ptr\.blood", 25),
     (r"flow\.pick", r"std/ffi/ptr\.blood", 5),
     (r"flow\.fetch", r"src/", 5),
+    (r"flow\.pick", r"src/", 36),
     (r"blur\.(smear|trace)", r"src/", 62),
     (r"mosaic\.finish", r"src/", 12),
     (r"mosaic\.(add|put)\w+", r"src/", 1800),

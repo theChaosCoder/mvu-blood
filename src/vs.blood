@@ -151,8 +151,8 @@ pub fn Vs.free_all(v: Vs, move fs: Vec<Option<Frame>>) needs { Sys } { for f in 
 pub fn Vs.info(v: Vs, c: Clip) -> Info needs { Sys } { std.ffi.Ptr.from_raw<Info>(Host.p_p(slot(v.api, 10), c.at)).read() }
 pub fn Vs.format(v: Vs, f: Frame) -> Format needs { Sys } { std.ffi.Ptr.from_raw<Format>(Host.p_p(slot(v.api, 24), f.at)).read() }
 pub fn Vs.copy_frame(v: Vs, f: Frame) -> Frame needs { Sys } { Frame.sure(Host.p_pp(slot(v.api, 18), f.at, v.core)) }
-pub fn Vs.props(v: Vs, f: Frame) -> Map needs { Sys } { Map { vs: v, at: Host.p_p(slot(v.api, 19), f.at) } }
-pub fn Vs.props_mut(v: Vs, f: Frame) -> Map needs { Sys } { Map { vs: v, at: Host.p_p(slot(v.api, 20), f.at) } }
+pub fn Vs.props(v: Vs, f: Frame) -> Props from { f } needs { Sys } { Props { map: Map { vs: v, at: Host.p_p(slot(v.api, 19), f.at) }, frame: f } }
+pub fn Vs.props_mut(v: Vs, f: Frame) -> Props from { f } needs { Sys } { Props { map: Map { vs: v, at: Host.p_p(slot(v.api, 20), f.at) }, frame: f } }
 pub fn Vs.stride(v: Vs, f: Frame, plane: i32) -> u64 needs { Sys } { Host.p_pi(slot(v.api, 21), f.at, plane) }
 pub fn Vs.read_ptr(v: Vs, f: Frame, plane: i32) -> u64 needs { Sys } { Host.p_pi(slot(v.api, 22), f.at, plane) }
 pub fn Vs.write_ptr(v: Vs, f: Frame, plane: i32) -> u64 needs { Sys } { Host.p_pi(slot(v.api, 23), f.at, plane) }
@@ -277,12 +277,21 @@ pub fn Map.give_frame(m: Map, key: str, move f: Frame, mode: i32) needs { Sys } 
     let _ = Host.set_ptr(slot(m.vs.api, 78), m.at, "$key\0", at, mode)
 }
 
-/// The entries of a map whose names start with a prefix.
-pub struct Keys {
-    pub map: Map
-    pub prefix: str
+/// The properties of a frame. The compiler refuses to let go of that before their last use.
+@derive(Copy)
+pub struct Props {
+    map: Map
+    frame: view Frame
 }
-pub fn Map.under(m: Map, prefix: str) -> Keys { Keys { map: m, prefix: prefix.clone() } }
+pub fn Props.set_int(p: Props, key: str, x: i64) needs { Sys } { p.map.set_int(key, x) }
+
+/// Those whose names start with a prefix.
+pub struct Keys {
+    map: Map
+    frame: view Frame
+    prefix: str
+}
+pub fn Props.under(p: Props, prefix: str) -> Keys from { p } { Keys { map: p.map, frame: p.frame, prefix: prefix.clone() } }
 pub fn Keys.set_int(k: Keys, key: str, x: i64) needs { Sys } { k.map.set_int("${k.prefix}$key", x) }
 pub fn Keys.int(k: Keys, key: str) -> i32 needs { Sys } { k.map.int("${k.prefix}$key", 0) }
 pub fn Keys.count(k: Keys, key: str) -> i32 needs { Sys } { k.map.count("${k.prefix}$key") }

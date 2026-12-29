@@ -264,13 +264,15 @@ test "whichever call fails while a filter works, it holds nothing afterwards but
 
 /// Values for an argument of a type in VapourSynth's notation: those that filters take, those that they refuse, and none.
 fn values(kind: str, of: Studio) -> Vec<Given> {
-    let whole = [std.i64.MIN, -1i64, 0, 1, 2, 3, 4, 16, 200]
+    let whole = [std.i64.MIN, -1i64, 0, 1, 2, 3, 4, 8, 16, 200]
     let real = [-1.0f64, 0.0, 0.5, 70.0, 1e30, std.f64.NAN, std.f64.INFINITY]
     let out: Vec<Given> = []
     if kind.starts_with("int") { for x in whole { out.push(.Whole { x: [x] }) } }
     if kind.starts_with("float") { for x in real { out.push(.Real { x: [x] }) } }
-    if kind == "data" { out.push(.Text { x: "Other" }) }
+    if kind == "data" { for x in ["Other", mvu.DEFAULT_PREFIX] { out.push(.Text { x: x.clone() }) } }
     if kind == "int[]" { for x in whole { for y in whole { out.push(.Whole { x: [x, y] }) } } }
+    // As many as `Degrain` has weights.
+    if kind == "int[]" { for n in [3u64, 5] { out.push(.Whole { x: Vec.from_fn(n) { i => i.to_i64() } }) } }
     if kind == "float[]" { for x in real { for y in real { out.push(.Real { x: [x, y] }) } } }
     if kind.starts_with("vnode") { for c in of.clips { out.push(.Clips { x: [c.0.clone()] }) } }
     if kind == "vnode[]" { for c in of.clips { for d in of.clips { out.push(.Clips { x: [c.0.clone(), d.0.clone()] }) } } }

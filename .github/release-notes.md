@@ -19,4 +19,4 @@ clean = core.mvub.Degrain(clip, sup, vectors, thsad=300)
 
 The namespace is `mvub`, so the original can stay loaded. Names and arguments are the same. On a Mac, allow what the browser has downloaded first: `xattr -d com.apple.quarantine mvub.dylib`.
 
-Each file was held against the original on its own system, with about 29,000 cases, and all three files give the same results.
+Each file was held against the original on its own system, with about 41,000 cases, and all three files give the same results.

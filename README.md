@@ -67,8 +67,10 @@ For 8 to 16 bits the results are the same bit for bit, and so are the error mess
   else.
 - Super clips whose properties were altered by hand may be refused with another message, or only when the damaged level is used.
   Where such clips, or vectors that are not whole numbers, make the original crash, the port goes on or refuses them.
-- `Compensate` follows vectors of 2^23 steps and more, for which the original calculates with too few bits. Refused are super clips
-  whose frames have 17 to 31 bits, and a `pad` for which 32 bits are not enough.
+- `Compensate` follows vectors of 2^23 steps and more, for which the original calculates with too few bits. Super clips whose
+  frames have 17 to 31 bits are refused, which the original takes for 16.
+- `Super` refuses a `pad` with which a row takes 2^28 bytes or more, or a plane 2^31 rows or more, those between the pixels counted.
+  With most of these the original ends the process at the first frame.
 - Float SATD adds its coefficients in another order. The last digits differ, and a few blocks may settle on another vector.
 - On CPUs with AVX-512 and on ARM the original rounds floats in two more places in another way: in the SADs, which may rarely lead
   to another vector, and in `FlowInter`, `FlowFPS` and `FlowBlur`. The port gives what the original gives with AVX2.
@@ -106,10 +108,11 @@ Against the original, and in the real VapourSynth:
 
 By the compiler:
 
-- References to frames and nodes, memory from `malloc` and a filter in the making are linear types: `blood check` refuses code with
-  a path, errors included, on which one is forgotten, released twice or used after it went. The planes of a super clip are tied to
-  their frame, so nothing reads one that is gone. A filter cannot fetch frames in the call that should request them either.
-  Not covered are bare addresses of pixels, what a finished filter holds, and traps, which skip the releases.
+- References to frames and nodes, memory from `malloc` and a filter in the making are linear types: `blood check` refuses code
+  with a path, errors included, on which one is forgotten, released twice or used after it went. The properties of a frame and
+  the planes of a super clip are tied to it, so nothing reads them once it is gone. A filter cannot fetch frames in the call
+  that should request them either. Not covered are bare addresses, the `Clip` of a node, which may outlive that, what a finished
+  filter holds, and traps, which skip the releases.
 - Functions that run once a frame, plane or row state what they need and promise (`requires`, `ensures`), also in the finished
   plugin. A broken promise becomes an error of that frame, "internal error, please report it", and not a wrong picture.
 
@@ -118,7 +121,7 @@ By `blood test`, which does not know the original:
 - `tests/host_tests.blood` runs every filter in `tests/stand_in.blood`, a stand-in for VapourSynth that counts who holds what. It
   lets one call after the other fail and tries good and bad values for every argument. Whatever happens, a filter must release
   what it holds, fetch only what it has requested, and write only to frames of its own. What all frames of a filter share, its
-  settings and tables, lies in memory that can only be read, so a write to it ends the test even when no other thread is near.
+  settings and tables, can only be read by every other frame, so a write to it ends the test even when no other thread is near.
   `blood test --release --asan --skip-tag counts` looks for wrong addresses in whole filters, and `--tsan -k threads` for races
   between four threads. Both see only what the tests run.
 - `tests/search_tests.blood` holds the motion search against `tests/plain_search.blood`, which leaves nothing out and is easy to

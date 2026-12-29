@@ -394,7 +394,10 @@ def test_super(t, A, B, fmt):
     for kw in (dict(pad=0), dict(pad=[1, 2, 3]), dict(pel=3), dict(sharp=3), dict(rfilter=-1), dict(blksize=5), dict(overlap=5), dict(overlap=-2),
                dict(overlap=1), dict(pad=3), dict(pad=[3, 4]), dict(pad=[4, 3]), dict(pelclip=src), dict(pelclip=src, pel=1)):
         both("errors", **{"blksize": 8, "overlap": 4, **kw})
-    for pad in (2**30, 2**31 - 2, [2**30, 2], [2, 2**30]): t.refused(f"{fmt} Super with pad={pad}", lambda: B.Super(src, blksize=8, overlap=4, pad=pad), "pad is too large")
+    for pad, pel in ((2**30, 2), (2**31 - 2, 2), ([2**27, 2], 1), ([2, 2**30], 1), ([2, 2**28], 2), ([2, 2**26], 4)):
+        t.refused(f"{fmt} Super with pad={pad}, pel={pel}", lambda: B.Super(src, blksize=8, overlap=4, pad=pad, pel=pel), "pad is too large")
+    # All that is wrong with a pelclip comes first.
+    for kw in (dict(pel=1), dict(pel=2), dict(pel=2, pelclip=src.resize.Point(format=vs.GRAY12))): both("errors", **{"blksize": 8, "overlap": 4, "pad": 2**30, "pelclip": src, **kw})
 
 
 def even(fmt):
@@ -1035,6 +1038,9 @@ def main():
             TESTS[name](t, core.mvub if a.digest else core.mvu, core.mvub, fmt)
             # With all clips of the test gone no frame may be left, whether it was drawn or refused.
             gc.collect()
+            # The threads of VapourSynth may be about to let go of the last one.
+            late = time.time() + 5
+            while core.used_cache_size > 0 and time.time() < late: time.sleep(0.001)
             if core.used_cache_size > 0:
                 t.bad += 1
                 print(f"DIFF {fmt} {name}: {core.used_cache_size} bytes of frames were never freed", flush=True)

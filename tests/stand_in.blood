@@ -70,6 +70,8 @@ struct Frame {
     props: u64
     /// Copies of a frame share these.
     sheets: [u64; 3]
+    /// 1 for one that is only to be looked at, although nobody else has it.
+    closed: i32
 }
 /// The memory of a plane, between two pages that nobody may touch.
 @repr(C) @derive(Copy)
@@ -92,7 +94,7 @@ struct Clip {
     get: u64
     release: u64
     inst: u64
-    /// What its frames get in place of `inst`, and the size of that.
+    /// What every other frame gets in place of `inst`, and the size of that.
     sealed: (u64, u64)
     deps: [Need; 8]
     count: u64
@@ -190,6 +192,16 @@ fn lend(x: u64) -> u64 needs { Stage } {
     x
 }
 /// Takes one of the plugin's own back, and keeps it if `kept` is 1. Tells whether nobody has one now.
+/// A frame that the plugin does not get for a request. In VapourSynth it may have the last reference to that, so it gets a copy, of
+/// which nothing is left as soon as it lets go.
+fn lend_alone(f: u64) -> u64 needs { Stage } {
+    let x = mvu.px.rd<Frame>(f)
+    let new = new_frame(x.held.core, x.format, x.w, x.h, 0, x.sheets)
+    let y = mvu.px.rd<Frame>(new)
+    copy(x.props, y.props)
+    mvu.px.wr<Frame>(new, Frame { closed: 1, ..y })
+    new
+}
 fn returned(x: u64, kept: i64, how: str) -> bool needs { Stage } {
     let c = refer(x, -1, kept)
     if c.lent < 0 { complain(mvu.px.rd<u64>(x), "$how what it does not hold") }
@@ -226,7 +238,7 @@ fn format_of(family: i32, sample: i32, bits: i32, ssw: i32, ssh: i32) -> mvu.vs.
 fn new_frame(core: u64, format: mvu.vs.Format, w: i32, h: i32, props: u64, from: [u64; 3]) -> u64 needs { Stage } {
     let fits = format.planes == (if format.family == mvu.vs.GRAY { 1 } else { 3 }) && w > 0 && h > 0 && w % (1i32 << format.ssw) == 0 && h % (1i32 << format.ssh) == 0
     if !fits { complain(core, "makes a frame that cannot be") }
-    let f = Frame { held: held(core, 0), format, w, h, props: made<Dict>(Dict { core, first: 0, error: 0 }), sheets: from }
+    let f = Frame { held: held(core, 0), format, w, h, props: made<Dict>(Dict { core, first: 0, error: 0 }), sheets: from, closed: 0 }
     for p in 0..format.planes {
         let i = p.to_u64()
         if from[i] != 0 { let _ = add(core, from[i], 1) } else {
@@ -251,7 +263,7 @@ fn drop_frame(f: u64) needs { Stage } {
 fn written(f: u64) -> Frame needs { Stage } {
     let x = mvu.px.rd<Frame>(f)
     let c = refer(f, 0, 0)
-    if c.lent != 1 || c.kept != 0 { complain(x.held.core, "writes to a frame that is not its own") }
+    if c.lent != 1 || c.kept != 0 || x.closed != 0 { complain(x.held.core, "writes to a frame that is not its own") }
     x
 }
 
@@ -486,14 +498,16 @@ fn draw(v: mvu.vs.Vs, clip: u64, n: i32, lost: bool) -> u64 needs { Stage } {
     let c = mvu.px.rd<Clip>(clip)
     let at = made<Visit>(Visit { core: v.core, clip, n, reason: mvu.vs.INITIAL, error: 0, count: 0, asked: [Ask { node: 0, n: 0 }; 32] })
     defer mvu.vs.Libc.free(at)
-    let early = Plugin.frame(c.get, n, mvu.vs.INITIAL, c.sealed.0, 0, at, v.core, v.api)
+    // By turns the copy that nobody can write to, and the instance itself, around which a sanitizer sees each byte too many.
+    let inst = if n % 2 == 0 { c.sealed.0 } else { c.inst }
+    let early = Plugin.frame(c.get, n, mvu.vs.INITIAL, inst, 0, at, v.core, v.api)
     let first = mvu.px.rd<Visit>(at)
     if early != 0 || first.error != 0 || first.count == 0 { complain(v.core, "does not begin with requests alone") }
     let missing = lost
     for a in first.asked[0..first.count] { if frame_of(a.node, a.n.to_i32()) == 0 { missing = true } }
     let reason = if missing { FAILED } else { mvu.vs.READY }
     mvu.px.wr<Visit>(at, Visit { reason, ..first })
-    let f = Plugin.frame(c.get, n, reason, c.sealed.0, 0, at, v.core, v.api)
+    let f = Plugin.frame(c.get, n, reason, inst, 0, at, v.core, v.api)
     let error = mvu.px.rd<Visit>(at).error
     defer mvu.vs.Libc.free(error)
     if (f != 0 || error != 0) && missing { complain(v.core, "does not leave a lost request at that") }
@@ -681,7 +695,7 @@ pub fn vs_first(n: i32, x: u64, text: u64, _size: i32) -> u64 {
     provide { std.Unsafe } { provide { Parts } {
         used(x)
         let f = if failing(mvu.px.rd<u64>(x)) { 0 } else { frame_of(x, n) }
-        if f != 0 { return lend(f) }
+        if f != 0 { return lend_alone(f) }
         mvu.px.wr<[u8; 5]>(text, b"none\0")
         0
     } }
@@ -783,7 +797,7 @@ pub fn vs_get_node(map: u64, key: u64, i: i32, err: u64) -> u64 {
 pub fn vs_get_frame(map: u64, key: u64, i: i32, err: u64) -> u64 {
     provide { std.Unsafe } { provide { Parts } {
         let at = value_of(map, key, FRAME, i, err)
-        if at == 0 { 0 } else { lend(mvu.px.rd<u64>(at)) }
+        if at == 0 { 0 } else { lend_alone(mvu.px.rd<u64>(at)) }
     } }
 }
 @c_fn("mvub_vs_get_array") pub fn vs_get_array(map: u64, key: u64, err: u64) -> u64 { provide { std.Unsafe } { provide { Parts } { value_of(map, key, WHOLE, 0, err) } } }

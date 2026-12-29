@@ -192,8 +192,10 @@ overflows near 2^31 as well (read), but there the frames come without vectors, a
 
 ### 37. `Super` takes a padding that does not fit into 32 bits (shown, in version 12)
 
-`SuperPyramid.cpp:85`. The size of the padded plane is the picture's plus twice `pad`, in 32 bits. From about `pad=2^30` on it is
-negative, for which VapourSynth ends the process at the first frame.
+`SuperPyramid.cpp:85`, `:86`, `:92`. The size of the padded plane is the picture's plus twice `pad`, and the height is then
+multiplied by `pel` twice, all in 32 bits. From about 2^30 / `pel`^2 on, which is 2^28 by default, it is negative, for which
+VapourSynth ends the process at the first frame. Larger ones can wrap to a positive size again. Then the filter writes outside of
+the frame, and the process crashes.
 
 *The port refuses such a `pad`.*
 
