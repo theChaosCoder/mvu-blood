@@ -237,7 +237,8 @@ def checksum(x):
 
 def spared(name, value):
     """The value of a property, without the line below level 0 that is never written."""
-    return [np.asarray(x[0])[:-1] for x in (value if isinstance(value, (list, tuple)) else [value])] if name.endswith("SuperLevel0") else value
+    if not name.endswith("SuperLevel0"): return value
+    return [np.asarray(x[0])[:-1] if isinstance(x, vs.VideoFrame) else x for x in (value if isinstance(value, (list, tuple)) else [value])]
 
 
 class Report:
