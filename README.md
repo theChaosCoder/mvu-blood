@@ -1,6 +1,6 @@
 # mvutensils in Blood
 
-A port of [mvutensils](https://github.com/myrsloik/mvutensils) v11, the motion vector filters for
+A port of [mvutensils](https://github.com/myrsloik/mvutensils) v12, the motion vector filters for
 [VapourSynth](https://www.vapoursynth.com), from C++ to [Blood](https://github.com/anomalyco/blood). The Depan filters
 are not part of it.
 
@@ -36,6 +36,8 @@ branch [`fast`](https://github.com/theChaosCoder/mvu-blood/tree/fast), whose sea
 | `windows-x64` | AVX2, Windows 10 or 11, and the Visual C++ runtime, as VapourSynth does |
 | `macos-arm64` | macOS 15 |
 
+Releases whose number begins with 11 follow version 11 of the original.
+
 macOS refuses to load what a browser has downloaded, until `xattr -d com.apple.quarantine mvub.dylib` allows it.
 
 ## Building
@@ -59,36 +61,23 @@ blood build mvutensils_blood --emit cdylib --opt 3 -o build/mvub.so
 
 For 8 to 16 bits the results are the same bit for bit, and so are the error messages. Exceptions:
 
-- `Super` replaces the planes of an earlier `Super` instead of storing its own behind them. Chroma levels that shrink to nothing
-  on tiny clips are filled with 0 and not left as the memory was; no filter reads them.
-- The vertical sub-pel filter stays within planes of fewer than 6 rows.
-- `Analyse` stays within the chroma planes also with `pad=2`, where some coarse levels of subsampled clips are smaller than its
-  search allows for.
-- Super clips without padding are refused. `Super` makes none.
-- `Degrain` does not copy planes that it does not process.
-- `Degrain`, `Compensate` and the flow filters refuse vector clips whose blocks do not cover the picture. The first two also
-  refuse blocks outside of the super clip, the flow filters blocks of an odd size on a subsampled one. No clip of `Analyse` or
-  `Recalculate` is like that. But `Recalculate` makes clips without any block of pictures no larger than the overlap. `Degrain`
-  refuses those, where the original returns a picture that it never wrote.
-- `FlowInter` asks for the second frame only if it blends.
-- `FlowFPS` refuses frame rates whose product does not fit in 64 bits. The original crashes there, or counts wrong.
-- `FlowInter` and `FlowFPS` treat a `delta` close to 2^31 like any other that leads beyond the end of the clip.
-- An unreadable vector clip is reported as a vector clip, not as a super clip.
+- `FlowFPS` with `num` or `den` 0, which means twice the rate, refuses clips of 2^62 frames per second and more with another
+  message, since twice that does not fit in 64 bits.
 - Float SATD adds its coefficients in another order. The last digits differ, and a few blocks may settle on another vector.
 - On CPUs with AVX-512 and on ARM the original rounds floats in two more places in another way: in the SADs, which may rarely lead
   to another vector, and in `FlowInter`, `FlowFPS` and `FlowBlur`. The port gives what the original gives with AVX2.
-- The original on PyPI for Linux is built with GCC, which rounds floats otherwise than Clang in `Super` and `Degrain`: the last
+- The original's wheels for Linux are built with GCC, which rounds floats otherwise than Clang in `Super` and `Degrain`: the last
   digits differ, by 4e-6 of the value at most, or of 0.01 where it is smaller. The port gives what the original built with Clang
   gives. All other float results were equal in the tests.
 - `SADMask` and `OcclusionMask` with a `gamma` other than 1 may be a step off on Windows and Macs, also with 8 to 16 bits, where
   the original calculates less exactly than on Linux.
 - The plugin stays in memory until the process ends, also when VapourSynth unloads it: Blood's runtime could not be removed
   without a crash.
-- With a negative `lsad` of great size the original's penalties are undefined. The port does on ARM, too, what x86 makes of them.
 
 The port gives the same bits on every system, floats included.
 
-Oddities of the original are kept. [UPSTREAM-FINDINGS.md](UPSTREAM-FINDINGS.md) lists them, with programs that show them.
+Oddities of the original are kept. [UPSTREAM-FINDINGS.md](UPSTREAM-FINDINGS.md) lists them, with programs that show them, and
+what version 12 has fixed of what turned up in version 11.
 
 ## Tests
 
@@ -97,8 +86,9 @@ blood check && blood lint && blood test --release
 PYTHON=path/to/venv/bin/python tests/run.sh build/mvub.so
 ```
 
-- `tests/compare.py` runs both plugins side by side, about 2800 cases in each of ten formats, and compares every pixel,
-  property and error message. It needs Python with VapourSynth, numpy and the original (`pip install vapoursynth-mvutensils`).
+- `tests/compare.py` runs both plugins side by side, about 2900 cases in each of ten formats, and compares every pixel,
+  property and error message. It needs Python with VapourSynth, numpy and version 12 of the original. PyPI does not have that
+  yet: `pip install git+https://github.com/myrsloik/mvutensils@09c4fb0` builds it, with Clang or GCC and FFTW.
   With `--digest DIR` it writes checksums of the port's results instead, which must be the same on every system. Each release
   has passed both on all three.
 - `tests/unload.py` lets VapourSynth unload the plugin while threads that used it live on.

@@ -857,8 +857,7 @@ def between_more(t, A, B, fmt, f, src, kw):
     both("prefix", dict(prefix="Other"), dict(prefix="Other"), prefix="Other", **kw)
     both("scene change", of=keep(source(fmt, 64, 48, 3) + source(fmt, 64, 48, 3, seed=9)), **{**kw, "thscd1": 400})
     both("luma", first=dict(chroma=False), **kw)
-    # From a delta of 2^31 - 5 on, the original's frame numbers overflow.
-    for delta in (4, 5, 9, 2**31 - 6): both("far", first=dict(delta=delta), **kw)
+    for delta in (4, 5, 9, 2**31 - 6, 2**31 - 5, 2**31 - 1): both("far", first=dict(delta=delta), **kw)
     both("other clip", clip=src.std.FlipVertical().std.SetFrameProps(mark=5), **kw)
     both("longer clips", over=lambda s, v: dict(clip=src[:3]), **kw)
     # Vectors that some frames lack: both ways have to be there, for the pixels as for what helps where they are covered

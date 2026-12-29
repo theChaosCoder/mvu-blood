@@ -1,8 +1,8 @@
-The motion vector filters of [mvutensils](https://github.com/myrsloik/mvutensils) v11 for VapourSynth, ported to [Blood](https://github.com/anomalyco/blood), without the Depan filters.
+The motion vector filters of [mvutensils](https://github.com/myrsloik/mvutensils) v12 for VapourSynth, ported to [Blood](https://github.com/anomalyco/blood), without the Depan filters.
 
 **This is the exact port, made from the branch `main`:** with 8 to 16 bits it gives the original's results bit for bit, and with float samples nearly everywhere. The [differences](https://github.com/theChaosCoder/mvu-blood#differences-from-the-original) are few and small: last digits of floats, and on Windows and Macs a step in masks with a `gamma`. The release named `-fast` searches in less time, but finds other vectors.
 
-Speed of `Super` + `AnalyseMany` + `Degrain` with radius 2 against the original, 1080p with 8 bits, one thread: 122 % on a Ryzen 9600X with a real video, 160 % on an Apple M4 with a synthetic one. The [readme](https://github.com/theChaosCoder/mvu-blood#speed) has all filters.
+Speed of `Super` + `AnalyseMany` + `Degrain` with radius 2 against the original, 1080p with 8 bits, one thread: 122 % on a Ryzen 9600X with a real video (version 11), 160 % on an Apple M4 with a synthetic one. The [readme](https://github.com/theChaosCoder/mvu-blood#speed) has all filters.
 
 | File | Needs |
 |---|---|
@@ -19,4 +19,4 @@ clean = core.mvub.Degrain(clip, sup, vectors, thsad=300)
 
 The namespace is `mvub`, so the original can stay loaded. Names and arguments are the same. On a Mac, allow what the browser has downloaded first: `xattr -d com.apple.quarantine mvub.dylib`.
 
-Each file was held against the original from PyPI on its own system, with about 28,000 cases, and all three files give the same results.
+Each file was held against the original on its own system, with about 29,000 cases, and all three files give the same results.

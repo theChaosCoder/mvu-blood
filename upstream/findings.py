@@ -1,6 +1,6 @@
 """Shows, with the original mvutensils alone, what UPSTREAM-FINDINGS.md describes.
 
-The numbers are those of the document. Usage: findings.py [--port mvub.so] [numbers]; with --port the port is looked at instead.
+With version 11 it shows the flaws, with version 12 what became of them. The numbers are those of the document. Usage: findings.py [--port mvub.so] [numbers]; with --port the port is looked at instead.
 """
 import subprocess
 import sys
@@ -35,8 +35,14 @@ def error(f):
     try:
         r = f()
         (r[0] if isinstance(r, list) else r).get_frame(0)
-    except vs.Error as e: return f"error: {e}"
+    except vs.Error as e: return " ".join(f"error: {e}".split())
     return "accepted"
+
+
+def tell(f):
+    """Runs what prints for itself; an error of the plugin is a result as well."""
+    try: f()
+    except vs.Error as e: print("    error:", e)
 
 
 def alone(name):
@@ -160,8 +166,8 @@ def n9():
     print("    pelclip of a wrong size with pel=1:", error(lambda: X.Super(c, blksize=8, overlap=0, pel=1, pelclip=c.resize.Point(100, 90))))
     s = X.Super(c, blksize=8, overlap=0)
     print("    Degrain1(planes=2) on GRAY:", error(lambda: X.Degrain1(c, s, [X.Analyse(s, delta=x) for x in (1, -1)], planes=2)))
-    meander()
-    lengths()
+    tell(meander)
+    tell(lengths)
 
 
 def meander():
@@ -224,8 +230,7 @@ def n19():
         del junk, f
     print("    20 calls on the same clip gave", len(seen), "different planes")
 
-def n20():
-    "Flow takes vector clips whose blocks don't cover the picture, and reads outside of its planes"
+def short_grid():
     c = core.std.BlankClip(width=1920, height=1080, format=vs.GRAY8, length=2, color=100)
     s = X.Super(c, blksize=8, overlap=0, pel=1)
     def one_row(n, f):
@@ -237,8 +242,13 @@ def n20():
         return g
     v = X.Analyse(s)
     v = v.std.ModifyFrame(v, one_row)
-    if error(lambda: X.Flow(c, s, v)) != "accepted": return print("   ", error(lambda: X.Flow(c, s, v)))
-    print("    rows with something else in a picture that is 100 everywhere:", int((luma(X.Flow(c, s, v)) != 100).any(1).sum()))
+    if error(lambda: X.Flow(c, s, v)) != "accepted": return print(error(lambda: X.Flow(c, s, v)))
+    print("rows with something else in a picture that is 100 everywhere:", int((luma(X.Flow(c, s, v)) != 100).any(1).sum()))
+
+
+def n20():
+    "Flow takes vector clips whose blocks don't cover the picture, and reads outside of its planes"
+    print("   ", alone("short_grid"))
 
 
 def n21():
@@ -246,10 +256,11 @@ def n21():
     ramp = np.tile(np.arange(64, 192, 2, dtype=np.uint8), (64, 1))
     c = clip([ramp] * 3)
     s = X.Super(c, blksize=8, overlap=0, pel=1)
-    for x in (-1, 1):
-        v = [with_vectors(X.Analyse(s, delta=d), lambda bx, by, x=x * d: (x, 0)) for d in (1, -1)]
-        r = [(int(luma(f, 1)[32, 32]) - 128) / 2 for f in (X.Compensate(c, s, v[0], time=50), X.Flow(c, s, v[0], time=50), X.FlowInter(c, s, v, time=50))]
-        print(f"    half of a backward vector of {x:2d}: Compensate {r[0]:+} pixels, Flow {r[1]:+}; FlowInter, half way between two frames, {r[2]:+}")
+    for time in (50, 75):
+        for x in (-1, 1):
+            v = [with_vectors(X.Analyse(s, delta=d), lambda bx, by, x=x * d: (x, 0)) for d in (1, -1)]
+            r = [(int(luma(f, 1)[32, 32]) - 128) / 2 for f in (X.Compensate(c, s, v[0], time=time), X.Flow(c, s, v[0], time=time), X.FlowInter(c, s, v, time=time))]
+            print(f"    {time} % of a backward vector of {x:2d}: Compensate {r[0]:+} pixels, Flow {r[1]:+}; FlowInter, as far between two frames, {r[2]:+}")
 
 
 def n22():
@@ -357,5 +368,5 @@ elif __name__ == "__main__":
     tests = {int(k[1:]): v for k, v in list(globals().items()) if k[0] == "n" and k[1:].isdigit()}
     for n in [int(a) for a in sys.argv[1:]] or sorted(tests):
         print(f"{n}. {tests[n].__doc__}")
-        try: tests[n]()
+        try: tell(tests[n])
         except Exception as e: print("    FAILED:", type(e).__name__, e)
