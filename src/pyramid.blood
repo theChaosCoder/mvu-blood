@@ -181,7 +181,7 @@ pub fn Geometry.base(g: Geometry, plane: i32) -> Plane {
 /// The same plane one level further up.
 pub fn Plane.above(p: Plane, g: Geometry) -> Plane { Plane { w: halved(p.w, g.xr, p.hpad), h: halved(p.h, g.yr, p.vpad), pel: 1, ..p } }
 /// The plane as laid out in a frame. The kernels take pitches that `mvu.px.span` leaves as they are.
-pub fn Plane.placed(p: Plane, v: mvu.vs.Vs, frame: u64, at: u64) -> Plane needs { mvu.vs.Sys }
+pub fn Plane.placed(p: Plane, v: mvu.vs.Vs, frame: mvu.vs.Frame, at: u64) -> Plane needs { mvu.vs.Sys }
     requires at != 0
     ensures { r => r.pitch >= (p.full_w() * p.bytes).to_u64() && r.pitch == mvu.px.span(r.pitch) }
 {
@@ -191,6 +191,8 @@ pub fn Plane.placed(p: Plane, v: mvu.vs.Vs, frame: u64, at: u64) -> Plane needs 
 
 /// A super clip frame: its geometry and the planes of the levels loaded.
 pub struct Pyramid {
+    /// The frame that the planes live as long as. The compiler refuses to let go of it before the last use of the pyramid.
+    frame: Option<view mvu.vs.Frame> = .None
     pub geo: Geometry
     /// The grid `Super` padded the picture for.
     pub grid: Grid
@@ -201,10 +203,10 @@ pub fn Pyramid.plane(p: Pyramid, level: i32, plane: i32) -> Plane
     requires level >= 0 && plane >= 0 && plane < 3
 { p.planes[(level * 3 + plane).to_u64()] }
 
-/// Reads a super clip frame, `levels` levels at most. The planes live as long as the frame.
-pub fn load(v: mvu.vs.Vs, frame: u64, prefix: str, levels: i32) -> Pyramid needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+/// Reads a super clip frame, `levels` levels at most.
+pub fn load(v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str, levels: i32) -> Pyramid needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let keys = v.props(frame).under("${prefix}Super")
-    let p = Pyramid { geo: Geometry {}, grid: Grid {}, planes: [] }
+    let p = Pyramid { frame: .Some(frame), geo: Geometry {}, grid: Grid {}, planes: [] }
     p.geo.each { key, mut x => x = keys.int(key) }
     p.grid.each { key, mut x => x = keys.int(key) }
     let g = p.geo
@@ -218,10 +220,9 @@ pub fn load(v: mvu.vs.Vs, frame: u64, prefix: str, levels: i32) -> Pyramid needs
         for plane in 0i32..3i32 {
             let want = if level == 0 { g.base(plane) } else { p.plane(level - 1, plane).above(g) }
             if plane < g.planes() {
-                let f = keys.frame_at("Level$level", plane)
-                mvu.filter.check(f != 0, "Plane data missing in super frame metadata")?
+                let .Some(f) = keys.frame_at("Level$level", plane) else { fail mvu.vs.Bad { why: "Plane data missing in super frame metadata" } }
                 // The super clip frame keeps its own reference, so this one can go at once.
-                defer v.free_frame(f)
+                defer v.free_frame(move f)
                 mvu.filter.check(v.format(f).bytes == want.bytes, "the super clip was converted to another bit depth")?
                 // In 64 bits, since nothing says that the sizes are true.
                 let w = want.w.to_i64() + 2 * want.hpad.to_i64()
@@ -241,15 +242,16 @@ pub fn load(v: mvu.vs.Vs, frame: u64, prefix: str, levels: i32) -> Pyramid needs
 }
 
 /// The same, for a frame of a clip whose first frame had the geometry `first`.
-pub fn load_like(v: mvu.vs.Vs, frame: u64, prefix: str, levels: i32, first: Geometry) -> Pyramid needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+pub fn load_like(v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str, levels: i32, first: Geometry) -> Pyramid needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let p = load(v, frame, prefix, levels)?
     mvu.filter.check(p.geo == first, "a super clip frame was made with different Super arguments than its first frame")?
     p
 }
 
 /// What the first frame of a super clip says about it.
-pub fn describe(v: mvu.vs.Vs, node: u64, prefix: str) -> Pyramid needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+pub fn describe(v: mvu.vs.Vs, node: mvu.vs.Clip, prefix: str) -> Pyramid needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let f = v.first_frame(node, "super")?
-    defer v.free_frame(f)
-    load(v, f, prefix, 0)?
+    defer v.free_frame(move f)
+    let p = load(v, f, prefix, 0)?
+    Pyramid { geo: p.geo, grid: p.grid, planes: [] }
 }

@@ -6,7 +6,7 @@ pub const ARGS: str = "super:vnode;blksize:int[]:opt;levels:int:opt;search:int:o
 
 @derive(Copy)
 struct Spec {
-    clip: u64
+    clip: mvu.vs.Clip
     frames: i32
     geo: mvu.pyramid.Geometry
     layout: mvu.field.Layout
@@ -24,7 +24,7 @@ pub fn lambda_of(m: mvu.filter.Making, area: i64, bits: i32) -> i64 needs { mvu.
 }
 
 /// `delta` stands in for the argument if given.
-pub fn make(mut m: mvu.filter.Making, delta: Option<i32>) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
+pub fn make(mut m: mvu.filter.Making, delta: Option<i32>) -> (Spec, mvu.vs.Info) needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let a = m.args
     let clip = m.node("super")?
     let vi = m.vs.info(clip)
@@ -66,7 +66,7 @@ pub fn make(mut m: mvu.filter.Making, delta: Option<i32>) needs { mvu.vs.Sys, mv
     let layout = mvu.field.lay_out(sup.geo, grid, a.flag("chroma", true) && vi.format.family != mvu.vs.GRAY, off)?
     layout.geo.levels = levels_of(layout, a.int("levels", 0), sup.geo.levels)?
     m.uses(clip, mvu.vs.GENERAL)
-    m.finish<Spec>(Spec { clip, frames: vi.frames, geo: sup.geo, layout, rules }, vi)
+    (Spec { clip, frames: vi.frames, geo: sup.geo, layout, rules }, vi)
 }
 
 /// How many levels to search: `want` of them, or for 0 and below all but `-want`.
@@ -104,31 +104,30 @@ pub fn make_many(args: mvu.vs.Map, out: mvu.vs.Map) needs { mvu.vs.Sys, mvu.Call
     for r in 1..=radius {
         for d in [r * delta, -r * delta] {
             let m = mvu.filter.Making.new(args, out, mvu.ANALYSE)
-            make(mut m, .Some(d)) catch { mvu.vs.Bad { why } => m.refuse(why) }
+            mvu.filter.end(try make(mut m, .Some(d)), move m)
             if out.wrap_error("AnalyseMany: ") { return }
         }
     }
 }
 
-/// A `delta` that leads past the largest frame number there is turns `to` negative, which is outside of the clip as well.
-@overflow(wrap)
-pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+pub fn request(c: mvu.filter.Call<mvu.filter.First>) needs { mvu.vs.Sys } {
+    let s: Spec = c.spec()
+    let (to, paired) = s.layout.led(c.n, s.frames)
+    c.request(if paired { std.num.min(c.n, to) } else { c.n }, s.clip)
+    if paired { c.request(std.num.max(c.n, to), s.clip) }
+}
+
+pub fn frame(c: mvu.filter.Call<mvu.filter.Second>) -> mvu.vs.Frame needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let v = c.vs
-    let s = c.spec<Spec>()
-    let to = c.n + s.layout.delta
-    let paired = to >= 0 && to < s.frames
-    if !c.ready {
-        c.request(if paired { std.num.min(c.n, to) } else { c.n }, s.clip)
-        if paired { c.request(std.num.max(c.n, to), s.clip) }
-        return 0
-    }
+    let s: Spec = c.spec()
+    let (to, paired) = s.layout.led(c.n, s.frames)
     let src = c.fetch(c.n, s.clip)
-    defer v.free_frame(src)
+    defer v.free_frame(move src)
     let cur = mvu.pyramid.load_like(v, src, c.prefix(), s.layout.geo.levels, s.geo)?
     let found = mvu.field.Field { layout: s.layout, state: .Bare, mv: [] }
     if paired {
         let ref = c.fetch(to, s.clip)
-        defer v.free_frame(ref)
+        defer v.free_frame(move ref)
         let other = mvu.pyramid.load_like(v, ref, c.prefix(), s.layout.geo.levels, s.geo)?
         mvu.filter.check(s.layout.suits(s.geo), "Incompatible frame format for motion vector search, dimensions, subsampling, padding and pel must match")?
         found.state = .Vectors

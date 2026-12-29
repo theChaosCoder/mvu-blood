@@ -11,7 +11,7 @@ struct Spec {
     rate: (i64, i64)
 }
 
-pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
+pub fn make(mut m: mvu.filter.Making) -> (Spec, mvu.vs.Info) needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let recipe = m.recipe(m.args.flag("extramask", true))?
     let vi = recipe.from.vi
     let old = (vi.fps_num, vi.fps_den)
@@ -25,7 +25,7 @@ pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails 
     vi.fps_num = rate.0
     vi.fps_den = rate.1
     vi.frames = pace.frames(vi.frames)?
-    m.finish<Spec>(Spec { recipe, pace, rate }, vi)
+    (Spec { recipe, pace, rate }, vi)
 }
 
 /// Where the new frames lie among the old ones: frame `n` at `n * num / den`.
@@ -68,22 +68,32 @@ fn lowest(num: i64, den: i64) -> (i64, i64) {
 /// A product of two such numbers.
 fn times(a: i64, b: i64) -> i64 fails { mvu.vs.Bad } { std.i64.checked_mul(a, b) catch { std.Overflow {} => fail mvu.vs.Bad { why: "num or den is too large in combination with the input clip's framerate" } } }
 
-pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
-    let v = c.vs
-    let s = c.spec<Spec>()
+/// Where new frame `n` comes from: an old frame, and the time from that to its second. Where it lies on an old one, that is
+/// taken, and there is no time.
+fn Spec.place(s: Spec, n: i32) -> (i32, Option<i32>) {
     let r = s.recipe
-    let (n, time) = s.pace.at(c.n)
+    let (at, time) = s.pace.at(n)
     // The vectors may lead several frames ahead.
     if r.ahead() > 1 { time = time / r.ahead() }
-    // Where the new frame lies on an old one, that is taken.
-    let whole = time == 0 || time == 256
-    let at = if time == 0 { n } else { r.second(n).0 }
-    if !c.ready {
-        if whole { c.request(at, r.from.clip) } else { r.request(c, n) }
-        return 0
+    match time {
+        0 => (at, .None)
+        256 => (r.second(at).0, .None)
+        _ => (at, .Some(time))
     }
-    let src = if whole { c.fetch(at, r.from.clip) } else { r.picture(c, n, time)? }
-    defer v.free_frame(src)
+}
+
+pub fn request(c: mvu.filter.Call<mvu.filter.First>) needs { mvu.vs.Sys } {
+    let s: Spec = c.spec()
+    let (n, time) = s.place(c.n)
+    if time is .Some(_) { s.recipe.request(c, n) } else { c.request(n, s.recipe.from.clip) }
+}
+
+pub fn frame(c: mvu.filter.Call<mvu.filter.Second>) -> mvu.vs.Frame needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let v = c.vs
+    let s: Spec = c.spec()
+    let (n, time) = s.place(c.n)
+    let src = if time is .Some(t) { s.recipe.picture(c, n, t)? } else { c.fetch(n, s.recipe.from.clip) }
+    defer v.free_frame(move src)
     let dst = v.copy_frame(src)
     let props = v.props_mut(dst)
     props.set_int("_DurationNum", s.rate.1)

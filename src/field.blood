@@ -190,8 +190,16 @@ fn cut(v: simd<i32, 4>, n: i32) -> simd<i32, 4>
     std.simd.i32x4.from_array([std.simd.i32x4.lane(v, 0) / n, std.simd.i32x4.lane(v, 1) / n, 0, 0])
 }
 
+/// The frame that the vectors of frame `n` lead to, and whether a clip of `frames` frames has it. A `delta` that leads past the
+/// largest frame number there is turns it negative, which is outside of the clip as well.
+@overflow(wrap)
+pub fn Layout.led(l: Layout, n: i32, frames: i32) -> (i32, bool) {
+    let to = n + l.delta
+    (to, to >= 0 && to < frames)
+}
+
 /// Reads the vector field of a frame.
-pub fn load(v: mvu.vs.Vs, frame: u64, prefix: str, vectors: bool) -> Field needs { mvu.vs.Sys } fails { mvu.vs.Bad }
+pub fn load(v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str, vectors: bool) -> Field needs { mvu.vs.Sys } fails { mvu.vs.Bad }
     ensures { f => f.state is .Invalid | .Bare || f.mv.len() == (f.layout.nx * f.layout.ny).to_u64() }
 {
     let keys = v.props(frame).under("${prefix}Analysis")
@@ -273,23 +281,23 @@ fn Field.validate(f: Field) fails { mvu.vs.Bad } {
 }
 
 /// The same, for a frame of a clip whose first frame had the layout `first`.
-pub fn load_like(v: mvu.vs.Vs, frame: u64, prefix: str, vectors: bool, first: Layout) -> Field needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+pub fn load_like(v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str, vectors: bool, first: Layout) -> Field needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let f = load(v, frame, prefix, vectors)?
     mvu.filter.check(!f.has_vectors() || f.layout.same(first), "a vector clip frame was made with different Analyse/Recalculate arguments than its first frame")?
     f
 }
 
 /// What the first frame of a vector clip says about it.
-pub fn describe(v: mvu.vs.Vs, node: u64, prefix: str) -> Field needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+pub fn describe(v: mvu.vs.Vs, node: mvu.vs.Clip, prefix: str) -> Field needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let frame = v.first_frame(node, "vector")?
-    defer v.free_frame(frame)
+    defer v.free_frame(move frame)
     let f = load(v, frame, prefix, false)?
     mvu.filter.check(f.state != .Invalid, "the clip has no valid motion vectors, it must come from Analyse or Recalculate with the same prefix")?
     f
 }
 
 /// Stores the field in a frame of the caller's own.
-pub fn Field.store(f: Field, v: mvu.vs.Vs, frame: u64, prefix: str) needs { mvu.vs.Sys }
+pub fn Field.store(f: Field, v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str) needs { mvu.vs.Sys }
     requires f.state is .Invalid | .Bare || f.mv.len() == (f.layout.nx * f.layout.ny).to_u64()
 {
     let keys = v.props_mut(frame).under("${prefix}Analysis")

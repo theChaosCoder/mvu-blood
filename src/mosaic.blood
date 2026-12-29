@@ -85,7 +85,7 @@ pub struct Area {
     pub w: i32
     pub h: i32
 }
-pub fn area(v: mvu.vs.Vs, frame: u64, plane: i32) -> Area needs { mvu.vs.Sys } {
+pub fn area(v: mvu.vs.Vs, frame: mvu.vs.Frame, plane: i32) -> Area needs { mvu.vs.Sys } {
     Area { at: v.write_ptr(frame, plane), pitch: v.stride(frame, plane), w: v.width(frame, plane), h: v.height(frame, plane) }
 }
 

@@ -5,12 +5,12 @@ namespace mvu.flow
 /// What every flow filter starts from.
 @derive(Copy)
 pub struct Source {
-    pub clip: u64
-    pub super: u64
+    pub clip: mvu.vs.Clip
+    pub super: mvu.vs.Clip
     pub vi: mvu.vs.Info
     pub geo: mvu.pyramid.Geometry
     /// The backward and the forward vectors, or twice the only ones, and the layout of the latter.
-    pub vectors: [u64; 2]
+    pub vectors: [mvu.vs.Clip; 2]
     pub layout: mvu.field.Layout
     pub cut: mvu.field.Cut
 }
@@ -250,39 +250,41 @@ struct Spec {
     part: i32
 }
 
-pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
+pub fn make(mut m: mvu.filter.Making) -> (Spec, mvu.vs.Info) needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let part = m.part("time", "0 and 100%")?
     let from = m.flow(false, "source clip isn't compatible with super clip")?
     m.uses(from.clip, mvu.vs.STRICT_SPATIAL)
     m.uses(from.super, mvu.vs.GENERAL)
     m.uses(from.vectors[0], mvu.vs.STRICT_SPATIAL)
-    m.finish<Spec>(Spec { from, part }, from.vi)
+    (Spec { from, part }, from.vi)
+}
+
+pub fn request(c: mvu.filter.Call<mvu.filter.First>) needs { mvu.vs.Sys } {
+    let spec: Spec = c.spec()
+    let s = spec.from
+    let (to, inside) = s.layout.led(c.n, s.vi.frames)
+    c.request(c.n, s.clip)
+    c.request(c.n, s.vectors[0])
+    if inside { c.request(to, s.super) }
 }
 
 /// Frames without usable vectors are passed on unchanged.
 @overflow(wrap)
-pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+pub fn frame(c: mvu.filter.Call<mvu.filter.Second>) -> mvu.vs.Frame needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let v = c.vs
-    let spec = c.spec<Spec>()
+    let spec: Spec = c.spec()
     let s = spec.from
-    let to = c.n + s.layout.delta
-    let inside = to >= 0 && to < s.vi.frames
-    if !c.ready {
-        c.request(c.n, s.clip)
-        c.request(c.n, s.vectors[0])
-        if inside { c.request(to, s.super) }
-        return 0
-    }
+    let (to, inside) = s.layout.led(c.n, s.vi.frames)
     let vf = c.fetch(c.n, s.vectors[0])
-    defer v.free_frame(vf)
+    defer v.free_frame(move vf)
     let field = mvu.field.load_like(v, vf, c.prefix(), true, s.layout)?
     let src = c.fetch(c.n, s.clip)
     if !(inside && field.usable(s.cut)) { return src }
-    defer v.free_frame(src)
+    defer v.free_frame(move src)
     let ref = c.fetch(to, s.super)
-    defer v.free_frame(ref)
+    defer v.free_frame(move ref)
     let other = mvu.pyramid.load_like(v, ref, c.prefix(), 1, s.geo)?
-    let dst = v.new_frame(s.vi.format, s.vi.width, s.vi.height, src)
+    let dst = v.new_frame(s.vi.format, s.vi.width, s.vi.height, .Some(src))
     let layers = Layers.new(s.layout)
     layers.add_vectors(field)
     layers.each_row(s.vi) { p, r =>

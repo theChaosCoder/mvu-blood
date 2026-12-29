@@ -399,7 +399,7 @@ fn searched<T: mvu.px.Px + std.Copy>(mut d: Dice, bits: i32) -> bool needs { std
     }
     g.w = mvu.pyramid.block_span(g.real_w, grid.bx, grid.ox)
     g.h = mvu.pyramid.block_span(g.real_h, grid.by, grid.oy)
-    g.levels = mvu.supers.max_levels(g.real_w, g.real_h, g.xr, g.yr, mvu.supers.Spec { clip: 0, pelclip: 0, hpad: g.hpad, vpad: g.vpad, pel: g.pel, levels: 1, sharp: 0, rfilter: 0, grid })
+    g.levels = mvu.supers.max_levels(g.real_w, g.real_h, g.xr, g.yr, mvu.supers.Spec { clip: mvu.vs.Clip { at: 0 }, pelclip: .None, hpad: g.hpad, vpad: g.vpad, pel: g.pel, levels: 1, sharp: 0, rfilter: 0, grid })
     let how = d.below(3)
     let cur = d.pyramid<T>(g, grid, how)
     let other = d.pyramid<T>(g, grid, how)

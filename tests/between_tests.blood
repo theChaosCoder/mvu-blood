@@ -125,7 +125,8 @@ test "frames fade into each other as a division gives it, for all pairs of bytes
 fn recipe(frames: i32, ahead: i32) -> mvu.between.Recipe {
     let l = mvu.field.Layout { geo: mvu.pyramid.Geometry {}, grid: mvu.pyramid.Grid {}, nx: 1, ny: 1, delta: -ahead }
     let vi = mvu.vs.Info { format: mvu.vs.Format { family: mvu.vs.GRAY, sample: 0, bits: 8, bytes: 1, ssw: 0, ssh: 0, planes: 1 }, fps_num: 1, fps_den: 1, width: 8, height: 8, frames }
-    mvu.between.Recipe { from: mvu.flow.Source { clip: 0, super: 0, vi, geo: l.geo, vectors: [0, 0], layout: l, cut: mvu.field.Cut { sad: 0, blocks: 0.0 } }, norm: 1.0, blend: true, more: true }
+    let none = mvu.vs.Clip { at: 0 }
+    mvu.between.Recipe { from: mvu.flow.Source { clip: none, super: none, vi, geo: l.geo, vectors: [none, none], layout: l, cut: mvu.field.Cut { sad: 0, blocks: 0.0 } }, norm: 1.0, blend: true, more: true }
 }
 test "the second frame lies as far ahead as the vectors lead, or is the last one" {
     let top = std.i32.MAX
