@@ -1,15 +1,17 @@
 /// Laying the blocks of a grid into a plane. Overlapping blocks fade into each other through raised cosine windows.
 namespace mvu.mosaic
 
-/// Where blocks at the start, in the middle and at the end of a row or column keep their full weight.
-const FIRST: i32 = 0
-const LAST: i32 = 2
+/// The neighbours that a block has in its row or column: the one before it, the one after it, or both together.
+const BEFORE: i32 = 1
+const AFTER: i32 = 2
+/// Those of block `i` of `n`.
+fn beside(i: i32, n: i32) -> i32 { (if i > 0 { BEFORE } else { 0 }) + (if i < n - 1 { AFTER } else { 0 }) }
 
 /// The weight of pixel `i` in a block of `n`: rising over the first `o` pixels and falling over the last, except
 /// towards a side without a neighbour.
-fn ramp(i: i32, n: i32, o: i32, place: i32) -> f32 {
-    let c = if i < o && place != FIRST { std.f32.cos(std.f32.PI * ((i - o).to_f32() + 0.5) / (o * 2).to_f32()) } else {
-        if i >= n - o && place != LAST { std.f32.cos(std.f32.PI * ((i - n + o).to_f32() + 0.5) / (o * 2).to_f32()) } else { 1.0 }
+fn ramp(i: i32, n: i32, o: i32, beside: i32) -> f32 {
+    let c = if i < o && beside & BEFORE != 0 { std.f32.cos(std.f32.PI * ((i - o).to_f32() + 0.5) / (o * 2).to_f32()) } else {
+        if i >= n - o && beside & AFTER != 0 { std.f32.cos(std.f32.PI * ((i - n + o).to_f32() + 0.5) / (o * 2).to_f32()) } else { 1.0 }
     }
     c * c
 }
@@ -21,15 +23,15 @@ fn weight(row: f32, column: f32) -> i32 { (row * column * 2048.0 + 0.5).to_i32()
 @inline(always)
 fn weight_size(z: u64) -> u64 { if z == 4 { 4 } else { 2 } }
 
-/// The bytes that the windows for blocks of `g` take: nine tables, by the place of a block in its column and in its row,
+/// The bytes that the windows for blocks of `g` take: 16 tables, by the neighbours of a block in its column and in its row,
 /// and what the kernels may read behind them.
-fn window_bytes(z: u64, g: mvu.pyramid.Grid) -> u64 { (g.bx * g.by).to_u64() * weight_size(z) * 9 + 32 }
+fn window_bytes(z: u64, g: mvu.pyramid.Grid) -> u64 { (g.bx * g.by).to_u64() * weight_size(z) * 16 + 32 }
 
 /// Writes the windows, scaled as the kernels need them. Where blocks overlap the weights add up to 2048 before that.
 fn draw_windows(z: u64, to: u64, g: mvu.pyramid.Grid) needs { std.Unsafe } {
     let at = to
-    for down in 0i32..3i32 {
-        for across in 0i32..3i32 {
+    for down in 0i32..4i32 {
+        for across in 0i32..4i32 {
             for y in 0..g.by {
                 let v = ramp(y, g.by, g.oy, down)
                 for x in 0..g.bx {
@@ -62,12 +64,10 @@ fn mvu.pyramid.Grid.known(g: mvu.pyramid.Grid) -> bool {
 }
 
 /// The windows for the luma and for the chroma blocks of a vector clip, which the filter keeps. Clips made up by hand may
-/// have blocks that cannot be laid; the validation of their vectors does not look at where blocks lie without them.
+/// have blocks that cannot be laid.
 pub fn mvu.filter.Making.windows(mut m: mvu.filter.Making, f: mvu.vs.Format, l: mvu.field.Layout, geo: mvu.pyramid.Geometry) -> [u64; 2] needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let luma = l.grid
     mvu.filter.check(luma.known() && luma.by >= geo.yr && luma.over(geo.ratio(1)).known(), "unsupported block size")?
-    mvu.filter.check(l.covers(geo.ratio(1)), "the blocks of the vector clip don't cover the picture")?
-    mvu.filter.check(l.inside(), "the blocks of the vector clip lie outside of the super clip")?
     let z = f.bytes.to_u64()
     let chroma = luma.over(geo.ratio(1))
     let at = m.tables(window_bytes(z, luma) + window_bytes(z, chroma))
@@ -76,7 +76,6 @@ pub fn mvu.filter.Making.windows(mut m: mvu.filter.Making, f: mvu.vs.Format, l: 
     draw_windows(z, out[1], chroma)
     out
 }
-fn place(i: i32, n: i32) -> i32 { if i == n - 1 { LAST } else { if i == 0 { FIRST } else { 1 } } }
 
 /// Part of a frame: `w` x `h` pixels at `at`.
 @derive(Copy)
@@ -176,7 +175,7 @@ fn blend32(z: u64, plain: bool, small: bool, to: u64, step: u64, from: [u64; 51]
     none
 }
 /// A row of `count` blocks of `w` x `h` samples, each to be mixed out of `n`, whose rows are `pitch` bytes apart. They go
-/// to `to`, `hop` bytes apart in rows of `step` bytes; to sums through the three windows at `windows`.
+/// to `to`, `hop` bytes apart in rows of `step` bytes; to sums through the four windows at `windows`.
 @derive(Copy)
 struct Strip {
     to: u64
@@ -238,7 +237,7 @@ fn blend_strip(z: u64, plain: bool, small: bool, s: Strip, blocks: [u64], weight
                 let to = s.to + x * s.hop
                 let from = blocks[i..i + n]
                 let by = if n > 1 { weights[i..i + n] } else { weights }
-                let win = if plain { 1 } else { s.windows + place(x.to_i32(), s.count.to_i32()).to_u64() * w * h * size }
+                let win = if plain { 1 } else { s.windows + beside(x.to_i32(), s.count.to_i32()).to_u64() * w * h * size }
                 all = all | (if h >= rows { blend_block(z, plain, small, s, to, from, by, win, n, w, rows, y, some) } else {
                     match h {
                         1 => blend_block(z, plain, small, s, to, from, by, win, n, w, 1, 0, 1)
@@ -414,7 +413,7 @@ pub fn lay(z: u64, to: Area, g: mvu.pyramid.Grid, nx: i32, ny: i32, windows: u64
         let _ = mvu.vs.Libc.memset(sums + kept * step, 0, (by - kept) * step)
         find(y, mut blocks)
         let i = y.to_u64() * some
-        let row = windows + (if y == 0 { FIRST } else { place(y, ny) }).to_u64() * 3 * bx * by * size
+        let row = windows + beside(y, ny).to_u64() * 4 * bx * by * size
         let all = add(z, small, Strip { to: sums, step, hop: step_x * size, count, w: bx, h: by, n, pitch, windows: row }, blocks[..], weights[i..i + some])
         if all > max {
             // Samples outside of their range: once more from the start, with sums that hold them.

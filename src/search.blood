@@ -68,11 +68,13 @@ pub struct Search {
     around: [[[u64; 16]; 3]; 16]
     /// The same for the eight chroma vectors next to one.
     beside: [[u64; 16]; 16]
-    /// Whether chroma has half of the pixels both ways, the usual case, and is not `tight`. Then the vectors of `AROUND` lead to
-    /// nine chroma vectors: to which, depends on where the vector in their middle lies between those of chroma, by `side` of
-    /// `x` and `y`.
+    /// Whether chroma has half of the pixels both ways, the usual case. Then the vectors of `AROUND` lead to nine chroma vectors:
+    /// to which, depends on where the vector in their middle lies between those of chroma, by `side` of `x` and `y`.
     quarter: bool
     cells: [[[[u8; 16]; 3]; 8]; 8]
+    /// How far vectors may leave the picture, in pixels.
+    hpad: i32
+    vpad: i32
 
     /// The current block.
     here: [mvu.block.Pair; 2]
@@ -81,11 +83,6 @@ pub struct Search {
     max_x: i32
     min_y: i32
     max_y: i32
-    /// Whether a vector that is allowed may lead past the padded chroma plane. With a padding of 2 pixels some coarse levels
-    /// have less of it for chroma than for luma. Then these are the last chroma vectors that do not.
-    tight: bool
-    last_x: i32
-    last_y: i32
     /// Price of a vector's distance from the predictor.
     lambda: i64
     pred: mvu.field.Mv
@@ -133,14 +130,13 @@ pub fn Search.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i
         beside: [[0; 16]; 16]
         quarter: false
         cells: [[[[0; 16]; 3]; 8]; 8]
+        hpad: 0
+        vpad: 0
         here: [NOWHERE; 2]
         min_x: 0
         max_x: 0
         min_y: 0
         max_y: 0
-        tight: false
-        last_x: 0
-        last_y: 0
         lambda: 0
         pred: none
         best: none
@@ -180,8 +176,8 @@ pub fn Search.new(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, level: i
         for x in -3i32..=3 {
             for set in 0u64..3u64 {
                 for i in 0u64..16u64 {
-                    let cx = shrunk(x + AROUND_X[set][i], 1) - shrunk(x, 1)
-                    let cy = shrunk(y + AROUND_Y[set][i], 1) - shrunk(y, 1)
+                    let cx = mvu.pyramid.shrunk(x + AROUND_X[set][i], 1) - mvu.pyramid.shrunk(x, 1)
+                    let cy = mvu.pyramid.shrunk(y + AROUND_Y[set][i], 1) - mvu.pyramid.shrunk(y, 1)
                     let cell = 8u8
                     for k in 0u64..8u64 { if BESIDE_X[k] == cx && BESIDE_Y[k] == cy { cell = k.to_u8() } }
                     s.cells[side(y)][side(x)][set][i] = cell
@@ -201,37 +197,37 @@ fn gap(u: mvu.pyramid.Plane, v: mvu.pyramid.Plane) -> u64
 
 fn Search.planes(s: Search) -> u64 { if s.chroma { 3 } else { 1 } }
 
-/// Finds out whether chroma is `tight` for any of `nx` x `ny` blocks whose vectors may leave the picture by `hpad` and `vpad`
-/// pixels.
+/// Whether chroma has `room` for wherever the vectors of luma lead blocks that end at `end` or before in luma, which has room up
+/// to `luma`. Less than a pixel of chroma may be missing, since vectors are rounded toward zero. One pixel has to be left
+/// behind the last block, for next to a vector of -1 the search looks at a chroma vector of 1.
 @overflow(wrap)
-fn Search.measure(mut s: Search, nx: i32, ny: i32, hpad: i32, vpad: i32) {
+fn roomy(room: i32, luma: i32, end: i32, log: i32) -> bool { (room << log) >= luma - ((1i32 << log) - 1) && room > end >> log }
+/// The same for `nx` x `ny` blocks both ways.
+@overflow(wrap)
+fn Search.has_room(s: Search, nx: i32, ny: i32, hpad: i32, vpad: i32) -> bool {
+    let a = s.cur[0]
     let c = s.other[1]
     let g = s.grid
-    s.tight = s.chroma && (short(c.w + c.hpad, s.cur[0].w + hpad, (nx - 1) * (g.bx - g.ox) + g.bx, s.lxr) || short(c.h + c.vpad, s.cur[0].h + vpad, (ny - 1) * (g.by - g.oy) + g.by, s.lyr))
-    s.quarter = s.quarter && !s.tight
+    !s.chroma || (roomy(c.w + c.hpad, a.w + hpad, (nx - 1) * (g.bx - g.ox) + g.bx, s.lxr) && roomy(c.h + c.vpad, a.h + vpad, (ny - 1) * (g.by - g.oy) + g.by, s.lyr))
 }
-/// Whether chroma has too little `room` for blocks that end at `end` or before in luma, which has room up to `luma`. Less than
-/// a pixel of chroma may be missing, since vectors are rounded toward zero. One pixel has to be left behind the last block,
-/// for next to a vector of -1 the search looks at a chroma vector of 1.
-@overflow(wrap)
-fn short(room: i32, luma: i32, end: i32, log: i32) -> bool { (room << log) < luma - ((1i32 << log) - 1) || room <= end >> log }
-@inline(never) @overflow(wrap)
-fn Search.find_last(mut s: Search, x: i32, y: i32) {
-    let c = s.other[1]
-    s.last_x = ((c.w + c.hpad - (x >> s.lxr) + 1) << s.log) - 1
-    s.last_y = ((c.h + c.vpad - (y >> s.lyr) + 1) << s.log) - 1
+/// Allows the vectors of `nx` x `ny` blocks to leave the picture by `hpad` and `vpad` pixels. `Super` makes the levels so that
+/// chroma always has the room for it.
+fn Search.allow(mut s: Search, nx: i32, ny: i32, hpad: i32, vpad: i32)
+    requires s.has_room(nx, ny, hpad, vpad)
+{
+    s.hpad = hpad
+    s.vpad = vpad
 }
 
-/// Moves on to block `bx`, `by`, whose vectors may leave the picture by `hpad` and `vpad` pixels.
+/// Moves on to block `bx`, `by`.
 @overflow(wrap)
-fn Search.enter(mut s: Search, bx: i32, by: i32, hpad: i32, vpad: i32) {
+fn Search.enter(mut s: Search, bx: i32, by: i32) {
     let x = bx * (s.grid.bx - s.grid.ox)
     let y = by * (s.grid.by - s.grid.oy)
-    s.min_x = -((x + hpad) << s.log)
-    s.min_y = -((y + vpad) << s.log)
-    s.max_x = (s.cur[0].w - x - s.grid.bx + hpad) << s.log
-    s.max_y = (s.cur[0].h - y - s.grid.by + vpad) << s.log
-    if s.tight { s.find_last(x + s.grid.bx, y + s.grid.by) }
+    s.min_x = -((x + s.hpad) << s.log)
+    s.min_y = -((y + s.vpad) << s.log)
+    s.max_x = (s.cur[0].w - x - s.grid.bx + s.hpad) << s.log
+    s.max_y = (s.cur[0].h - y - s.grid.by + s.vpad) << s.log
     for p in 0u64..2u64 {
         let over = bx.to_u64() * s.across[p]
         s.here[p].s = s.first[p].s + by.to_u64() * s.down[p].0 + over
@@ -246,13 +242,9 @@ fn Search.clipped(s: Search, m: mvu.field.Mv) -> mvu.field.Mv {
 /// How far a vector leads in luma, or with `p` = 1 in chroma.
 @inline(always)
 fn Search.offset(s: Search, p: u64, x: i32, y: i32) -> u64 { s.other[p].reach(0, s.log, x, y) }
-/// The same for a vector of luma in chroma, where it is rounded toward zero and kept within the plane.
+/// The same for a vector of luma in chroma, where it is rounded toward zero.
 @inline(always)
-fn Search.offset_in_chroma(s: Search, x: i32, y: i32) -> u64 { if s.tight { s.last_offset(x, y) } else { s.offset(1, shrunk(x, s.lxr), shrunk(y, s.lyr)) } }
-@inline(never)
-fn Search.last_offset(s: Search, x: i32, y: i32) -> u64 { s.offset(1, std.num.min(shrunk(x, s.lxr), s.last_x), std.num.min(shrunk(y, s.lyr), s.last_y)) }
-@inline(always) @overflow(wrap)
-fn shrunk(v: i32, log: i32) -> i32 { (v + (if v < 0 { (1i32 << log) - 1 } else { 0 })) >> log }
+fn Search.offset_in_chroma(s: Search, x: i32, y: i32) -> u64 { s.offset(1, mvu.pyramid.shrunk(x, s.lxr), mvu.pyramid.shrunk(y, s.lyr)) }
 
 /// The SADs of the current block in luma for the offsets `by` and the first `n` of `d`.
 @inline(always)
@@ -279,8 +271,8 @@ fn Search.colour<T: std.Copy>(s: Search, x: i32, y: i32) -> i64 needs { std.Unsa
 /// of luma and chroma together: their penalties are rounded down one by one, and may add up to 1 less than that of the sum.
 @inline(always) @overflow(wrap)
 fn Search.beaten(s: Search, least: i64, price: i64, slack: i64) -> bool {
-    // With an absurd lambda the price of the distance may overflow, and a negative one lowers it.
-    s.lambda.to_u64() < 1 << 24 && least * (256 + price) >= (s.cost + slack) << 8
+    // With an absurd lambda the price of the distance may overflow.
+    s.lambda < 1 << 24 && (least * (256 + price)) >> 8 >= s.cost + slack
 }
 /// Makes the cheapest of the vectors that wait the best one if it costs less than that; among equals the first. `price` is
 /// the penalty in 1 / 256 of the SAD.
@@ -475,8 +467,8 @@ fn Search.look_far<T: std.Copy>(mut s: Search, x: i32, y: i32) -> bool needs { s
 @inline(always) @overflow(wrap)
 fn Search.tint_around<T: std.Copy>(mut s: Search, x: i32, y: i32) needs { std.Unsafe } {
     let mask = (1i32 << s.log) - 1
-    let cx = shrunk(x, 1)
-    let cy = shrunk(y, 1)
+    let cx = mvu.pyramid.shrunk(x, 1)
+    let cy = mvu.pyramid.shrunk(y, 1)
     let part = (((cy & mask) << s.log) + (cx & mask)).to_u64()
     s.colours<T>(s.offset(1, cx & ~mask, cy & ~mask), s.beside[part & 15], 8, mut s.tints)
     s.tints[8] = s.tint
@@ -725,14 +717,12 @@ pub struct Rules {
     /// Levels on which every predictor is refined: none, all but the finest, or all.
     pub trymany: i32
     pub satd: bool
-    /// Bits of the scale SADs are on.
-    pub depth: i64
 }
 
 /// Whether nobody asked for more than the usual search, and coarser levels predict the vectors of the finest. All others
 /// find what the original finds, and so do small blocks, which would lose too much by the shortcuts.
 fn Rules.usual(r: Rules, l: mvu.field.Layout) -> bool {
-    r.kind == Kind.Hex2 && r.param <= 2 && r.pelsearch <= l.geo.pel && r.trymany == 0 && r.lsad >= 0 && l.geo.levels > 1 && large(l.grid)
+    r.kind == Kind.Hex2 && r.param <= 2 && r.pelsearch <= l.geo.pel && r.trymany == 0 && l.geo.levels > 1 && large(l.grid)
 }
 /// Whether blocks have pixels enough for the shortcuts of the usual search.
 fn large(g: mvu.pyramid.Grid) -> bool { g.bx * g.by >= 64 }
@@ -914,9 +904,7 @@ fn Search.search_level<T: std.Copy>(mut s: Search, mut l: Level, r: Rules, level
     let global = mvu.field.Mv { x: common.x << s.log, y: common.y << s.log }
     let many = r.trymany == 2 || (r.trymany == 1 && level != 0)
     // Coarse levels may leave the picture by less.
-    let hpad = s.cur[0].hpad >> level
-    let vpad = s.cur[0].vpad >> level
-    s.measure(l.nx, l.ny, hpad, vpad)
+    s.allow(l.nx, l.ny, s.cur[0].hpad >> level, s.cur[0].vpad >> level)
     let bad: i64 = 0
     for by in 0..l.ny {
         // Every other row runs backwards, so the previous block is always a neighbour.
@@ -924,7 +912,7 @@ fn Search.search_level<T: std.Copy>(mut s: Search, mut l: Level, r: Rules, level
         s.read_ahead(l, by)
         for i in 0..l.nx {
             let bx = if back { l.nx - 1 - i } else { i }
-            s.enter(bx, by, hpad, vpad)
+            s.enter(bx, by)
             s.lambda = if by == 0 { 0 } else { base }
             s.search_block<T>(mut l, r, bx, by, if back { -1 } else { 1 }, coarsest, many, mut global, mut bad)
         }
@@ -936,7 +924,6 @@ fn Search.search_level<T: std.Copy>(mut s: Search, mut l: Level, r: Rules, level
 /// jumps from row to row within a block, and would wait for each of them.
 @overflow(wrap)
 fn Search.read_ahead(s: Search, l: Level, by: i32) needs { std.Unsafe } {
-    if l.nx < 1 { return }
     for p in 0..s.planes() {
         let a = s.cur[p]
         let b = s.other[p]
@@ -963,10 +950,6 @@ fn touch(at: u64, pitch: u64, rows: i32) needs { std.Unsafe } {
     for y in 0..rows { let _ = std.u8.black_box(mvu.px.rd<u8>(at + y.to_u64() * pitch)) }
 }
 
-/// The whole part of a number that is not negative. From 2^63 on, which takes a negative `lsad`, it is what processors of the
-/// x86 family make of it for the original.
-fn truncated(v: f64) -> i64 { if v < 9223372036854775808.0 { v.to_i64() } else { std.i64.MIN } }
-
 fn median(a: i32, b: i32, c: i32) -> i32 { std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c)) }
 
 /// The vectors of neighbours: their median, the previous block, the one above, and the one diagonally ahead, below
@@ -983,20 +966,21 @@ fn Search.neighbours(s: Search, l: Level, bx: i32, by: i32, dir: i32) -> [mvu.fi
     [mid, a, b, c]
 }
 
+/// More than any vector costs. Even with a SAD added to it there is no overflow.
+const HUGE: i64 = std.i64.MAX / 2
+
 /// Starts from the best of the zero vector, the common motion, the prediction and the neighbours, and refines it;
 /// with `many`, refines each of them and takes the best result.
 @overflow(wrap)
 fn Search.search_block<T: std.Copy>(mut s: Search, mut l: Level, r: Rules, bx: i32, by: i32, dir: i32, coarsest: bool, many: bool, mut global: mvu.field.Mv, mut bad: i64) needs { std.Unsafe } {
     let at = (by * l.nx + bx).to_u64()
     let none = mvu.field.Mv {}
-    // More than any SAD of one plane; floats count on the 16-bit scale.
-    let huge = (s.grid.bx * s.grid.by).to_i64() << r.depth
     let pzero = r.pzero.to_i64()
     let pglobal = if r.global { r.pglobal.to_i64() } else { pzero }
     s.pred = s.clipped(l.mv[at])
     global = s.clipped(global)
     let near = s.neighbours(l, bx, by, dir)
-    let top = Found { mv: none, tint: 0, cost: huge + 1 }
+    let top = Found { mv: none, tint: 0, cost: HUGE }
     if many {
         s.start<T>(none, pzero)
         s.refine_and_keep<T>(mut top)
@@ -1006,7 +990,7 @@ fn Search.search_block<T: std.Copy>(mut s: Search, mut l: Level, r: Rules, bx: i
     // The coarsest level has no prediction of its own.
     if coarsest { s.pred = near[0] }
     let scale = r.lsad.to_f64() / std.num.max(r.lsad + (s.pred.sad >> 1), 1).to_f64()
-    s.lambda = truncated(s.lambda.to_f64() * scale * scale)
+    s.lambda = (s.lambda.to_f64() * scale * scale).to_i64()
     if many {
         let t = Tries { v: [0; 8], n: 1 }
         let _ = t.add(global.x, global.y, 1)
@@ -1016,17 +1000,14 @@ fn Search.search_block<T: std.Copy>(mut s: Search, mut l: Level, r: Rules, bx: i
         s.start<T>(s.pred, 0)
         s.refine_and_keep<T>(mut top)
         for i in start..t.n {
-            s.cost = huge + 1
+            s.cost = HUGE
             let (x, y) = t.at(i)
             s.visit<T>(x, y)
             s.settle<T>(0)
             s.refine_and_keep<T>(mut top)
         }
-        // Unless every cost was out of range, in which case the last vector stays.
-        if top.cost <= huge {
-            s.best = top.mv
-            s.tint = top.tint
-        }
+        s.best = top.mv
+        s.tint = top.tint
         s.cost = top.cost
     } else {
         // The usual search leaves zero to the coarser levels, where it is as good.
@@ -1069,11 +1050,11 @@ fn Search.refine_and_keep<T: std.Copy>(mut s: Search, mut top: Found) needs { st
 /// Turns the vectors of another grid, or another pel, into those of `l`: each block starts from the old vectors around
 /// it, and searches on only if the match is worse than `limit`.
 pub fn redo<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, old: mvu.field.Field, l: mvu.field.Layout, r: Again) -> Vec<mvu.field.Mv> needs { std.Unsafe }
-    requires old.mv.len() == (old.layout.nx * old.layout.ny).to_u64()
+    requires old.mv.len() == (old.layout.nx * old.layout.ny).to_u64() && l.nx >= 1 && l.ny >= 1
     ensures { r => r.len() == (l.nx * l.ny).to_u64() }
 {
     let s = Search.new(cur, other, 0, l.grid, l.geo.chroma != 0, r.satd, r.kind, r.param, r.pnew, false)
-    s.measure(l.nx, l.ny, l.geo.hpad, l.geo.vpad)
+    s.allow(l.nx, l.ny, l.geo.hpad, l.geo.vpad)
     let from = mvu.pyramid.log2(old.layout.geo.pel)
     let base = r.lambda / (1i64 << (2 * s.log).to_i64())
     let out = Level { mv: Vec.filled(l.blocks(), mvu.field.Mv {}), nx: l.nx, ny: l.ny }
@@ -1090,7 +1071,7 @@ pub fn redo<T: std.Copy>(cur: mvu.pyramid.Pyramid, other: mvu.pyramid.Pyramid, o
         s.lambda = if by == 0 { 0 } else { base }
         for bx in 0..l.nx {
             let at = (by * l.nx + bx).to_u64()
-            s.enter(bx, by, l.geo.hpad, l.geo.vpad)
+            s.enter(bx, by)
             s.pred = s.clipped(out.mv[at])
             s.start<T>(s.pred, 0)
             if s.best.sad > r.limit { s.refine<T>() }
@@ -1115,6 +1096,9 @@ pub struct Again {
 /// A vector component in units of another pel, rounded to the nearest, halves away from zero.
 fn rescale(v: i32, from: i32, to: i32) -> i32 {
     if to >= from { return v << (to - from) }
-    let half = 1i32 << (from - to - 1)
-    if v >= 0 { (v + half) >> (from - to) } else { -((half - v) >> (from - to)) }
+    // In 64 bits, since a made-up vector may be as long as 32 allow.
+    let by = (from - to).to_i64()
+    let half = 1i64 << (by - 1)
+    let x = v.to_i64()
+    (if x >= 0 { (x + half) >> by } else { -((half - x) >> by) }).to_i32()
 }

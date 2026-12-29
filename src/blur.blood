@@ -303,7 +303,7 @@ fn lay(way: u64, p: mvu.pyramid.Plane, log: i32, s: Shutter, fore: i32, back: i3
     let n = 1i32
     for mv in [fore, back] {
         let v = s.steps(mv)
-        for k in 1..=std.num.min(v.n, MOST - n) { mvu.px.wr<u64>(way + 8 * (n + k - 2).to_u64(), p.reach(0, log, k * v.x >> 8, k * v.y >> 8)) }
+        for k in 1..=std.num.min(v.n, MOST - n) { mvu.px.wr<u64>(way + 8 * (n + k - 2).to_u64(), p.reach(0, log, mvu.flow.nearest(k * v.x), mvu.flow.nearest(k * v.y))) }
         n += v.n
     }
     n
@@ -322,7 +322,7 @@ fn Sums.walk(mut s: Sums, z: u64, log: i32, p: mvu.pyramid.Plane, start: simd<i3
         left = left - all(1)
         x = x + (v.x & on)
         y = y + (v.y & on)
-        let at = std.simd.i32x8.to_array(start + mvu.pyramid.Plane { bytes: z.to_i32(), ..p }.places8(log, x >> all(8), y >> all(8)))
+        let at = std.simd.i32x8.to_array(start + mvu.pyramid.Plane { bytes: z.to_i32(), ..p }.places8(log, mvu.flow.nearest8(x), mvu.flow.nearest8(y)))
         let o = [0i32; 8]
         for i in 0u64..8u64 { o[i] = bits(z, from + at[i].to_u32().to_u64()) }
         s.add(z, std.simd.i32x8.from_array(o), on)
@@ -342,7 +342,7 @@ fn alone(z: u64, log: i32, p: mvu.pyramid.Plane, row: u64, first: u64, end: u64,
             let v = s.steps(mvu.px.rd<i32>(vectors + 4 * x))
             n += v.n
             for k in 1..=v.n {
-                let b = bits(z, p.reach(from, log, k * v.x >> 8, k * v.y >> 8))
+                let b = bits(z, p.reach(from, log, mvu.flow.nearest(k * v.x), mvu.flow.nearest(k * v.y)))
                 whole += b.to_i64()
                 real += std.f32.from_bits(b.to_u32()).to_f64()
             }

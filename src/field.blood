@@ -53,29 +53,29 @@ fn Layout.essence(l: Layout) -> Layout {
 }
 
 /// Whether these vectors can be applied to a super clip. Consumers divide the grid by the super clip's subsampling,
-/// so the overlap must allow that also where the vectors come from luma alone.
+/// so it must allow that also where the vectors come from luma alone.
 pub fn Layout.suits(l: Layout, s: mvu.pyramid.Geometry) -> bool {
     let g = l.geo
     g.w == s.w && g.h == s.h && g.real_w == s.real_w && g.real_h == s.real_h && g.hpad == s.hpad && g.vpad == s.vpad && g.pel == s.pel
         && (g.chroma == 0 || (g.xr == s.xr && g.yr == s.yr))
-        && (s.chroma == 0 || (l.grid.ox % s.xr == 0 && l.grid.oy % s.yr == 0))
+        && (s.chroma == 0 || (l.grid.bx % s.xr == 0 && l.grid.by % s.yr == 0 && l.grid.ox % s.xr == 0 && l.grid.oy % s.yr == 0))
 }
 
 /// How far the blocks reach, across and down.
 fn Layout.extent(l: Layout) -> (i64, i64) {
     (l.nx.to_i64() * l.step_x().to_i64() + l.grid.ox.to_i64(), l.ny.to_i64() * l.step_y().to_i64() + l.grid.oy.to_i64())
 }
-/// Whether the blocks cover the picture, in luma and in planes with the given subsampling. Blocks of an odd size would drift away
-/// from their place there.
-pub fn Layout.covers(l: Layout, ratio: (i32, i32)) -> bool {
-    l.grid.bx % ratio.0 == 0 && l.grid.by % ratio.1 == 0 && l.extent().0 >= l.geo.real_w.to_i64() && l.extent().1 >= l.geo.real_h.to_i64()
-}
-/// Whether they lie in the padded plane where no vector moves them.
-pub fn Layout.inside(l: Layout) -> bool {
-    l.blocks() == 0 || l.extent().0 <= l.geo.w.to_i64() + l.geo.hpad.to_i64() && l.extent().1 <= l.geo.h.to_i64() + l.geo.vpad.to_i64()
+/// Whether loaded values can describe a field at all: its blocks cover the picture, and lie in the plane that was grown for them.
+/// That is what keeps in the padded plane whatever lies between blocks, since no vector leads a block out of it.
+fn Layout.sane(l: Layout) -> bool {
+    let g = l.grid
+    // The lowest number has no opposite, which the filters that take vectors in both directions rely on.
+    l.geo.sane() && g.bx >= 2 && g.by >= 2 && g.ox >= 0 && g.oy >= 0 && g.ox <= g.bx / 2 && g.oy <= g.by / 2 && l.nx >= 1 && l.ny >= 1 && l.delta != std.i32.MIN
+        && l.extent().0 >= l.geo.real_w.to_i64() && l.extent().0 <= l.geo.w.to_i64() && l.extent().1 >= l.geo.real_h.to_i64() && l.extent().1 <= l.geo.h.to_i64()
 }
 
-/// The blocks of `grid` that cover a super clip's picture; none if it is no larger than the overlap.
+pub const TOO_SMALL: str = "the frame is too small to hold a single block at this block size and overlap"
+/// The blocks of `grid` that cover a super clip's picture; none if it is no larger than the overlap, which is `TOO_SMALL`.
 pub fn lay_out(s: mvu.pyramid.Geometry, grid: mvu.pyramid.Grid, chroma: bool, delta: i32) -> Layout fails { mvu.vs.Bad }
     ensures { l => (l.nx == 0 || l.nx * l.step_x() + grid.ox <= s.w) && (l.ny == 0 || l.ny * l.step_y() + grid.oy <= s.h) }
 {
@@ -117,6 +117,7 @@ pub fn Field.has_vectors(f: Field) -> bool { f.state == State.Vectors }
 pub fn Field.at(f: Field, bx: i32, by: i32) -> Mv { f.mv[(by * f.layout.nx + bx).to_u64()] }
 
 /// What a SAD for 8x8 blocks of 8-bit luma has to be multiplied by for the blocks of this layout.
+@overflow(wrap)
 pub fn Layout.sad_scale(l: Layout) -> f64 {
     let g = l.geo
     let luma = (l.grid.bx * l.grid.by).to_f64() / 64.0
@@ -198,12 +199,14 @@ pub fn load(v: mvu.vs.Vs, frame: u64, prefix: str, vectors: bool) -> Field needs
     l.each { key, mut x => x = keys.int(key) }
     l.geo.chroma = if l.geo.chroma != 0 { 1 } else { 0 }
     let f = Field { layout: l, state: State.Invalid, mv: [] }
-    let g = l.grid
-    if !(l.geo.sane() && g.bx >= 2 && g.by >= 2 && g.ox >= 0 && g.oy >= 0 && g.ox <= g.bx / 2 && g.oy <= g.by / 2 && l.nx >= 1 && l.ny >= 1) { return f }
+    if !l.sane() { return f }
     f.state = State.Bare
     let n = keys.count("Vectors")
     if !vectors || n != keys.count("SAD") || n.to_i64() != l.nx.to_i64() * l.ny.to_i64() { return f }
-    f.mv = join(keys.longs("Vectors"), keys.longs("SAD"), n.to_u64())
+    let xy = keys.longs("Vectors")
+    let sads = keys.longs("SAD")
+    mvu.filter.check(xy != 0 && sads != 0, "the motion vectors in the frame properties are not whole numbers")?
+    f.mv = join(xy, sads, n.to_u64())
     f.validate()?
     f.state = State.Vectors
     f
@@ -278,9 +281,11 @@ pub fn load_like(v: mvu.vs.Vs, frame: u64, prefix: str, vectors: bool, first: La
 
 /// What the first frame of a vector clip says about it.
 pub fn describe(v: mvu.vs.Vs, node: u64, prefix: str) -> Field needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
-    let f = v.first_frame(node, "vector")?
-    defer v.free_frame(f)
-    load(v, f, prefix, false)?
+    let frame = v.first_frame(node, "vector")?
+    defer v.free_frame(frame)
+    let f = load(v, frame, prefix, false)?
+    mvu.filter.check(f.state != .Invalid, "the clip has no valid motion vectors, it must come from Analyse or Recalculate with the same prefix")?
+    f
 }
 
 /// Stores the field in a frame of the caller's own.
@@ -290,7 +295,11 @@ pub fn Field.store(f: Field, v: mvu.vs.Vs, frame: u64, prefix: str) needs { mvu.
     let keys = v.props_mut(frame).under("${prefix}Analysis")
     let l = f.layout
     l.each { key, mut x => keys.set_int(key, x.to_i64()) }
-    if !f.has_vectors() { return }
+    if !f.has_vectors() {
+        // The frame may have those of another analysis.
+        for key in ["Vectors", "SAD"] { let _ = keys.delete(key) }
+        return
+    }
     let xy: Vec<i64> = []
     let sads: Vec<i64> = []
     for m in f.mv {

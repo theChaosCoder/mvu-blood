@@ -15,7 +15,7 @@ pub struct Recipe {
 }
 /// Takes the arguments that the two filters share.
 pub fn mvu.filter.Making.recipe(mut m: mvu.filter.Making, more: bool) -> Recipe needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
-    let norm = m.norm()?
+    let norm = 1.0 / m.ml()?
     let from = m.flow(true, "super clip is not compatible with source clip")?
     for clip in [from.clip, from.super, from.vectors[0], from.vectors[1]] { m.uses(clip, mvu.vs.GENERAL) }
     Recipe { from, norm, blend: m.args.flag("blend", true), more }
@@ -136,8 +136,8 @@ fn draw(l: mvu.flow.Layers, vi: mvu.vs.Info, time: i32, sheets: [Sheet]) needs {
     requires time >= 0 && time <= 256 && (l.moves == 4 || l.moves == 8) && l.values.len() == (l.moves + 2) * l.blocks && all_fit(sheets, vi)
 {
     let z = vi.format.bytes.to_u64()
-    let fore = mvu.flow.Way { layer: 0, part: time, half: 0 }
-    let back = mvu.flow.Way { layer: 2, part: 256 - time, half: 0 }
+    let fore = mvu.flow.Way { layer: 0, part: time }
+    let back = mvu.flow.Way { layer: 2, part: 256 - time }
     // Six rows of samples or masks. `Row.bytes` writes up to 31 more than there are pixels.
     let size = (vi.width.to_u64() + 32) * z
     let room = mvu.vs.Libc.malloc(6 * size)

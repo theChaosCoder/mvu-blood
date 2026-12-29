@@ -1,9 +1,26 @@
 /// Properties that hold whatever the original does. Where the loops go through every case there is, they are proofs.
 namespace mvu.tests
 
-/// The weight of pixel `x`, `y` in the window for 16-bit blocks at the given place, times 2048.
+/// The weight of pixel `x`, `y` in the window for 16-bit blocks with the given neighbours, times 2048.
 fn tabled(at: u64, g: mvu.pyramid.Grid, down: i32, across: i32, x: i32, y: i32) -> i32 needs { std.Unsafe } {
-    mvu.px.rd<i16>(at + 2 * (((down * 3 + across) * g.by + y) * g.bx + x).to_u64()).to_i32()
+    mvu.px.rd<i16>(at + 2 * (((down * 4 + across) * g.by + y) * g.bx + x).to_u64()).to_i32()
+}
+
+/// Whether weights add up to 1, but for their rounding.
+fn whole(sum: i32) -> bool { sum >= 2046 && sum <= 2050 }
+
+/// The neighbours of a block and of the next one in the same row: at the start of the row, inside, at its end, and in a row of two.
+const PAIRS: [(i32, i32); 4] = [(mvu.mosaic.AFTER, mvu.mosaic.BEFORE + mvu.mosaic.AFTER), (mvu.mosaic.BEFORE + mvu.mosaic.AFTER, mvu.mosaic.BEFORE + mvu.mosaic.AFTER), (mvu.mosaic.BEFORE + mvu.mosaic.AFTER, mvu.mosaic.BEFORE), (mvu.mosaic.AFTER, mvu.mosaic.BEFORE)]
+
+test "every block of a row has the neighbours that lie beside it" {
+    for n in 1i32..6i32 {
+        for i in 0..n { assert mvu.mosaic.beside(i, n) == (if i == 0 { 0 } else { mvu.mosaic.BEFORE }) + (if i == n - 1 { 0 } else { mvu.mosaic.AFTER }) }
+        for i in 0..n - 1 {
+            let known = false
+            for p in PAIRS { known = known || p == (mvu.mosaic.beside(i, n), mvu.mosaic.beside(i + 1, n)) }
+            assert known
+        }
+    }
 }
 
 test "the weights of overlapping blocks add up to the whole at every pixel" {
@@ -19,18 +36,21 @@ test "the weights of overlapping blocks add up to the whole at every pixel" {
                     let at = d.room(mvu.mosaic.window_bytes(2, g))
                     mvu.mosaic.draw_windows(2, at, g)
                     // Four blocks meet where both sides overlap; `x` and `y` count from the start of the overlap.
-                    for (up, low) in [(0i32, 1i32), (1, 1), (1, 2), (0, 2)] {
-                        for (left, right) in [(0i32, 1i32), (1, 1), (1, 2), (0, 2)] {
+                    for (up, low) in PAIRS {
+                        for (left, right) in PAIRS {
                             for y in 0..g.oy {
                                 for x in 0..g.ox {
                                     let x0 = g.bx - g.ox + x
                                     let y0 = g.by - g.oy + y
-                                    let sum = tabled(at, g, up, left, x0, y0) + tabled(at, g, up, right, x, y0) + tabled(at, g, low, left, x0, y) + tabled(at, g, low, right, x, y)
-                                    assert sum >= 2046 && sum <= 2050
+                                    assert whole(tabled(at, g, up, left, x0, y0) + tabled(at, g, up, right, x, y0) + tabled(at, g, low, left, x0, y) + tabled(at, g, low, right, x, y))
                                 }
                             }
                         }
+                        // In a single row or column two do, and a lone block counts in full.
+                        for y in 0..g.oy { assert whole(tabled(at, g, up, 0, 0, g.by - g.oy + y) + tabled(at, g, low, 0, 0, y)) }
+                        for x in 0..g.ox { assert whole(tabled(at, g, 0, up, g.bx - g.ox + x, 0) + tabled(at, g, 0, low, x, 0)) }
                     }
+                    for y in 0..g.by { for x in 0..g.bx { assert tabled(at, g, 0, 0, x, y) == 2048 } }
                 }
             }
         }
@@ -41,9 +61,9 @@ test "the weights of overlapping blocks add up to the whole at every pixel" {
 /// `n` pixels that overlap by `o`.
 fn meeting(n: i32, o: i32) -> Vec<(f32, f32)> {
     let out: Vec<(f32, f32)> = []
-    for (one, next) in [(0i32, 1i32), (1, 1), (1, 2), (0, 2)] {
+    for (one, next) in PAIRS {
         // What fades in belongs to the pair before.
-        for i in (if one == 0 { 0 } else { o })..n {
+        for i in (if one == mvu.mosaic.AFTER { 0 } else { o })..n {
             let past = i - (n - o)
             let two = (mvu.mosaic.ramp(i, n, o, one), if past >= 0 { mvu.mosaic.ramp(past, n, o, next) } else { 0.0 })
             if !out.contains(two) { out.push(two) }
@@ -261,7 +281,8 @@ test "no vector that passes the validation leads out of the padded planes" {
                                         let base = g.base(p)
                                         // A pitch that shows every step over the edge of a row.
                                         let plane = mvu.pyramid.Plane { at: 1 << 40, pitch: 4096, sub: 4096 * base.full_h().to_u64(), ..base }
-                                        assert covers(plane, plane.view_from(ratio).target(x, y, m.x, m.y), size.0 / ratio.0, size.1 / ratio.1)
+                                        let view = plane.view_from(ratio)
+                                        for at in [view.target(x, y, m.x, m.y), view.compared(x, y, m.x, m.y)] { assert covers(plane, at, size.0 / ratio.0, size.1 / ratio.1) }
                                     }
                                 }
                             }

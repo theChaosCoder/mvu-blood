@@ -61,16 +61,15 @@ pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails 
 
     let pc = m.node("pelclip")?
     if pc != 0 {
+        mvu.filter.check(pel > 1, "pelclip can't be used with pel=1, it supplies the sub-pixel positions of pel=2 and 4")?
         let pi = m.vs.info(pc)
         mvu.filter.check(pi.constant() && pi.format == f, "pelclip must have the same format as the input clip, and it must have constant dimensions")?
-        if pel >= 2 {
-            mvu.filter.check(pi.width == vi.width * pel && pi.height == vi.height * pel, "pelclip's dimensions must be pel times the input clip's dimensions")?
-            mvu.filter.check(pi.frames == vi.frames, "pelclip's length must match the input clip's length")?
-            s.pelclip = pc
-        }
+        mvu.filter.check(pi.width == vi.width * pel && pi.height == vi.height * pel, "pelclip's dimensions must be pel times the input clip's dimensions")?
+        mvu.filter.check(pi.frames == vi.frames, "pelclip's length must match the input clip's length")?
+        s.pelclip = pc
     }
     m.uses(clip, mvu.vs.STRICT_SPATIAL)
-    if s.pelclip != 0 { m.uses(pc, mvu.vs.STRICT_SPATIAL) }
+    if pc != 0 { m.uses(pc, mvu.vs.STRICT_SPATIAL) }
     m.finish<Spec>(s, vi)
 }
 
@@ -118,11 +117,15 @@ fn build<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, s: Spec, src: u64, pel: u64, key
     let tmp = mvu.vs.Libc.malloc(((g.w + g.hpad) * f.bytes).to_u64())
     defer mvu.vs.Libc.free(tmp)
     // Planes of a clip that already is a super clip would otherwise stay in front of the new ones.
-    for level in 0..s.levels { keys.delete("Level$level") }
+    let old = 0i32
+    while keys.delete("Level$old") { old += 1 }
 
     for plane in 0..g.planes() {
         let p = g.base(plane)
         let small = f.bytes == 1 || small_samples(v, src, plane, f.bits)
+        // Each level is made from the one below, which has to live until then. A map frees what it does not take, as with a prefix
+        // that is no name for a property.
+        let made: Vec<u64> = []
         for level in 0..s.levels {
             let below = p
             if level > 0 { p = p.above(g) }
@@ -135,16 +138,12 @@ fn build<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, s: Spec, src: u64, pel: u64, key
                 extend<T>(p, 0, w, h)
                 if pel != 0 { split<T>(p, v.read_ptr(pel, plane), v.stride(pel, plane), w, h) } else { refine<T>(p, s.sharp, f.bits, small) }
             } else {
-                if p.w > 0 && p.h > 0 {
-                    reduce<T>(p, below, s.rfilter, small, tmp)
-                    extend<T>(p, 0, p.w, p.h)
-                } else {
-                    // Chroma with 1 pixel of padding shrinks to nothing on tiny clips. No block lies there.
-                    let _ = mvu.vs.Libc.memset(p.at, 0, p.pitch * p.full_h().to_u64())
-                }
+                reduce<T>(p, below, s.rfilter, small, tmp)
+                extend<T>(p, 0, p.w, p.h)
             }
-            keys.give_frame("Level$level", frame, mvu.vs.APPEND)
+            made.push(frame)
         }
+        for level in 0..s.levels { keys.give_frame("Level$level", made[level.to_u64()], mvu.vs.APPEND) }
     }
     g.each { key, mut x => keys.set_int(key, x.to_i64()) }
     let grid = s.grid

@@ -77,7 +77,7 @@ pub fn entry(id: u64) -> Entry {
         RECALCULATE => Entry { name: "Recalculate", args: mvu.recalculate.ARGS, ret: many }
         DEGRAIN => Entry { name: "Degrain", args: mvu.degrain.ARGS, ret: one }
         COMPENSATE => Entry { name: "Compensate", args: mvu.compensate.ARGS, ret: one }
-        LENGTH_MASK => Entry { name: "VectorLengthMask", args: mvu.mask.ARGS, ret: one }
+        LENGTH_MASK => Entry { name: "VectorLengthMask", args: mvu.mask.LENGTH_ARGS, ret: one }
         SAD_MASK => Entry { name: "SADMask", args: mvu.mask.ARGS, ret: one }
         OCCLUSION_MASK => Entry { name: "OcclusionMask", args: mvu.mask.ARGS, ret: one }
         SCDETECTION => Entry { name: "SCDetection", args: mvu.scdetection.ARGS, ret: one }
@@ -199,7 +199,7 @@ const RTLD_NODELETE: i32 = 4096
 pub fn plugin_init(plugin: u64, vspapi: u64) {
     provide { std.Unsafe } { provide { Env } {
         provide { Modules, Libraries } { stay_loaded() }
-        let _ = mvu.vs.Host.config(mvu.vs.slot(vspapi, 1), PLUGIN_ID, b"mvub\0", b"MVUtensils in Blood\0", 11 << 16, 262146, 0, plugin)
+        let _ = mvu.vs.Host.config(mvu.vs.slot(vspapi, 1), PLUGIN_ID, b"mvub\0", b"MVUtensils in Blood\0", 12 << 16, 262146, 0, plugin)
         let add = mvu.vs.slot(vspapi, 2)
         for id in 0..FILTERS {
             let e = entry(id)
