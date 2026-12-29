@@ -90,8 +90,8 @@ test "sums of overlapping blocks fit 16 bits in every grid" {
                 if w > 0 { blocks += 1 }
             }
             seen = (std.num.min(seen.0, sum), std.num.max(seen.1, sum))
-            // The brightest samples of 8 and of 10 bits.
-            assert (255 * sum >> 6) + 16 < 65536 && (1023 * sum >> 6) + 16 < 65536
+            // The brightest samples of 8 bits, and of the most bits that `lay` adds up like this.
+            assert (255 * sum >> 6) + 16 < 65536 && (((1i32 << mvu.mosaic.SMALL) - 1) * sum >> 6) + 16 < 65536
             // `done32` shifts the upper halves of the products. The largest is 1 less than the weight.
             assert (sum - blocks) * 32 < 65536
         }

@@ -178,7 +178,7 @@ fn plain_weight(i: i32, n: i32, o: i32, first: bool, last: bool) -> f64 {
 }
 
 /// Lays `nx` x `ny` blocks, each to be mixed out of `n`, that are packed one behind the other at `blocks`.
-fn lay_packed(z: u64, to: mvu.mosaic.Area, g: mvu.pyramid.Grid, nx: i32, ny: i32, windows: u64, bits: i32, n: u64, weights: [u16], blocks: u64) needs { mvu.vs.Sys } {
+fn lay_packed(z: u64, to: mvu.mosaic.Area, g: mvu.pyramid.Grid, nx: i32, ny: i32, windows: u64, bits: i32, n: u64, weights: [u16], blocks: u64) needs { std.Unsafe, mvu.vs.Libc } {
     let block = (g.bx * g.by).to_u64() * z
     mvu.mosaic.lay(z, to, g, nx, ny, windows, bits, n, g.bx.to_u64() * z, weights) { y, mut from =>
         for i in 0..from.len() { from[i] = blocks + ((y * nx).to_u64() * n + i) * block }
@@ -186,7 +186,7 @@ fn lay_packed(z: u64, to: mvu.mosaic.Area, g: mvu.pyramid.Grid, nx: i32, ny: i32
 }
 
 test "laying blocks sums their means up by their weights" {
-    provide { std.Unsafe } { provide { mvu.vs.Libc, mvu.vs.Host, Pages } {
+    provide { std.Unsafe } { provide { mvu.vs.Libc, Pages } {
         verify.property(.{ name: "lay", trials: 600 }) { mut t =>
             let d = Dice { state: t.uint_span(1, 1u64 << 60) }
             defer d.release()

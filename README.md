@@ -70,6 +70,10 @@ For 8 to 16 bits the results are the same bit for bit, and so are the error mess
   else.
 - Super clips whose properties were altered by hand may be refused with another message, or only when the damaged level is used.
   Where such clips, or vectors that are not whole numbers, make the original crash, the port goes on or refuses them.
+- `Compensate` follows vectors of 2^23 steps and more, for which the original calculates with too few bits. Super clips whose
+  frames have 17 to 31 bits are refused, which the original takes for 16.
+- `Super` refuses a `pad` with which a row takes 2^28 bytes or more, or a plane 2^31 rows or more, those between the pixels counted.
+  With most of these the original ends the process at the first frame.
 - Float SATD adds its coefficients in another order. The last digits differ, and a few blocks may settle on another vector.
 - On CPUs with AVX-512 and on ARM the original rounds floats in two more places in another way: in the SADs, which may rarely lead
   to another vector, and in `FlowInter`, `FlowFPS` and `FlowBlur`. The port gives what the original gives with AVX2.
@@ -145,32 +149,57 @@ blood check && blood lint && blood test --release
 PYTHON=path/to/venv/bin/python tests/run.sh build/mvub.so --near
 ```
 
-- `tests/compare.py` runs both plugins side by side, about 2900 cases in each of ten formats, and compares every pixel,
-  property and error message. It needs Python with VapourSynth, numpy and version 12 of the original. PyPI does not have that
-  yet: `pip install git+https://github.com/myrsloik/mvutensils@09c4fb0` builds it, with Clang or GCC and FFTW.
+Against the original, and in the real VapourSynth:
+
+- `tests/compare.py` runs both plugins side by side, about 3700 cases in each of eleven formats, and compares every pixel,
+  property and error message. Some of the clips are changed by hand, as no filter would make them. It needs Python with VapourSynth, numpy
+  and version 12 of the original. PyPI does not have that yet: `pip install git+https://github.com/myrsloik/mvutensils@09c4fb0`
+  builds it, with Clang or GCC and FFTW. With `--digest DIR` it writes checksums of the port's results instead, which must be the
+  same on every system. Each release has passed both on all three.
   `--near` allows other vectors where the usual search has shortcuts, and nowhere else. The original then measures them: it must
   come to the same SADs, and these must not be much higher than those of its own vectors. On the pictures of extreme contrast
   only the first is asked for.
-  With `--digest DIR` it writes checksums of the port's results instead, which must be the same on every system. Each release
-  has passed both on all three.
+- `tests/leaks.py` runs the same cases with the port alone, and clips whose properties are missing or of another kind. Nothing may
+  be left when VapourSynth frees the core, no frame that a filter was given may change, and several threads must get the same
+  frames as one.
 - `tests/unload.py` lets VapourSynth unload the plugin while threads that used it live on.
-- `blood test` does not know the original. It checks the vector kernels against plain formulas on random blocks, and
-  properties that must hold in any case: the weights of overlapping blocks add up at every pixel, those of `Degrain` to 256,
-  and no vector that passes the validation leads out of the padded planes. The first and the last go through every block size.
-  Whatever the kernels read or write there lies between two pages of memory that nobody may touch.
-- Where there are few enough cases, the tests try all of them: all pairs of samples for SAD, every share of a vector, the place
-  every vector leads to, the divisions of `FlowBlur`, and the times of the first 260,000 new frames, three hours of film, at all
-  usual frame rates.
+
+By the compiler:
+
+- References to frames and nodes, memory from `malloc` and a filter in the making are linear types: `blood check` refuses code
+  with a path, errors included, on which one is forgotten, released twice or used after it went. The properties of a frame and
+  the planes of a super clip are tied to it, so nothing reads them once it is gone. A filter cannot fetch frames in the call
+  that should request them either. Not covered are bare addresses, the `Clip` of a node, which may outlive that, what a finished
+  filter holds, and traps, which skip the releases.
 - Functions that run once a frame, plane or row state what they need and promise (`requires`, `ensures`), also in the finished
   plugin. A broken promise becomes an error of that frame, "internal error, please report it", and not a wrong picture.
-- `tests/search_tests.blood` holds the motion search against `tests/plain_search.blood`, which takes the same decisions one
-  after the other and is easy to check by eye: random small pictures, grids and arguments, whose vectors and SADs must be the
-  same. The planes lie between pages that nobody may touch, so a search that leaves them crashes the test. Without `--release`
-  this takes too long.
+
+By `blood test`, which does not know the original:
+
+- `tests/host_tests.blood` runs every filter in `tests/stand_in.blood`, a stand-in for VapourSynth that counts who holds what. It
+  lets one call after the other fail and tries good and bad values for every argument. Whatever happens, a filter must release
+  what it holds, fetch only what it has requested, and write only to frames of its own. What all frames of a filter share, its
+  settings and tables, can only be read by every other frame, so a write to it ends the test even when no other thread is near.
+  `blood test --release --asan --skip-tag counts` looks for wrong addresses in whole filters, and `--tsan -k threads` for races
+  between four threads. Both see only what the tests run.
+- `tests/search_tests.blood` holds the motion search against `tests/plain_search.blood`, which takes the same decisions one after
+  the other and is easy to check by eye: random small pictures, grids and arguments, whose vectors and SADs must be the same.
+  `tests/super_tests.blood` does so with every pixel of a super clip and the formulas. Without `--release` this takes too long.
+- The vector kernels are checked against plain formulas on random blocks. The weights of overlapping blocks must add up at every
+  pixel, those of `Degrain` to 256, and no vector that passes the validation may lead out of the padded planes. Whatever is read
+  or written there lies between two pages of memory that nobody may touch.
+- `tests/wide_tests.blood` does the same for sizes, padding and vectors next to where 32 bits end, which no picture of the other
+  tests comes near.
+- Where there are few enough cases, the tests try all of them: all pairs of samples for SAD, every share of a vector, the place
+  every vector leads to, the divisions of `FlowBlur`, every small grid of blocks, and the times of the first 260,000 new frames,
+  three hours of film, at all usual frame rates.
+
+By hand, on an ARM Mac: `tests/traps.py` counts the checks for overflow, bounds and null that the compiler has left in the fastest
+loops. If a change brings them back, no pixel is different, but a filter can lose half of its speed.
 
 ## Speed
 
-All figures are from version 11 of the original and of the port.
+The figures are from version 11 of the original and of the port, but for those of the Apple M4, which are from version 12.
 
 Frames per second, original / port, 1920x1080, `blksize=16`, `overlap=8` unless stated, on a synthetic picture:
 
@@ -226,25 +255,38 @@ alone came to 78 to 89 % of their speed on the real video. The port uses AVX-512
 that made `FlowBlur` 11 % faster there and the other flow filters 4 % at most. On an EPYC 7543, which has no AVX-512, `main` ran the
 last row of the first table at 133 % of the original's speed, with 8 bits and one thread.
 
-On an Apple M4 with macOS 27, 8 bits, one thread, against the original from PyPI:
+On an Apple M4 with macOS 27, 8 bits, one thread, version 12, the original built from source with Apple's Clang:
 
 | Filter | original / port |
 |---|---|
-| `Super`, pel 2 | 469 / 641 (137 %) |
-| `Super`, pel 1, one level | 5232 / 5220 (100 %) |
-| `Analyse` | 151 / 319 (211 %) |
-| `Analyse`, 8/4, SATD | 30.2 / 73.8 (244 %) |
-| `Recalculate`, 8/4 | 103 / 203 (196 %) |
-| `Degrain1` | 106 / 339 (321 %) |
-| `Degrain2` | 72.6 / 264 (363 %) |
-| `Compensate` | 287 / 482 (168 %) |
-| `Flow` | 202 / 650 (322 %) |
-| `FlowBlur` | 39.2 / 245 (626 %) |
-| `FlowInter` | 66.9 / 138 (206 %) |
-| `FlowFPS` | 83.5 / 172 (206 %) |
-| `SADMask` | 2254 / 2615 (116 %) |
-| `SCDetection` | 7265 / 7970 (110 %) |
-| `Super` + `AnalyseMany` + `Degrain2` | 24.7 / 60.1 (243 %) |
+| `Super`, pel 2 | 407 / 552 (136 %) |
+| `Super`, pel 1, one level | 3795 / 3675 (97 %) |
+| `Analyse` | 159 / 332 (208 %) |
+| `Analyse`, 8/4, SATD | 34.5 / 78.5 (228 %) |
+| `Recalculate`, 8/4 | 123 / 211 (172 %) |
+| `Degrain1` | 102 / 310 (304 %) |
+| `Degrain2` | 71.5 / 247 (346 %) |
+| `Compensate` | 286 / 442 (154 %) |
+| `Flow` | 188 / 622 (331 %) |
+| `FlowBlur` | 41.8 / 268 (642 %) |
+| `FlowInter` | 65.3 / 138 (211 %) |
+| `FlowFPS` | 81.7 / 175 (215 %) |
+| `SADMask` | 2041 / 2148 (105 %) |
+| `SCDetection` | 4783 / 4993 (104 %) |
+| `Super` + `AnalyseMany` + `Degrain2` | 27.1 / 66.6 (246 %) |
+
+Whole chains on a real video there, 1280x720 with 8 bits:
+
+| Chain | 1 thread | 10 threads |
+|---|---|---|
+| `Degrain`, radius 1 | 74.6 / 151 (202 %) | 363 / 709 (195 %) |
+| `Degrain`, radius 2 | 40.5 / 85.1 (210 %) | 208 / 424 (204 %) |
+| `Degrain`, radius 3 | 28.0 / 58.4 (208 %) | 141 / 282 (200 %) |
+| `Degrain`, radius 2, 8/4 | 17.5 / 30.0 (171 %) | 91.0 / 161 (177 %) |
+| `Degrain`, radius 2, `Recalculate` to 8/4 | 31.4 / 47.1 (150 %) | 147 / 235 (160 %) |
+| `Compensate` | 157 / 259 (165 %) | 685 / 1130 (165 %) |
+| `FlowFPS` to twice the rate | 111 / 201 (181 %) | 526 / 952 (181 %) |
+| `FlowBlur` | 46.7 / 105 (224 %) | 227 / 523 (230 %) |
 
 On Intel processors: GitHub's Xeons 8370C and 8573C gave much the same picture as AMD's. On its Mac with a Core i7-8700B of 2018
 the last row of the first table ran at 129 to 145 % of the original's speed, but `Compensate` with 8 bits at half of it.

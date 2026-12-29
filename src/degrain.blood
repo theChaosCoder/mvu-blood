@@ -6,10 +6,10 @@ pub const MAX_RADIUS: i32 = 25
 
 @derive(Copy)
 struct Spec {
-    clip: u64
-    super: u64
+    clip: mvu.vs.Clip
+    super: mvu.vs.Clip
     /// The super clip that the current frame comes from.
-    center: u64
+    center: mvu.vs.Clip
     vi: mvu.vs.Info
     geo: mvu.pyramid.Geometry
     center_geo: mvu.pyramid.Geometry
@@ -18,7 +18,8 @@ struct Spec {
     cut: mvu.field.Cut
     /// The number of references, a backward and a forward one for each step of the radius.
     refs: u64
-    vectors: [u64; 50]
+    /// Only the first `refs` count, here and in what follows.
+    vectors: [mvu.vs.Clip; 50]
     delta: [i32; 50]
     /// The SADs from which a reference no longer counts, for luma and for chroma.
     limits: [[i64; 50]; 2]
@@ -43,11 +44,11 @@ pub fn make_any(args: mvu.vs.Map, out: mvu.vs.Map) needs { mvu.vs.Sys, mvu.Callb
         return
     }
     let m = mvu.filter.Making.new(args, out, mvu.DEGRAIN + (n / 2).to_u64())
-    make(mut m) catch { mvu.vs.Bad { why } => m.refuse(why) }
+    mvu.filter.end(try make(mut m), move m)
     let _ = out.wrap_error("Degrain: ")
 }
 
-pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
+pub fn make(mut m: mvu.filter.Making) -> (Spec, mvu.vs.Info) needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let radius = (m.id - mvu.DEGRAIN).to_i32()
     let process = planes(m)?
     let weights = weights_of(m, radius)?
@@ -57,7 +58,7 @@ pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails 
     let geo = mvu.pyramid.describe(m.vs, super, m.prefix)?.geo
     let given = m.args.count("vectors")
     if given != 2 * radius { fail mvu.vs.Bad { why: "the number of vector clips must be exactly ${2 * radius}" } }
-    let vectors = [0u64; 50]
+    let vectors = [clip; 50]
     let delta = [0i32; 50]
     let share = [weights[radius.to_u64()]; 51]
     let layout: Option<mvu.field.Layout> = .None
@@ -79,14 +80,14 @@ pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails 
     }
     let l = layout ?? mvu.field.lay_out(geo, mvu.pyramid.Grid { bx: 8, by: 8 }, false, 1)?
     mvu.filter.check(geo.fits(vi), "super clip is not compatible with the source clip")?
-    let center = m.node("centersuper")?
+    let own = m.node_if("centersuper", 0)?
     let center_geo = geo
-    if center != 0 {
+    if own is .Some(center) {
         center_geo = mvu.pyramid.describe(m.vs, center, m.prefix)?.geo
         mvu.filter.check(center_geo.matches(geo), "centersuper must be created with the same Super arguments as super")?
     }
     m.lasts(super, "super", vi.frames, "clip")?
-    if center != 0 { m.lasts(center, "centersuper", vi.frames, "clip")? }
+    if own is .Some(center) { m.lasts(center, "centersuper", vi.frames, "clip")? }
     for r in 0..given { m.lasts(vectors[r.to_u64()], "vectors", vi.frames, "clip")? }
 
     let near = m.pair("thsad", 400, 400)?
@@ -99,12 +100,12 @@ pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails 
 
     m.uses(clip, mvu.vs.STRICT_SPATIAL)
     m.uses(super, mvu.vs.GENERAL)
-    if center != 0 { m.uses(center, mvu.vs.STRICT_SPATIAL) }
+    if own is .Some(center) { m.uses(center, mvu.vs.STRICT_SPATIAL) }
     for r in 0..given { m.uses(vectors[r.to_u64()], mvu.vs.STRICT_SPATIAL) }
     let s = Spec {
         clip
         super
-        center: if center != 0 { center } else { super }
+        center: own ?? super
         vi
         geo
         center_geo
@@ -119,7 +120,7 @@ pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails 
         limit
         windows
     }
-    m.finish<Spec>(s, vi)
+    (s, vi)
 }
 
 fn distance(delta: i32) -> i64 { std.num.max(delta.to_i64(), -delta.to_i64()) }
@@ -187,43 +188,43 @@ fn changes(m: mvu.filter.Making, f: mvu.vs.Format) -> [f32; 3] needs { mvu.vs.Sy
     out
 }
 
-pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
-    let v = c.vs
-    let s = c.spec<Spec>()
-    if !c.ready {
-        for r in 0..s.refs {
-            c.request(c.n, s.vectors[r])
-            if s.inside(c.n, r) { c.request(c.n + s.delta[r], s.super) }
-        }
-        c.request(c.n, s.center)
-        c.request(c.n, s.clip)
-        return 0
+pub fn request(c: mvu.filter.Call<mvu.filter.First>) needs { mvu.vs.Sys } {
+    let s: Spec = c.spec()
+    for r in 0..s.refs {
+        c.request(c.n, s.vectors[r])
+        if s.inside(c.n, r) { c.request(c.n + s.delta[r], s.super) }
     }
-    let held: Vec<u64> = []
-    defer { for i in 0..held.len() { v.free_frame(held[i]) } }
+    c.request(c.n, s.center)
+    c.request(c.n, s.clip)
+}
+
+pub fn frame(c: mvu.filter.Call<mvu.filter.Second>) -> mvu.vs.Frame needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let v = c.vs
+    let s: Spec = c.spec()
+    // The references, where the clip has them. All are fetched at once, as `others` leads into this list, which cannot grow then.
+    let held = Vec.new_linear<Option<mvu.vs.Frame>>()
+    defer v.free_all(move held)
+    for r in 0..s.refs { held.push_linear(if s.inside(c.n, r) { .Some(c.fetch(c.n + s.delta[r], s.super)) } else { .None }) }
     let fields: Vec<mvu.field.Field> = []
     let others: Vec<mvu.pyramid.Pyramid> = []
     // The references that can be used.
     let live: Vec<u64> = []
     for r in 0..s.refs {
         let vf = c.fetch(c.n, s.vectors[r])
-        held.push(vf)
+        defer v.free_frame(move vf)
         let f = mvu.field.load_like(v, vf, c.prefix(), true, mvu.field.Layout { delta: s.delta[r], ..s.layout })?
-        if !(f.usable(s.cut) && s.inside(c.n, r)) { continue }
-        let ref = c.fetch(c.n + s.delta[r], s.super)
-        held.push(ref)
-        others.push(mvu.pyramid.load_like(v, ref, c.prefix(), 1, s.geo)?)
-        fields.push(f)
-        live.push(r)
+        if mvu.vs.peek(held[r]) is .Some(ref) && f.usable(s.cut) {
+            others.push(mvu.pyramid.load_like(v, ref, c.prefix(), 1, s.geo)?)
+            fields.push(f)
+            live.push(r)
+        }
     }
     let cf = c.fetch(c.n, s.center)
-    held.push(cf)
+    defer v.free_frame(move cf)
     let cur = mvu.pyramid.load_like(v, cf, c.prefix(), 1, s.center_geo)?
     let src = c.fetch(c.n, s.clip)
-    held.push(src)
-    let shared = [0u64; 3]
-    for p in 0u64..3u64 { if !s.process[p] { shared[p] = src } }
-    let dst = v.new_frame_sharing(s.vi, shared, src)
+    defer v.free_frame(move src)
+    let dst = v.new_frame_sharing(s.vi, src, s.process)
     // Weights are made for luma or for chroma, or once for both if their thresholds agree.
     let weights: Vec<u16> = []
     let made = 2u64
@@ -307,7 +308,7 @@ fn plane(s: Spec, to: mvu.mosaic.Area, p: i32, cur: mvu.pyramid.Pyramid, others:
     let here = cur.plane(0, p).view_from(ratio)
     let pitch = here.plane.pitch
     let there: Vec<mvu.pyramid.View> = []
-    for o in others { there.push(o.plane(0, p).view_from(ratio)) }
+    for i in 0..others.len() { there.push(others[i].plane(0, p).view_from(ratio)) }
     let grid = l.grid.over(ratio)
     let hop = (grid.bx - grid.ox).to_u64() * z
     // In place of the references that cannot be used the current frame is mixed in with weight 0, as the original does it

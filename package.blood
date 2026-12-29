@@ -3,6 +3,6 @@ Package {
     caps: []
     test_deps: [Dep { name: "verify", source: .Blood }]
     ffi: Ffi {
-        symbols: ["VapourSynthPluginInit2", "mvub_*", "blood_last_trap_code", "blood_last_trap_msg", "@indirect", "malloc", "free", "memcpy", "memmove", "memset", "mmap", "mprotect", "munmap", "GetModuleHandleExW", "dladdr", "dlopen"]
+        symbols: ["VapourSynthPluginInit2", "mvub_*", "blood_last_trap_code", "blood_last_trap_msg", "@indirect", "malloc", "free", "memcpy", "memmove", "memset", "mmap", "mprotect", "munmap", "pthread_*", "malloc_zone_statistics", "malloc_size", "malloc_usable_size", "GetModuleHandleExW", "dladdr", "dlopen"]
     }
 }

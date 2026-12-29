@@ -5,8 +5,8 @@ pub const ARGS: str = "super:vnode;vectors:vnode[];thsad:int:opt;smooth:int:opt;
 
 @derive(Copy)
 struct Spec {
-    clip: u64
-    vectors: u64
+    clip: mvu.vs.Clip
+    vectors: mvu.vs.Clip
     frames: i32
     geo: mvu.pyramid.Geometry
     /// What the vector clip's first frame says.
@@ -21,12 +21,12 @@ pub fn make_all(args: mvu.vs.Map, out: mvu.vs.Map) needs { mvu.vs.Sys, mvu.Callb
     let n = args.count("vectors")
     for i in 0..n {
         let m = mvu.filter.Making.new(args, out, mvu.RECALCULATE)
-        make(mut m, i) catch { mvu.vs.Bad { why } => m.refuse(why) }
+        mvu.filter.end(try make(mut m, i), move m)
         if n > 1 && out.wrap_error("Recalculate: Error when recalculating vector $i: ") { return }
     }
 }
 
-fn make(mut m: mvu.filter.Making, i: i32) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
+fn make(mut m: mvu.filter.Making, i: i32) -> (Spec, mvu.vs.Info) needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let a = m.args
     let clip = m.node("super")?
     let vi = m.vs.info(clip)
@@ -48,34 +48,34 @@ fn make(mut m: mvu.filter.Making, i: i32) needs { mvu.vs.Sys, mvu.Callbacks } fa
     let rules = mvu.search.Again { kind, param: std.num.max(a.int("searchparam", 2), 1), lambda, pnew, limit, smooth: a.flag("smooth", true), satd }
     m.uses(clip, mvu.vs.GENERAL)
     m.uses(vectors, mvu.vs.STRICT_SPATIAL)
-    m.finish<Spec>(Spec { clip, vectors, frames: vi.frames, geo: sup.geo, old, grid, chroma, rules }, vi)
+    (Spec { clip, vectors, frames: vi.frames, geo: sup.geo, old, grid, chroma, rules }, vi)
 }
 
 /// Whether vectors belong to the picture of a super clip. Its padding, its pel and its levels may be others.
 fn mvu.field.Layout.of_picture(l: mvu.field.Layout, s: mvu.pyramid.Geometry) -> bool { l.geo.bits == s.bits && l.geo.real_w == s.real_w && l.geo.real_h == s.real_h }
 
+pub fn request(c: mvu.filter.Call<mvu.filter.First>) needs { mvu.vs.Sys } {
+    let s: Spec = c.spec()
+    let (to, paired) = s.old.led(c.n, s.frames)
+    c.request(c.n, s.vectors)
+    c.request(if paired { std.num.min(c.n, to) } else { c.n }, s.clip)
+    if paired { c.request(std.num.max(c.n, to), s.clip) }
+}
+
 /// A frame whose reference lies outside the super clip gets no vectors, even where a longer vector clip has some.
-@overflow(wrap)
-pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+pub fn frame(c: mvu.filter.Call<mvu.filter.Second>) -> mvu.vs.Frame needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let v = c.vs
-    let s = c.spec<Spec>()
-    let to = c.n + s.old.delta
-    let paired = to >= 0 && to < s.frames
-    if !c.ready {
-        c.request(c.n, s.vectors)
-        c.request(if paired { std.num.min(c.n, to) } else { c.n }, s.clip)
-        if paired { c.request(std.num.max(c.n, to), s.clip) }
-        return 0
-    }
+    let s: Spec = c.spec()
+    let (to, paired) = s.old.led(c.n, s.frames)
     let src = c.fetch(c.n, s.clip)
-    defer v.free_frame(src)
+    defer v.free_frame(move src)
     let cur = mvu.pyramid.load_like(v, src, c.prefix(), 1, s.geo)?
     let vf = c.fetch(c.n, s.vectors)
-    defer v.free_frame(vf)
+    defer v.free_frame(move vf)
     let old = mvu.field.load_like(v, vf, c.prefix(), paired, s.old)?
-    let ref = if paired { c.fetch(to, s.clip) } else { 0 }
-    defer v.free_frame(ref)
-    let other = if paired { mvu.pyramid.load_like(v, ref, c.prefix(), 1, s.geo)? } else { cur.clone() }
+    let ref: Option<mvu.vs.Frame> = if paired { .Some(c.fetch(to, s.clip)) } else { .None }
+    defer v.free_any(move ref)
+    let other = if ref is .Some(f) { mvu.pyramid.load_like(v, f, c.prefix(), 1, s.geo)? } else { cur.clone() }
     mvu.filter.check(old.layout.of_picture(s.geo), "Incompatible frame format for motion vector recalculation, bit depth and dimensions must match")?
     mvu.filter.check(old.state != .Invalid, "The vectors passed are not a valid analysis result")?
     mvu.filter.check(s.geo.real_w > s.grid.ox && s.geo.real_h > s.grid.oy, mvu.field.TOO_SMALL)?

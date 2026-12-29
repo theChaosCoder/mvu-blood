@@ -18,7 +18,7 @@ struct Spec {
     shutter: Shutter
 }
 
-pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails { mvu.vs.Bad } {
+pub fn make(mut m: mvu.filter.Making) -> (Spec, mvu.vs.Info) needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let blur = m.args.float_at("blur", 0) ?? 50.0
     let prec = m.args.int("prec", 1)
     mvu.filter.check(blur >= 0.0 && blur <= 200.0, "blur must be between 0 and 200")?
@@ -28,7 +28,7 @@ pub fn make(mut m: mvu.filter.Making) needs { mvu.vs.Sys, mvu.Callbacks } fails 
     m.uses(from.super, mvu.vs.STRICT_SPATIAL)
     m.uses(from.vectors[0], mvu.vs.GENERAL)
     m.uses(from.vectors[1], mvu.vs.GENERAL)
-    m.finish<Spec>(Spec { from, shutter: Shutter.new(blur, prec) }, from.vi)
+    (Spec { from, shutter: Shutter.new(blur, prec) }, from.vi)
 }
 /// `blur` is a percentage of the way to both sides, `prec` a number of sub-pel steps.
 fn Shutter.new(blur: f32, prec: i32) -> Shutter
@@ -42,42 +42,53 @@ fn Shutter.new(blur: f32, prec: i32) -> Shutter
 /// Whether all numbers on the way stay below 2^23, which is as far as `ratio` goes, and no sample lies behind the end of its vector.
 fn Shutter.fits(s: Shutter) -> bool { s.part >= 0 && s.part <= 256 && s.gap >= 256 }
 
+/// How far apart a frame and those with its vectors are, and whether the clip has both for frame `n`.
+@overflow(wrap)
+fn Spec.around(s: Spec, n: i32) -> (i32, bool) {
+    let off = -s.from.layout.delta
+    (off, n - off >= 0 && n + off < s.from.vi.frames)
+}
+
+@overflow(wrap)
+pub fn request(c: mvu.filter.Call<mvu.filter.First>) needs { mvu.vs.Sys } {
+    let spec: Spec = c.spec()
+    let s = spec.from
+    let (off, inside) = spec.around(c.n)
+    if inside {
+        c.request(c.n - off, s.vectors[0])
+        c.request(c.n + off, s.vectors[1])
+    }
+    c.request(c.n, s.super)
+    c.request(c.n, s.clip)
+}
+
 /// Frames without usable vectors in both directions are passed on unchanged.
 @overflow(wrap)
-pub fn frame(c: mvu.filter.Call) -> u64 needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+pub fn frame(c: mvu.filter.Call<mvu.filter.Second>) -> mvu.vs.Frame needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let v = c.vs
-    let spec = c.spec<Spec>()
+    let spec: Spec = c.spec()
     let s = spec.from
-    let off = -s.layout.delta
-    let inside = c.n - off >= 0 && c.n + off < s.vi.frames
-    if !c.ready {
-        if inside {
-            c.request(c.n - off, s.vectors[0])
-            c.request(c.n + off, s.vectors[1])
-        }
-        c.request(c.n, s.super)
-        c.request(c.n, s.clip)
-        return 0
-    }
+    let (off, inside) = spec.around(c.n)
     if !inside { return c.fetch(c.n, s.clip) }
     let ff = c.fetch(c.n + off, s.vectors[1])
-    defer v.free_frame(ff)
+    defer v.free_frame(move ff)
     let bf = c.fetch(c.n - off, s.vectors[0])
-    defer v.free_frame(bf)
+    defer v.free_frame(move bf)
     let fore = mvu.field.load_like(v, ff, c.prefix(), true, s.layout)?
     let back = mvu.field.load_like(v, bf, c.prefix(), true, mvu.field.Layout { delta: off, ..s.layout })?
     let src = c.fetch(c.n, s.clip)
     if !(fore.usable(s.cut) && back.usable(s.cut)) { return src }
-    defer v.free_frame(src)
+    defer v.free_frame(move src)
     let sf = c.fetch(c.n, s.super)
-    defer v.free_frame(sf)
+    defer v.free_frame(move sf)
     let super = mvu.pyramid.load_like(v, sf, c.prefix(), 1, s.geo)?
-    let dst = v.new_frame(s.vi.format, s.vi.width, s.vi.height, src)
+    let dst = v.new_frame(s.vi.format, s.vi.width, s.vi.height, .Some(src))
     let layers = mvu.flow.Layers.new(s.layout)
     layers.add_vectors(fore)
     layers.add_vectors(back)
-    let desk = Desk.new(s.vi.width.to_u64())
-    defer mvu.vs.Libc.free(desk.at)
+    let room = mvu.vs.room(Desk.size(s.vi.width.to_u64()))
+    defer room.free()
+    let desk = Desk.over(room.at(), s.vi.width.to_u64())
     let seen = mvu.flow.Seen { low: 0, right: 0, bottom: 0 }
     layers.each_row(s.vi) { p, r =>
         let to = mvu.mosaic.area(v, dst, p)
@@ -103,8 +114,6 @@ struct Desk {
 }
 /// The numbers go on behind the row, for whoever takes them in groups.
 const MORE: u64 = 32
-@overflow(wrap)
-fn Desk.new(w: u64) -> Desk needs { mvu.vs.Libc } { Desk.over(mvu.vs.Libc.malloc(Desk.size(w)), w) }
 @overflow(wrap)
 fn Desk.size(w: u64) -> u64 { 20 * (w + MORE) + 8 * MOST.to_u64() }
 @overflow(wrap)

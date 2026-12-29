@@ -7,7 +7,7 @@ while porting it. Version 12 (commit `09c4fb0`) fixed most of them. The Depan fi
 |---|---|
 | Fixed in 12 | 1 to 8, 10, 11, 16 to 20, 23, 25, 27, 30 to 33 |
 | Partly fixed in 12 | [9](#9-arguments-that-are-ignored-without-a-word-shown--partly-fixed-in-12), [13](#13-chroma-vectors-are-rounded-in-two-ways-read--partly-fixed-in-12), [21](#21-the-share-of-a-vector-is-rounded-in-three-ways-shown--partly-fixed-in-12), [24](#24-flowfps-multiplies-frame-rates-without-a-check-shown--partly-fixed-in-12) |
-| New or as before | 12, which the readme now explains, 14, 15, 22, 26, 28, 29, 34, 35, 36 |
+| New or as before | 12, which the readme now explains, 14, 15, 22, 26, 28, 29, 34 to 39 |
 
 Everything marked *shown* can be repeated with the original plugin alone:
 
@@ -190,7 +190,33 @@ filters refuse it depends on the compiler. Builds of clang 23 and GCC let it pas
 fourth is 0, and the message is "delta can't be 0". `Analyse` and `Recalculate` add `delta` to the number of the frame, which
 overflows near 2^31 as well (read), but there the frames come without vectors, as they should.
 
+### 37. `Super` takes a padding that does not fit into 32 bits (shown, in version 12)
+
+`SuperPyramid.cpp:85`, `:86`, `:92`. The size of the padded plane is the picture's plus twice `pad`, and the height is then
+multiplied by `pel` twice, all in 32 bits. From about 2^30 / `pel`^2 on, which is 2^28 by default, it is negative, for which
+VapourSynth ends the process at the first frame. Larger ones can wrap to a positive size again. Then the filter writes outside of
+the frame, and the process crashes.
+
+*The port refuses such a `pad`.*
+
+### 38. `Compensate` multiplies vectors by `time` in 32 bits (shown, in version 12)
+
+`Compensate.cpp:150`, `:151`: `block.vector.x * time256 / 256`. From 2^23 on, in steps of 1 / `pel` pixels, the product does not fit,
+also where `time` is 100. Vectors that long pass the check if the plane is large enough, 2^22 pixels wide with `pel=2` or 2^23 rows
+high, and then lead to other pixels, or out of the plane, which may end the process. No search takes such steps in ordinary pictures,
+but vectors come with the frame properties.
+
+*The port multiplies in 64 bits.*
+
 ## Missing checks
+
+### 39. The depth of a super clip's frames is not checked (shown, in version 12)
+
+`SuperPyramid.cpp:969`. The depth in the properties is checked, and then replaced by that of the frame that carries them. VapourSynth
+also knows formats with 17 to 31 bits, whose samples take 4 bytes. They are read as pairs of 16-bit ones: `Degrain1` turns a picture
+of value 5 into one of 0x3e803e8.
+
+*The port refuses such clips.*
 
 ### 7. `SCDetection` takes any clip for `vectors` (shown) — fixed in 12
 
