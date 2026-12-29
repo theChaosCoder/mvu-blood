@@ -49,6 +49,10 @@ pub fn request(c: mvu.filter.Call<mvu.filter.First>) needs { mvu.vs.Sys } {
     if inside { c.request(std.num.max(c.n, to), s.super) }
 }
 
+/// `part` 256ths of a vector, rounded toward zero. In 32 bits the product would be too large for long ones.
+@inline(always) @overflow(wrap)
+fn partway(v: i32, part: i32) -> i32 { (v.to_i64() * part.to_i64() / 256).to_i32() }
+
 /// Frames without usable vectors are passed on unchanged.
 @overflow(wrap)
 pub fn frame(c: mvu.filter.Call<mvu.filter.Second>) -> mvu.vs.Frame needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
@@ -89,7 +93,7 @@ pub fn frame(c: mvu.filter.Call<mvu.filter.Second>) -> mvu.vs.Frame needs { mvu.
             let mv = field.mv[row..row + nx]
             for x in 0..nx {
                 let m = mv[x]
-                blocks[x] = if m.sad < limit { from.compared(x.to_i32() * step, top, m.x * part / 256, m.y * part / 256) } else { own + x * hop }
+                blocks[x] = if m.sad < limit { from.compared(x.to_i32() * step, top, partway(m.x, part), partway(m.y, part)) } else { own + x * hop }
             }
         }
     }

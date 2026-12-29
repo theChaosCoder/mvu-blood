@@ -262,22 +262,20 @@ fn Field.validate(f: Field) fails { mvu.vs.Bad } {
     if f.sound() { return }
     // Once more block by block, to say what is wrong, or that nothing is after all.
     let l = f.layout
-    let g = l.geo
-    let pel = g.pel.to_i64()
     for by in 0..l.ny {
-        let y = g.vpad.to_i64() + l.step_y().to_i64() * by.to_i64()
-        let max_y = (g.h.to_i64() + 2 * g.vpad.to_i64() - y - l.grid.by.to_i64()) * pel
         for bx in 0..l.nx {
-            let x = g.hpad.to_i64() + l.step_x().to_i64() * bx.to_i64()
-            let max_x = (g.w.to_i64() + 2 * g.hpad.to_i64() - x - l.grid.bx.to_i64()) * pel
             let v = f.at(bx, by)
             mvu.filter.check(v.sad >= 0, "Motion vector data contains a negative SAD value")?
-            mvu.filter.check(
-                v.x.to_i64() >= -x * pel && v.x.to_i64() < max_x && v.y.to_i64() >= -y * pel && v.y.to_i64() < max_y,
-                "Motion vector out of bounds; it would cause an out-of-bounds reference read"
-            )?
+            mvu.filter.check(l.keeps(l.step_x().to_i64() * bx.to_i64(), l.step_y().to_i64() * by.to_i64(), v), "Motion vector out of bounds; it would cause an out-of-bounds reference read")?
         }
     }
+}
+/// Whether a vector leaves the block at `x`, `y` in the padded plane.
+fn Layout.keeps(l: Layout, x: i64, y: i64, m: Mv) -> bool {
+    let g = l.geo
+    let pel = g.pel.to_i64()
+    m.x.to_i64() >= -(x + g.hpad.to_i64()) * pel && m.x.to_i64() < (g.w.to_i64() + g.hpad.to_i64() - x - l.grid.bx.to_i64()) * pel
+        && m.y.to_i64() >= -(y + g.vpad.to_i64()) * pel && m.y.to_i64() < (g.h.to_i64() + g.vpad.to_i64() - y - l.grid.by.to_i64()) * pel
 }
 
 /// The same, for a frame of a clip whose first frame had the layout `first`.

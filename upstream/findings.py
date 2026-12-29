@@ -401,6 +401,34 @@ def n37():
     print("    pad=2^30:", alone("huge_pad"))
 
 
+def far(w, h, pel, vector):
+    """The first pixel that `Compensate` takes along a vector of the first block, in a picture of 50 whose far half is 200."""
+    a = np.full((h, w), 50, np.uint8)
+    a[h // 2 if h > w else 0:, w // 2 if w > h else 0:] = 200
+    c = clip([a] * 2)
+    s = X.Super(c, blksize=4, overlap=0, pad=4, pel=pel, onelevel=True)
+    v = with_vectors(X.Analyse(s, blksize=4, overlap=0, delta=-1, search=0), lambda x, y: vector if x == y == 0 else (0, 0))
+    print(luma(X.Compensate(c, s, v, thscd2=100), 1)[0, 0])
+
+
+def far_down(): far(4, 2**23 + 64, 1, (0, 2**23))
+
+
+def n38():
+    "Compensate: vectors from 2^23 steps on overflow and lead elsewhere, also out of the plane"
+    for x in (2**23 - 1, 2**23): print(f"    a pixel of 200, {x} half pixels to the right:", end=" "); far(2**22 + 64, 4, 2, (x, 0))
+    print("    the same with whole pixels downward:", alone("far_down"))
+
+
+def n39():
+    "Super clips whose frames have 17 to 31 bits are taken for ones with 16"
+    c = core.std.BlankClip(width=64, height=64, format=vs.GRAY16, length=3, color=1000)
+    deep = core.std.BlankClip(c, format=core.query_video_format(vs.GRAY, vs.INTEGER, 17).id, color=5)
+    s = X.Super(c, blksize=16, overlap=0, pad=16, pel=1)
+    v = [X.Analyse(s, blksize=16, overlap=0, delta=d) for d in (1, -1)]
+    print("    a picture of value 5 after Degrain1:", hex(luma(X.Degrain1(deep, deep.std.CopyFrameProps(s), v), 1)[0, 0]))
+
+
 if "--alone" in sys.argv: globals()[sys.argv[-1]]()
 elif __name__ == "__main__":
     tests = {int(k[1:]): v for k, v in list(globals().items()) if k[0] == "n" and k[1:].isdigit()}

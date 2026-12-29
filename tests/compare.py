@@ -198,6 +198,15 @@ def any_bits(node, seed=6):
     return keep(node.std.ModifyFrame(node, fill))
 
 
+def spoilt(node, y, x):
+    """The same clip of 9 to 16 bits with the largest number there is at one place of each plane."""
+    def fill(n, f):
+        g = f.copy()
+        for p in range(g.format.num_planes): np.asarray(g[p])[y, x] = 65535
+        return g
+    return keep(node.std.ModifyFrame(node, fill))
+
+
 ARM = platform.machine().lower() in ("arm64", "aarch64")
 # With AVX-512 the original adds up the SADs of floats in another order than without, finding 28, and on ARM it runs other code.
 OTHER = ARM or np._core._multiarray_umath.__cpu_features__["AVX512F"]
@@ -369,6 +378,10 @@ def test_super(t, A, B, fmt):
     both("prefix", blksize=8, overlap=4, prefix="Other")
     # No property can have such a name, so VapourSynth keeps nothing of what the filter hands over.
     both("prefix", blksize=8, overlap=4, prefix="a-b")
+    if fmt.endswith("P10"):
+        # One sample above the range is enough for other sums, wherever it is.
+        for y, x in itertools.product((0, 7, -1), repeat=2):
+            t.case(f"{fmt} Super of a wrong sample at {y}, {x}", *(lambda X=X: X.Super(spoilt(src, y, x), blksize=8, overlap=4, pel=2, sharp=2) for X in (A, B)))
     # What it finds of an earlier one must not stay behind.
     old = keep(A.Super(src, blksize=8, overlap=4))
     for kw in (dict(blksize=8, overlap=0, onelevel=True), dict(blksize=16, overlap=8), dict(blksize=8, overlap=4, prefix="Other")):
@@ -440,6 +453,9 @@ def test_analyse(t, A, B, fmt):
     t.case(f"{fmt} Analyse unpadded", *(lambda X=X: X.Analyse(bare, blksize=16, overlap=0) for X in (A, B)))
     other = keep(A.Super(src, blksize=8, overlap=4).resize.Point(format=core.query_video_format(src.format.color_family, vs.INTEGER, 16 if src.format.bytes_per_sample == 1 else 8, src.format.subsampling_w, src.format.subsampling_h).id))
     t.refused(f"{fmt} Analyse of a converted super clip", lambda: B.Analyse(other), "converted to another bit depth")
+    # What the properties say of the depth may be right, and the frames still have one that there are no planes for.
+    deep = core.std.BlankClip(src, format=core.query_video_format(vs.GRAY, vs.INTEGER, 17, 0, 0).id).std.CopyFrameProps(A.Super(src, blksize=8, overlap=4, pad=16))
+    t.refused(f"{fmt} Analyse of frames with 17 bits", lambda: B.Analyse(deep), "Invalid super frame metadata")
     # The vectors that a clip brings along are replaced, also in frames that get none.
     s = keep(A.Analyse(A.Super(src, blksize=8, overlap=4, pad=16)))
     for delta in (1, 2): t.case(f"{fmt} Analyse of a vector clip {delta}", *(lambda X=X: X.Analyse(s, delta=-delta) for X in (A, B)), loose=rounded(fmt, False))

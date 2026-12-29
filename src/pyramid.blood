@@ -47,6 +47,12 @@ pub fn Geometry.sane(g: Geometry) -> bool {
         && g.hpad >= 0 && g.vpad >= 0 && g.levels >= 1 && (g.pel == 1 || g.pel == 2 || g.pel == 4)
         && g.bits >= 8 && (g.bits <= 16 || g.bits == 32)
 }
+/// Whether a super clip can have it. Without padding a block as large as the picture would have no vector at all, not even a wrong
+/// one that stays within the plane. Places are counted in 1 / `pel` pixels, for which 32 bits have to be enough.
+fn Geometry.usable(g: Geometry) -> bool {
+    g.sane() && g.hpad > 0 && g.vpad > 0 && (g.chroma == 0 || (g.hpad % g.xr == 0 && g.vpad % g.yr == 0))
+        && (g.w.to_i64() + 2 * g.hpad.to_i64()) * g.pel.to_i64() <= 2147483647 && (g.h.to_i64() + 2 * g.vpad.to_i64()) * g.pel.to_i64() <= 2147483647
+}
 /// Whether a clip has the format the super clip was made from.
 pub fn Geometry.fits(g: Geometry, vi: mvu.vs.Info) -> bool {
     let f = vi.format
@@ -208,12 +214,12 @@ pub fn load(v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str, levels: i32) -> Pyra
     let p = Pyramid { geo: Geometry {}, grid: Grid {}, planes: [] }
     p.geo.each { key, mut x => x = keys.int(key) }
     p.grid.each { key, mut x => x = keys.int(key) }
-    let g = p.geo
-    // Without padding a block as large as the picture would have no vector at all, not even a wrong one that stays within the plane.
-    mvu.filter.check(g.sane() && g.hpad > 0 && g.vpad > 0 && (g.chroma == 0 || (g.hpad % g.xr == 0 && g.vpad % g.yr == 0)), "Invalid super frame metadata")?
-    p.geo.chroma = if g.chroma != 0 { 1 } else { 0 }
+    mvu.filter.check(p.geo.usable(), "Invalid super frame metadata")?
+    p.geo.chroma = if p.geo.chroma != 0 { 1 } else { 0 }
     p.geo.bits = v.format(frame).bits
-    g = p.geo
+    let g = p.geo
+    // The frame itself may have a depth that there are no planes for.
+    mvu.filter.check(g.usable(), "Invalid super frame metadata")?
     let n = if levels < g.levels { levels } else { g.levels }
     for level in 0..n {
         for plane in 0i32..3i32 {

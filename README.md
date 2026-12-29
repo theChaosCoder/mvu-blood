@@ -67,6 +67,8 @@ For 8 to 16 bits the results are the same bit for bit, and so are the error mess
   else.
 - Super clips whose properties were altered by hand may be refused with another message, or only when the damaged level is used.
   Where such clips, or vectors that are not whole numbers, make the original crash, the port goes on or refuses them.
+- `Compensate` follows vectors of 2^23 steps and more, for which the original calculates with too few bits. Refused are super clips
+  whose frames have 17 to 31 bits, and a `pad` for which 32 bits are not enough.
 - Float SATD adds its coefficients in another order. The last digits differ, and a few blocks may settle on another vector.
 - On CPUs with AVX-512 and on ARM the original rounds floats in two more places in another way: in the SADs, which may rarely lead
   to another vector, and in `FlowInter`, `FlowFPS` and `FlowBlur`. The port gives what the original gives with AVX2.
@@ -92,8 +94,8 @@ PYTHON=path/to/venv/bin/python tests/run.sh build/mvub.so
 
 Against the original, and in the real VapourSynth:
 
-- `tests/compare.py` runs both plugins side by side, about 3700 cases in each of ten formats, and compares every pixel, property
-  and error message. Some of the clips are changed by hand, as no filter would make them. It needs Python with VapourSynth, numpy
+- `tests/compare.py` runs both plugins side by side, about 3700 cases in each of eleven formats, and compares every pixel,
+  property and error message. Some of the clips are changed by hand, as no filter would make them. It needs Python with VapourSynth, numpy
   and version 12 of the original. PyPI does not have that yet: `pip install git+https://github.com/myrsloik/mvutensils@09c4fb0`
   builds it, with Clang or GCC and FFTW. With `--digest DIR` it writes checksums of the port's results instead, which must be the
   same on every system. Each release has passed both on all three.
@@ -125,6 +127,8 @@ By `blood test`, which does not know the original:
 - The vector kernels are checked against plain formulas on random blocks. The weights of overlapping blocks must add up at every
   pixel, those of `Degrain` to 256, and no vector that passes the validation may lead out of the padded planes. Whatever is read
   or written there lies between two pages of memory that nobody may touch.
+- `tests/wide_tests.blood` does the same for sizes, padding and vectors next to where 32 bits end, which no picture of the other
+  tests comes near.
 - Where there are few enough cases, the tests try all of them: all pairs of samples for SAD, every share of a vector, the place
   every vector leads to, the divisions of `FlowBlur`, every small grid of blocks, and the times of the first 260,000 new frames,
   three hours of film, at all usual frame rates.

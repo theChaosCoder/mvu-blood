@@ -18,6 +18,11 @@ MOST = [
     (r"supers\.(half|quarters)", r"std/ffi/ptr\.blood", 780),
     (r"blur\.smear", r"std/ffi/ptr\.blood", 25),
     (r"flow\.pick", r"std/ffi/ptr\.blood", 5),
+    (r"flow\.fetch", r"src/", 5),
+    (r"blur\.(smear|trace)", r"src/", 62),
+    (r"mosaic\.finish", r"src/", 12),
+    (r"mosaic\.(add|put)\w+", r"src/", 1800),
+    (r"between\.(plain|median|blend)", r"src/", 10),
 ]
 
 
@@ -28,13 +33,14 @@ def place(code, record):
 
 
 def jumps(path):
-    """How often each function jumps to a failed check, by the function and the line of the check."""
+    """How often each function jumps to a failed check, by the function and the line of the check, and the names of all functions."""
     with open(path, "rb") as f: code = f.read()
     listing = subprocess.run(["objdump", "-d", "--no-show-raw-insn", path], capture_output=True, text=True, check=True).stdout
-    found = collections.Counter()
+    found, names = collections.Counter(), set()
     for function in re.split(r"\n(?=[0-9a-f]+ <)", listing):
         name = re.search(r"_mvu\.([\w.]+?)(_[0-9a-f]{16,})?[$>]", function.split("\n", 1)[0])
         if not name: continue
+        names.add(name[1])
         targets, checks, run, record = [], {}, [], 0
         for at, op, rest in re.findall(r"^ *([0-9a-f]+): +\t(\S+)\t?(.*)$", function, re.M):
             run.append(int(at, 16))
@@ -48,19 +54,20 @@ def jumps(path):
             run = []
         for t in targets:
             if t in checks: found[name[1], checks[t]] += 1
-    return found
+    return found, names
 
 
 if __name__ == "__main__":
-    found = jumps(sys.argv[1])
-    if not found: sys.exit("no functions found: was it built with --symbols?")
+    found, names = jumps(sys.argv[1])
+    if not names: sys.exit("no functions found: was it built with --symbols?")
     bad = False
     for function, file, most in MOST:
         lines = collections.Counter()
         for (name, line), n in found.items():
             if re.fullmatch(function, name) and re.match(file, line): lines[line] += n
-        print(f"{function:40}{file:24}{lines.total():6} of {most}")
-        if lines.total() <= most: continue
+        gone = not any(re.fullmatch(function, name) for name in names)
+        print(f"{function:40}{file:24}" + ("there is no such function any more" if gone else f"{lines.total():6} of {most}"))
+        if lines.total() <= most and not gone: continue
         bad = True
         for line, n in lines.most_common(5): print(f"{n:14} at {line}")
     sys.exit(bad)

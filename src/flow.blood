@@ -118,7 +118,7 @@ pub fn fetch(z: u64, p: mvu.pyramid.Plane, r: mvu.enlarge.Row, way: Way, to: u64
     requires way.part >= 0 && way.part <= 256
 {
     // Eight at a time, with distances of 32 bits, unless the row is too short for that or the plane with its sub-pel planes too large.
-    if r.w < 8 || p.sub * (p.pel * p.pel).to_u64() > 1 << 32 { return fetch_singly(z, p, r, way, to) }
+    if r.w < 8 || p.sub * (p.pel * p.pel).to_u64() >= 1 << 32 { return fetch_singly(z, p, r, way, to) }
     let seen = match (p.pel, way.part == 256) {
         (1, false) => places(p, r, way, 0)
         (1, true) => places(p, r, Way { part: 256, ..way }, 0)
