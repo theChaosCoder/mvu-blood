@@ -213,6 +213,29 @@ test "rows of any length are written up to their last pixel, and no further" {
     } }
 }
 
+test "a sample above the range of its format is seen wherever it is in a row" {
+    provide { std.Unsafe } { provide { Pages } {
+        for bits in [9u64, 10, 12, 14, 15] {
+            let max = (1u64 << bits) - 1
+            for n in 1u64..=50u64 {
+                let d = Dice { state: n }
+                defer d.release()
+                let s = d.room(2 * n)
+                paint(2, s, n, max)
+                assert mvu.px.within(s, n, max.to_u16())
+                for i in 0..n {
+                    // The upper bits, one at a time.
+                    for b in bits..16u64 {
+                        put(2, s, i, 1u64 << b)
+                        assert !mvu.px.within(s, n, max.to_u16())
+                    }
+                    put(2, s, i, max)
+                }
+            }
+        }
+    } }
+}
+
 /// Whether every formula gives the same for 32 pixels at once as for each by itself, on samples up to `most`.
 fn alike<T: mvu.px.Px + std.Copy>(mut d: Dice, most: u64, small: bool, max: i32) -> bool needs { std.Unsafe, Pages } {
     let z = std.mem.size_of<T>()

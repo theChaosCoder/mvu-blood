@@ -1,0 +1,101 @@
+/// What clips must have in common before a filter applies one to another. Every number has to count that says how a picture or its
+/// blocks lie: with one that is forgotten a clip made by hand, or just the wrong one, would be read where it has no pixels.
+namespace mvu.tests
+
+/// The copies of `l` in which one number is larger by 1, each with the name of that number.
+fn altered(l: mvu.field.Layout) -> Vec<(str, mvu.field.Layout)> {
+    let names: Vec<str> = []
+    let whole = l
+    whole.each { key, mut _x => names.push(key.clone()) }
+    let out: Vec<(str, mvu.field.Layout)> = []
+    for name in names {
+        let other = l
+        other.each { key, mut x => if key == name { x += 1 } }
+        out.push((name.clone(), other))
+    }
+    out
+}
+/// Whether `name` is one of some names that spaces part.
+fn among(names: str, name: str) -> bool { " $names ".contains(" $name ") }
+
+const PICTURE: str = "Width Height RealWidth RealHeight HPad VPad Pel"
+
+test "clips go together only if every number agrees that says how the picture and its blocks lie" {
+    for r in RATIOS {
+        for chroma in 0i32..2i32 {
+            for gray in 0i32..2i32 {
+                let s = mvu.pyramid.Geometry { w: 64, h: 48, real_w: 60, real_h: 44, hpad: 16, vpad: 8, pel: 2, levels: 3, chroma: 1 - gray, xr: r.0, yr: r.1, bits: 8 }
+                let l = mvu.field.Layout { geo: mvu.pyramid.Geometry { levels: 1, chroma, ..s }, grid: mvu.pyramid.Grid { bx: 16, by: 8, ox: 4, oy: 2 }, nx: 5, ny: 7, delta: 1 }
+                assert l.suits(s) && l.same(l) && l.matches(l) && s.matches(s)
+                let ratios = if chroma == 1 { "XRatioUV YRatioUV" } else { "" }
+                let across = if gray == 0 && r.0 == 2 { "BlkSizeX OverlapX" } else { "" }
+                let down = if gray == 0 && r.1 == 2 { "BlkSizeY OverlapY" } else { "" }
+                let wrong = "$PICTURE $ratios $across $down"
+                for (name, other) in altered(l) {
+                    // Vectors on a super clip, whose blocks have to be whole ones in chroma, too.
+                    assert other.suits(s) == !among(wrong, name)
+                    // Vectors of one clip or of several for one filter.
+                    let free = if chroma == 1 { "Levels" } else { "Levels XRatioUV YRatioUV" }
+                    assert other.same(l) == among(free, name)
+                    assert other.matches(l) == among("$free DeltaFrame", name)
+                    // Several super clips for one filter.
+                    let g = mvu.pyramid.Geometry { levels: other.geo.levels + 2, chroma: other.geo.chroma + s.chroma - chroma, ..other.geo }
+                    assert g.matches(s) == among("Levels BlkSizeX BlkSizeY OverlapX OverlapY NBlkX NBlkY DeltaFrame", name)
+                }
+            }
+        }
+    }
+}
+
+test "a clip fits a super clip only if it has the same size and format" {
+    for r in RATIOS {
+        for planes in [1i32, 3] {
+            for (bits, bytes) in [(8i32, 1i32), (10, 2), (16, 2), (32, 4)] {
+                let f = mvu.vs.Format { family: if planes == 1 { mvu.vs.GRAY } else { mvu.vs.YUV }, sample: if bits == 32 { 1 } else { 0 }, bits, bytes, ssw: r.0 - 1, ssh: r.1 - 1, planes }
+                let vi = mvu.vs.Info { format: f, fps_num: 24, fps_den: 1, width: 60, height: 44, frames: 5 }
+                let g = mvu.pyramid.Geometry { w: 64, h: 48, real_w: 60, real_h: 44, hpad: 16, vpad: 8, pel: 2, levels: 3, chroma: planes / 2, xr: r.0, yr: r.1, bits }
+                assert g.fits(vi) && g.fits(mvu.vs.Info { fps_num: 25, frames: 6, ..vi })
+                // Clips may change their size or format on the way, and then say 0 here.
+                assert !g.fits(mvu.vs.Info { width: 0, ..vi }) && !g.fits(mvu.vs.Info { format: mvu.vs.Format { family: 0, ..f }, ..vi })
+                for by in [-1i32, 1] {
+                    assert !g.fits(mvu.vs.Info { width: 60 + by, ..vi }) && !g.fits(mvu.vs.Info { height: 44 + by, ..vi })
+                    for other in [mvu.vs.Format { bits: bits + by, ..f }, mvu.vs.Format { sample: f.sample + by, ..f }, mvu.vs.Format { ssw: f.ssw ^ 1, ..f }, mvu.vs.Format { ssh: f.ssh ^ 1, ..f }, mvu.vs.Format { planes: 4 - planes, ..f }] {
+                        assert !g.fits(mvu.vs.Info { format: other, ..vi })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether `n` blocks of `b` pixels that overlap by `o` lie as they should along one side: the picture's `real` pixels are covered,
+/// and nothing lies behind the `w` that the plane has. No pixel may be in no block or in three, also if there were more of them.
+fn lie_well(b: i32, o: i32, n: i32, real: i32, w: i32) -> bool {
+    let step = b - o
+    if n < 1 || step < 1 { return false }
+    let hits = Vec.filled((step * (n + 2) + b).to_u64(), 0i32)
+    for i in 0i32..n + 3 {
+        for x in 0i32..b { hits[(i * step + x).to_u64()] += 1 }
+    }
+    let end = step * (n - 1) + b
+    end >= real && end <= w && hits.all { h => h == 1 || h == 2 }
+}
+
+test "the vectors taken are those whose blocks cover the picture and lie in the plane" {
+    // Each side on its own, the other one being fine: all small numbers.
+    let g = mvu.pyramid.Geometry { w: 16, h: 16, real_w: 16, real_h: 16, hpad: 4, vpad: 4, pel: 1, levels: 1, chroma: 0, xr: 1, yr: 1, bits: 8 }
+    for b in 2i32..11i32 {
+        for o in -2i32..b + 2 {
+            for n in -1i32..7i32 {
+                for w in 1i32..24i32 {
+                    for real in 1i32..w + 1 {
+                        let good = lie_well(b, o, n, real, w)
+                        let across = mvu.field.Layout { geo: mvu.pyramid.Geometry { w, real_w: real, ..g }, grid: mvu.pyramid.Grid { bx: b, by: 8, ox: o, oy: 0 }, nx: n, ny: 2, delta: 1 }
+                        let down = mvu.field.Layout { geo: mvu.pyramid.Geometry { h: w, real_h: real, ..g }, grid: mvu.pyramid.Grid { bx: 8, by: b, ox: 0, oy: o }, nx: 2, ny: n, delta: -1 }
+                        assert across.sane() == good && down.sane() == good
+                    }
+                }
+            }
+        }
+    }
+}
