@@ -7,7 +7,7 @@ while porting it. Version 12 (commit `09c4fb0`) fixed most of them. The Depan fi
 |---|---|
 | Fixed in 12 | 1 to 8, 10, 11, 16 to 20, 23, 25, 27, 30 to 33 |
 | Partly fixed in 12 | [9](#9-arguments-that-are-ignored-without-a-word-shown--partly-fixed-in-12), [13](#13-chroma-vectors-are-rounded-in-two-ways-read--partly-fixed-in-12), [21](#21-the-share-of-a-vector-is-rounded-in-three-ways-shown--partly-fixed-in-12), [24](#24-flowfps-multiplies-frame-rates-without-a-check-shown--partly-fixed-in-12) |
-| New or as before | 12, which the readme now explains, 14, 15, 22, 26, 28, 29, 34, 35, 36 |
+| New or as before | 12, which the readme now explains, 14, 15, 22, 26, 28, 29, 34, 35, 36, 37 |
 
 Everything marked *shown* can be repeated with the original plugin alone:
 
@@ -189,6 +189,13 @@ filters refuse it depends on the compiler. Builds of clang 23 and GCC let it pas
 `Analyse.cpp:287`, `:289`. The distances are `delta` times 1 to `radius`, in 32 bits. With `radius=4` and `delta=2^30` the
 fourth is 0, and the message is "delta can't be 0". `Analyse` and `Recalculate` add `delta` to the number of the frame, which
 overflows near 2^31 as well (read), but there the frames come without vectors, as they should.
+
+### 37. `Super` takes a padding that does not fit into 32 bits (shown, in version 12)
+
+`SuperPyramid.cpp:85`. The size of the padded plane is the picture's plus twice `pad`, in 32 bits. From about `pad=2^30` on it is
+negative, for which VapourSynth ends the process at the first frame.
+
+*The port refuses such a `pad`.*
 
 ## Missing checks
 

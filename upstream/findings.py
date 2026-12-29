@@ -393,6 +393,14 @@ def n36():
     print("    SCDetection with vectors that are not whole numbers:", alone("broken_numbers"))
 
 
+def huge_pad(): print(error(lambda: X.Super(clip([noise(64, 64)]), blksize=8, overlap=0, pad=2**30)))
+
+
+def n37():
+    "Super takes a padding that does not fit into 32 bits"
+    print("    pad=2^30:", alone("huge_pad"))
+
+
 if "--alone" in sys.argv: globals()[sys.argv[-1]]()
 elif __name__ == "__main__":
     tests = {int(k[1:]): v for k, v in list(globals().items()) if k[0] == "n" and k[1:].isdigit()}

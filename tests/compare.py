@@ -378,6 +378,7 @@ def test_super(t, A, B, fmt):
     for kw in (dict(pad=0), dict(pad=[1, 2, 3]), dict(pel=3), dict(sharp=3), dict(rfilter=-1), dict(blksize=5), dict(overlap=5), dict(overlap=-2),
                dict(overlap=1), dict(pad=3), dict(pelclip=src), dict(pelclip=src, pel=1)):
         both("errors", **{"blksize": 8, "overlap": 4, **kw})
+    for pad in (2**30, 2**31 - 2, [2**30, 2], [2, 2**30]): t.refused(f"{fmt} Super with pad={pad}", lambda: B.Super(src, blksize=8, overlap=4, pad=pad), "pad is too large")
 
 
 def even(fmt):
