@@ -53,7 +53,7 @@ blood build mvutensils_blood --emit cdylib --opt 3 -o build/mvub.so
 ```
 
 - Windows: the name ends in `.dll`. Add `--lto thin`, or the search is slow. An older Clang makes it slow in any case.
-- Mac: the name ends in `.dylib`. For Intel Macs, which have no release, set `ARM_MAC` in `src/block.blood` to false and add
+- Mac: the name ends in `.dylib`. For Intel Macs, which have no release, set `ARM_MAC` in `src/px.blood` to false and add
   `--target macos-x64`; this works on ARM Macs only.
 - Linux: on a system with glibc 2.36 or newer the plugin needs that, too, unless the variable `BLOOD_NO_RELR=1` is set.
 
@@ -247,25 +247,25 @@ alone came to 78 to 89 % of their speed on the real video. The port uses AVX-512
 that made `FlowBlur` 11 % faster there and the other flow filters 4 % at most. On an EPYC 7543, which has no AVX-512, `main` ran the
 last row of the first table at 133 % of the original's speed, with 8 bits and one thread.
 
-On an Apple M4 with macOS 27, 8 bits, one thread, version 12, the original built from source with Apple's Clang:
+On an Apple M4 with macOS 27, one thread, version 12, the original built from source with Apple's Clang, original / port:
 
-| Filter | original / port |
-|---|---|
-| `Super`, pel 2 | 408 / 585 (143 %) |
-| `Super`, pel 1, one level | 3946 / 3832 (97 %) |
-| `Analyse` | 163 / 256 (157 %) |
-| `Analyse`, 8/4, SATD | 34.9 / 72.9 (209 %) |
-| `Recalculate`, 8/4 | 124 / 166 (134 %) |
-| `Degrain1` | 102 / 321 (314 %) |
-| `Degrain2` | 71.8 / 255 (355 %) |
-| `Compensate` | 291 / 477 (164 %) |
-| `Flow` | 192 / 654 (341 %) |
-| `FlowBlur` | 42.1 / 274 (649 %) |
-| `FlowInter` | 66.1 / 141 (213 %) |
-| `FlowFPS` | 83.0 / 178 (215 %) |
-| `SADMask` | 2115 / 2135 (101 %) |
-| `SCDetection` | 5218 / 5343 (102 %) |
-| `Super` + `AnalyseMany` + `Degrain2` | 27.3 / 55.2 (202 %) |
+| Filter | 8 bits | 16 bits |
+|---|---|---|
+| `Super`, pel 2 | 408 / 585 (143 %) | 407 / 434 (107 %) |
+| `Super`, pel 1, one level | 3946 / 3832 (97 %) | 3001 / 3039 (101 %) |
+| `Analyse` | 163 / 256 (157 %) | 104 / 187 (179 %) |
+| `Analyse`, 8/4, SATD | 34.9 / 72.9 (209 %) | 13.8 / 38.6 (280 %) |
+| `Recalculate`, 8/4 | 124 / 166 (134 %) | 114 / 142 (124 %) |
+| `Degrain1` | 102 / 321 (314 %) | 144 / 209 (145 %) |
+| `Degrain2` | 71.8 / 255 (355 %) | 145 / 154 (107 %) |
+| `Compensate` | 291 / 477 (164 %) | 494 / 570 (115 %) |
+| `Flow` | 192 / 654 (341 %) | 196 / 628 (320 %) |
+| `FlowBlur` | 42.1 / 274 (649 %) | 41.5 / 254 (612 %) |
+| `FlowInter` | 66.1 / 141 (213 %) | 64.8 / 133 (205 %) |
+| `FlowFPS` | 83.0 / 178 (215 %) | 81.0 / 166 (205 %) |
+| `SADMask` | 2115 / 2135 (101 %) | 2354 / 2160 (92 %) |
+| `SCDetection` | 5218 / 5343 (102 %) | 5376 / 5232 (97 %) |
+| `Super` + `AnalyseMany` + `Degrain2` | 27.3 / 55.2 (202 %) | 23.9 / 37.9 (159 %) |
 
 Whole chains on a real video there, 1280x720 with 8 bits:
 
@@ -290,7 +290,7 @@ compares the results on any video, and the speed; it needs `pip install vapoursy
 
 Blood's `std.simd` has no `vpsadbw`, the instruction for sums of absolute differences. `block.blood` writes them in a form
 that LLVM 19 turns into it. Another version of LLVM may not, which would show only in the speed. For ARM Macs they are written
-with `udot`.
+with `udot`, and those of 16-bit samples with `uabd` and `uaddw`.
 
 ## Source
 
