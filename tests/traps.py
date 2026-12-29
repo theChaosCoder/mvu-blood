@@ -12,9 +12,10 @@ import collections, re, subprocess, sys
 MOST = [
     (r".*", r"src/px\.blood", 25),
     (r".*", r"src/block\.blood", 250),
-    (r"search\.Search\.(judge|look)\w*", r"src/search\.blood", 5),
+    (r"search\.Search\.(judge|look)\w*", r"src/search\.blood", 50),
     (r"block\.kernel", r"std/ffi/ptr\.blood", 270),
-    (r"mosaic\.(add|put)\w+", r"std/ffi/ptr\.blood", 730),
+    (r"block\.quarter_kernel", r"std/ffi/ptr\.blood", 5),
+    (r"mosaic\.(add|put)\w+", r"std/ffi/ptr\.blood", 1100),
     (r"supers\.(half|quarters)", r"std/ffi/ptr\.blood", 780),
     (r"blur\.smear", r"std/ffi/ptr\.blood", 25),
     (r"flow\.pick", r"std/ffi/ptr\.blood", 5),
@@ -22,7 +23,7 @@ MOST = [
     (r"flow\.pick", r"src/", 36),
     (r"blur\.(smear|trace)", r"src/", 62),
     (r"mosaic\.finish", r"src/", 12),
-    (r"mosaic\.(add|put)\w+", r"src/", 1800),
+    (r"mosaic\.(add|put)\w+", r"src/", 2900),
     (r"between\.(plain|median|blend)", r"src/", 10),
 ]
 

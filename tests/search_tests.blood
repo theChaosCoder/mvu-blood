@@ -97,10 +97,13 @@ fn any_grid(mut t: std.Tape, r: (i32, i32)) -> mvu.pyramid.Grid {
     let size = SIZES[std.num.min(t.pick(12), t.pick(12))]
     mvu.pyramid.Grid { bx: size.0, by: size.1, ox: t.pick((size.0 / 2 / r.0 + 1).to_u64()).to_i32() * r.0, oy: t.pick((size.1 / 2 / r.1 + 1).to_u64()).to_i32() * r.1 }
 }
-/// A picture of a few blocks, with up to as many levels as fit.
 fn any_layout(mut t: std.Tape, bits: i32) -> mvu.field.Layout {
     let r = RATIOS[t.pick(4)]
     let grid = any_grid(mut t, r)
+    layout_on(mut t, grid, r, bits)
+}
+/// A picture of a few blocks, with up to as many levels as fit.
+fn layout_on(mut t: std.Tape, grid: mvu.pyramid.Grid, r: (i32, i32), bits: i32) -> mvu.field.Layout {
     let most = if grid.bx <= 16 { 7u64 } else { if grid.bx <= 32 { 4 } else { 3 } }
     let nx = 1 + t.pick(most).to_i32()
     let ny = 1 + t.pick(most).to_i32()
@@ -233,6 +236,48 @@ test "the search finds what a plain one does" {
                 1 => equal(mut t, mvu.search.run<u8>(f.cur, f.other, l, r), plain_run<u8>(f.cur, f.other, l, r))
                 2 => equal(mut t, mvu.search.run<u16>(f.cur, f.other, l, r), plain_run<u16>(f.cur, f.other, l, r))
                 _ => equal(mut t, mvu.search.run<f32>(f.cur, f.other, l, r), plain_run<f32>(f.cur, f.other, l, r))
+            }
+        }
+    }
+}
+
+/// Puts `n` samples at random into the planes that are no usual ones: not a number, infinite, or too large to add up.
+fn Dice.spoil(mut d: Dice, p: mvu.pyramid.Pyramid, n: u64) needs { std.Unsafe } {
+    let odd = [0x7FC00000u32, 0x7F800000, 0xFF800000, 0x7F000000, 0x4B800000]
+    for _ in 0..n {
+        let a = p.planes[d.below(p.planes.len())]
+        if a.at == 0 { continue }
+        let row = d.below(a.full_h().to_u64()) * a.pitch + d.below((a.pel * a.pel).to_u64()) * a.sub
+        // The first frame has only its whole pixels.
+        mvu.px.wr<u32>(a.at + row + 4 * d.below(a.full_w().to_u64()), odd[d.below(5)])
+    }
+}
+test "blocks that overlap by half, and share the SADs of their quarters, find what a plain search does" {
+    provide { std.Unsafe, mvu.vs.Libc, Pages } {
+        verify.property(.{ name: "halves", trials: 1000 }) { mut t =>
+            let size = [16i32, 32, 64][std.num.min(t.pick(3), t.pick(3))]
+            // Mostly half-sized chroma, the only one that shares quarters.
+            let r = RATIOS[std.num.max(t.pick(4), t.pick(4))]
+            let l = layout_on(mut t, mvu.pyramid.Grid { bx: size, by: size, ox: size / 2, oy: size / 2 }, r, any_bits(mut t))
+            let rules = any_rules(mut t, l)
+            rules.satd = false
+            // Those that look around vectors.
+            if t.pick(4) > 0 {
+                rules.kind = [mvu.search.Kind.Hex2, mvu.search.Kind.Exhaustive][t.pick(2)]
+                rules.pelsearch = any_param(mut t, rules.kind, reach(l, false))
+            }
+            let f = any_frames(mut t, l)
+            defer f.scene.d.release()
+            if l.geo.bits == 32 && t.pick(2) == 0 {
+                let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+                let n = 1 + t.pick(20)
+                d.spoil(f.cur, n)
+                d.spoil(f.other, n)
+            }
+            match l.geo.bytes() {
+                1 => equal(mut t, mvu.search.run<u8>(f.cur, f.other, l, rules), plain_run<u8>(f.cur, f.other, l, rules))
+                2 => equal(mut t, mvu.search.run<u16>(f.cur, f.other, l, rules), plain_run<u16>(f.cur, f.other, l, rules))
+                _ => equal(mut t, mvu.search.run<f32>(f.cur, f.other, l, rules), plain_run<f32>(f.cur, f.other, l, rules))
             }
         }
     }
