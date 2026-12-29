@@ -227,33 +227,38 @@ test "whichever call fails while a filter is made, it holds nothing afterwards" 
     } }
 }
 
+/// One for each kind of sample that has kernels of its own.
+fn formats() -> [mvu.vs.Format; 4] { [format_of(mvu.vs.YUV, 0, 8, 1, 1), format_of(mvu.vs.YUV, 0, 10, 1, 0), format_of(mvu.vs.YUV, 0, 16, 0, 1), format_of(mvu.vs.YUV, 1, 32, 1, 1)] }
+
 test "whichever call fails while a filter works, it holds nothing afterwards but its clips" {
     provide { std.Unsafe } { provide { Parts } {
-        let s = Studio.open(format_of(mvu.vs.YUV, 0, 8, 1, 1))
-        for j in jobs() {
-            let what = mvu.entry(j.id).name
-            let out = s.make(j)
-            assert mvu.px.rd<Dict>(out).error == 0
-            let held = mvu.px.rd<Ledger>(s.v.core).lent
-            for clip in results(out) {
-                // The last frames, too, after which the clip ends.
-                for n in 0..mvu.px.rd<Clip>(clip).info.frames {
-                    let _ = draw(s.v, clip, n, true)
-                    s.fine("$what, frame $n, lost", held)
-                    for k in 1i64..10000 {
-                        s.fail_at(k)
-                        let_go(draw(s.v, clip, n, false), FRAME)
-                        let last = !s.failed()
-                        s.fail_at(0)
-                        s.fine("$what, frame $n, call $k", held)
-                        if last { break }
+        for f in formats() {
+            let s = Studio.open(f)
+            for j in jobs() {
+                let what = "${mvu.entry(j.id).name}, ${f.bits} bits"
+                let out = s.make(j)
+                assert mvu.px.rd<Dict>(out).error == 0
+                let held = mvu.px.rd<Ledger>(s.v.core).lent
+                for clip in results(out) {
+                    // The last frames, too, after which the clip ends.
+                    for n in 0..mvu.px.rd<Clip>(clip).info.frames {
+                        let _ = draw(s.v, clip, n, true)
+                        s.fine("$what, frame $n, lost", held)
+                        for k in 1i64..10000 {
+                            s.fail_at(k)
+                            let_go(draw(s.v, clip, n, false), FRAME)
+                            let last = !s.failed()
+                            s.fail_at(0)
+                            s.fine("$what, frame $n, call $k", held)
+                            if last { break }
+                        }
                     }
                 }
+                drop_map(out)
+                s.fine(what, 0)
             }
-            drop_map(out)
-            s.fine(what, 0)
+            s.close()
         }
-        s.close()
     } }
 }
 
@@ -387,6 +392,13 @@ test "filters that are made, refused, used and freed leave no memory behind" {
             for j in jobs() {
                 let out = s.make(j)
                 let _ = frames_of(s.v, out)
+                for clip in results(out) {
+                    for k in 1i64..60 {
+                        s.fail_at(k)
+                        let_go(draw(s.v, clip, 1, false), FRAME)
+                    }
+                }
+                s.fail_at(0)
                 drop_map(out)
                 for k in 1i64..60 {
                     s.fail_at(k)
