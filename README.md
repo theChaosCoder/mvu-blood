@@ -254,6 +254,21 @@ around the same vector. There the search adds the SADs up from those of quarters
 row. Floats add up to another sum in another order, so for them the quarters only rule out vectors that cannot win. The results
 are the same either way.
 
+### Tiled filters of VapourSynth
+
+VapourSynth's tiled filters (branch `tileadventures`, API 4.4) run together in bands of rows, so that the frame between two of them is
+never written. The plugin does not use them, because there is little to nothing to gain:
+
+- Tiles save memory traffic, and these filters mostly compute. At 3840x2160 with 16 bits on an EPYC 7543, `Analyse` takes 23 ns a
+  pixel with one thread and 27 with all four. `Invert`, which does wait for memory, goes from 0.3 to 0.7 ns.
+- The search cannot run in bands. Vectors point anywhere in other frames, and whether the scene changes is known only after the last
+  block. `Super` hands its levels on as frame properties, which have to be there before the first row.
+- `Degrain` already goes through the picture in rows of blocks.
+- That leaves the one frame that `Degrain`, `Compensate` or a mask hands to a tiled filter. There that is at most 0.4 to 0.8 % of the
+  time of a chain with radius 3, and nothing if the encoder or `resize` comes next.
+
+The plugin runs on that branch as it is, with the same pictures. Scripts with several core filters in a row get faster by themselves.
+
 ## Source
 
 | File | Contents |
