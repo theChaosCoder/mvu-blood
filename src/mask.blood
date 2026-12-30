@@ -92,6 +92,22 @@ fn Shade.held(s: Shade, x: f64) -> f32 {
     if s.whole { y.to_i32().to_f32() } else { y.to_f32() }
 }
 
+/// `max` times `x` to the power of `gamma`, rounded to a float and then held.
+fn Shade.powered(s: Shade, x: f32) -> f32 { s.held((s.max * std.f64.pow(x.to_f64(), s.gamma.to_f64())).to_f32().to_f64()) }
+
+/// The same by the power for floats, which is quicker and nothing but the one for doubles rounded. For whole numbers that matters
+/// only next to one of them.
+fn Shade.quickly_powered(s: Shade, x: f32) -> f32 {
+    if s.gamma == 1.0 { return s.held((s.max * x.to_f64()).to_f32().to_f64()) }
+    let y = s.max * std.f32.pow(x, s.gamma).to_f64()
+    if !s.whole { return s.held(y) }
+    let low = s.held(y * (1.0 - NEAR))
+    if low == s.held(y * (1.0 + NEAR)) { low } else { s.powered(x) }
+}
+
+/// More than two roundings to floats change a value, relative to it: 2^-22.
+const NEAR: f64 = 2.384185791015625e-7
+
 /// The length of each vector.
 fn lengths(f: mvu.field.Field, s: Shade) -> Vec<f32> {
     let pel = f.layout.geo.pel.to_f64()
@@ -101,7 +117,8 @@ fn lengths(f: mvu.field.Field, s: Shade) -> Vec<f32> {
     for m in f.mv {
         let x = m.x.to_f64() / pel
         let y = m.y.to_f64() / pel
-        out.push(s.held(s.max * std.f64.pow(std.f64.fma(x, x, y * y) * norm, power)))
+        let square = std.f64.fma(x, x, y * y) * norm
+        out.push(s.held(s.max * if power == 0.5 { std.f64.sqrt(square) } else { std.f64.pow(square, power) }))
     }
     out
 }
@@ -121,7 +138,7 @@ fn sads(f: mvu.field.Field, s: Shade, part: i32) -> Vec<f32> {
             let x = bx - m.x * slow.0 / 4096
             let y = by - m.y * slow.1 / 4096
             let sad = if x < 0 || x >= l.nx || y < 0 || y >= l.ny { m.sad } else { f.at(x, y).sad }
-            out.push(s.held((s.max * std.f64.pow(((sad >> depth).to_f32() * norm).to_f64(), s.gamma.to_f64())).to_f32().to_f64()))
+            out.push(s.quickly_powered((sad >> depth).to_f32() * norm))
         }
     }
     out
@@ -153,8 +170,10 @@ fn Shade.cover(s: Shade, l: mvu.field.Layout, part: i32, way: i32, i: i32, n: i3
     let backward = l.delta > 0
     let from = if backward { std.num.max(0i32, i + 1 - far) } else { i }
     let to = if backward { i + 1 } else { std.num.min(i + far, n - 1) }
-    let x = if s.gamma == 1.0 { (s.max.to_f32() * way.to_f32() * norm).to_f64() } else { (s.max * std.f64.pow((way.to_f32() * norm).to_f64(), s.gamma.to_f64())).to_f32().to_f64() }
-    let shade = s.held(x)
+    let shade = if s.gamma == 1.0 { s.held((s.max.to_f32() * way.to_f32() * norm).to_f64()) } else {
+        // For whole numbers the quick power is the slower one here.
+        if s.whole { s.powered(way.to_f32() * norm) } else { s.quickly_powered(way.to_f32() * norm) }
+    }
     for k in from..to + 1 {
         let j = (at + k * next).to_u64()
         out[j] = std.num.max(out[j], shade)
