@@ -290,7 +290,7 @@ fn quick(c: mvu.filter.Call<mvu.filter.Second>, s: Spec) -> mvu.vs.Frame needs {
     // Once for luma and once for chroma, or for all if their thresholds agree.
     let together = s.limits[0] == s.limits[1]
     for set in 0u64..if together { 1u64 } else { 2 } {
-        for r in 0..job.n { job.refs[r & 7].most = (s.limits[set][which[r & 7]].to_f64() / scale).to_f32() }
+        for r in 0..job.n { job.refs[r & 7].most = (std.num.max(s.limits[set][which[r & 7]], 0i64).to_f64() / scale).to_f32() }
         for p in 0..s.vi.format.planes {
             let i = p.to_u64()
             let mine = s.process[i] && (together || (p == 0) == (set == 0))
