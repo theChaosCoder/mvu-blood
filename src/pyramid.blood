@@ -201,6 +201,8 @@ pub struct Pyramid {
     pub geo: Geometry
     /// The grid `Super` padded the picture for.
     pub grid: Grid
+    /// Whether it was made for the fast way and has the planes of `mvu.quick` instead.
+    pub quick: bool = false
     /// Three planes for every level.
     planes: Vec<Plane>
 }
@@ -211,7 +213,7 @@ pub fn Pyramid.plane(p: Pyramid, level: i32, plane: i32) -> Plane
 /// Reads a super clip frame, `levels` levels at most.
 pub fn load(v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str, levels: i32) -> Pyramid needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let keys = v.props(frame).under("${prefix}Super")
-    let p = Pyramid { geo: Geometry {}, grid: Grid {}, planes: [] }
+    let p = Pyramid { geo: Geometry {}, grid: Grid {}, quick: keys.int("Fast") != 0, planes: [] }
     p.geo.each { key, mut x => x = keys.int(key) }
     p.grid.each { key, mut x => x = keys.int(key) }
     mvu.filter.check(p.geo.usable(), "Invalid super frame metadata")?
@@ -221,6 +223,7 @@ pub fn load(v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str, levels: i32) -> Pyra
     // The frame itself may have a depth that there are no planes for.
     mvu.filter.check(g.usable(), "Invalid super frame metadata")?
     let n = if levels < g.levels { levels } else { g.levels }
+    mvu.filter.check(n == 0 || !p.quick, "a super clip made with fast works with Analyse, AnalyseMany and Degrain only")?
     for level in 0..n {
         for plane in 0i32..3i32 {
             let want = if level == 0 { g.base(plane) } else { p.plane(level - 1, plane).above(g) }
@@ -258,5 +261,5 @@ pub fn describe(v: mvu.vs.Vs, node: mvu.vs.Clip, prefix: str) -> Pyramid needs {
     let f = v.first_frame(node, "super")?
     defer v.free_frame(move f)
     let p = load(v, f, prefix, 0)?
-    Pyramid { geo: p.geo, grid: p.grid, planes: [] }
+    Pyramid { geo: p.geo, grid: p.grid, quick: p.quick, planes: [] }
 }

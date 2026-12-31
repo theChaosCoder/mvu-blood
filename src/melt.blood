@@ -1,0 +1,528 @@
+/// The mean of a frame and its references for the fast way. Every cell of 8 x 8 pixels becomes the plain mean of what the four blocks
+/// over it predict. Where neighbours agree on a vector, their predictions melt into one, whose weights are added.
+///
+/// Two cells side by side are one unit: a list of entries, each 16 pixels wide somewhere in a reference, with a weight for the left cell
+/// and one for the right. Weights add up to 128. Half pixels are made on the way: to one side from the taps -1 5 5 -1, as 5/4 of the mean
+/// of the inner two less 1/4 of that of the outer two, both ways as the mean of four, and in chroma as means of two.
+namespace mvu.melt
+
+/// References at most.
+pub const REFS: u64 = 8
+/// What a unit can have to look at: from every reference the vectors of six blocks, and then the frame itself, as two halves (a whole
+/// is too much for a signed byte), as a whole, and as nothing.
+const SLOTS: u64 = 6
+const OWN: u64 = 48
+const ALL: u64 = 52
+/// Columns of blocks around a row of them, for the reads past its ends.
+const RIM: u64 = 32
+
+/// What is mixed: where the first pixel lies, the pitches of luma and chroma, and the field that leads there.
+@derive(Copy)
+pub struct Source {
+    pub y: u64 = 0
+    pub yp: u64 = 0
+    pub c: u64 = 0
+    pub cp: u64 = 0
+    /// Rows of 16-bit x, y and SADs, and their pitch.
+    pub field: u64 = 0
+    pub pitch: u64 = 0
+    /// The SAD from which a block no longer counts, and its share if it is a perfect match.
+    pub most: f32 = 1.0
+    pub share: f32 = 1.0
+}
+@derive(Copy)
+pub struct Job {
+    pub nx: u64
+    pub ny: u64
+    /// The size of the result.
+    pub w: u64
+    pub h: u64
+    pub own: Source
+    pub refs: [Source; 8]
+    pub n: u64
+    /// Y, U and V of the result, 0 for those left out.
+    pub to: [u64; 3]
+    pub pitch: [u64; 3]
+    /// How far a block may leave the picture.
+    pub pad: i32
+}
+
+/// Two instructions by the names that LLVM has for them, like `mvu.flip.X86`: products of unsigned and signed bytes, added in pairs, and
+/// signed numbers of 16 bits cut to unsigned bytes.
+@repr(transparent) @derive(Copy) struct Bytes { v: simd<u8, 16> }
+@repr(transparent) @derive(Copy) struct Words { v: simd<i16, 8> }
+pub extern service X86 {
+    @target(os: "linux") fn madd(a: Bytes, b: Bytes) -> Words = "llvm.x86.ssse3.pmadd.ub.sw.128";
+    @target(os: "linux") fn pack(a: Words, b: Words) -> Bytes = "llvm.x86.sse2.packuswb.128";
+}
+
+@inline(always) fn all(x: i32) -> simd<u16, 16> { std.simd.u16x16.splat(x.to_u16()) }
+@inline(always) fn each(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+@inline(always) fn raw(v: simd<u16, 16>) -> [u8; 32] {
+    let o = [0u8; 32]
+    std.simd.u16x16.store(v, mut o, 0)
+    o
+}
+@inline(always) fn get(a: u64) -> simd<u32, 8> needs { std.Unsafe } { std.simd.u32x8.load(mvu.flip.load(a), 0) }
+@inline(always) fn put(a: u64, v: simd<u32, 8>) needs { std.Unsafe } { mvu.px.wr<simd<u32, 8>>(a, v) }
+@inline(always) fn if_so(m: simd<bool, 8>, v: simd<u32, 8>) -> simd<u32, 8> { std.simd.u32x8.select(m, v, each(0)) }
+
+/// Two rows of 16 bytes from anywhere.
+@inline(always)
+fn rows(p: u64, pitch: u64) -> simd<u8, 32> needs { std.Unsafe } {
+    let o = [0u8; 32]
+    std.simd.u8x16.store(std.simd.u8x16.from_array(mvu.px.rd<[u8; 16]>(p)), mut o, 0)
+    std.simd.u8x16.store(std.simd.u8x16.from_array(mvu.px.rd<[u8; 16]>(p + pitch)), mut o, 16)
+    std.simd.u8x32.load(o, 0)
+}
+/// Means, rounded up. In this form LLVM finds the instruction for it.
+@inline(always) @overflow(wrap)
+fn mean(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> { (a | b) - ((a ^ b) >> std.simd.u8x32.splat(1)) }
+/// The first or the last 8 bytes of every 16, those of `a` and `b` in turn.
+@inline(always)
+fn mingled(a0: simd<u8, 32>, b0: simd<u8, 32>, from: u64) -> [u8; 32] {
+    let a = std.simd.u8x32.to_array(a0)
+    let b = std.simd.u8x32.to_array(b0)
+    let o = [0u8; 32]
+    for h in 0u64..2u64 {
+        for i in 0u64..8u64 {
+            o[16 * h + 2 * i] = a[16 * h + from + i]
+            o[16 * h + 2 * i + 1] = b[16 * h + from + i]
+        }
+    }
+    o
+}
+/// Two weights for bytes in turn, over and over.
+@inline(always) @overflow(wrap)
+fn spread(w: u32) -> Bytes {
+    let o = [0u8; 16]
+    std.simd.i16x8.store(std.simd.i16x8.splat(w.to_i16()), mut o, 0)
+    Bytes { v: std.simd.u8x16.load(o, 0) }
+}
+/// Adds `a` and `b` times their weights to two rows of sums, the first or the last 8 of every row.
+@inline(always) @overflow(wrap)
+fn plus(sum: simd<u16, 16>, a: simd<u8, 32>, b: simd<u8, 32>, from: u64, w: Bytes) -> simd<u16, 16> needs { X86 } {
+    let ab = mingled(a, b, from)
+    let o = [0u8; 32]
+    std.simd.i16x8.store(X86.madd(Bytes { v: std.simd.u8x16.load(ab, 0) }, w).v, mut o, 0)
+    std.simd.i16x8.store(X86.madd(Bytes { v: std.simd.u8x16.load(ab, 16) }, w).v, mut o, 16)
+    sum + std.simd.u16x16.load(o, 0)
+}
+/// What the sums are too high by, so that they stay above 0.
+const LIFT: i32 = 8192
+/// The bytes of a unit's two rows out of the sums for their left and right halves.
+@inline(always) @overflow(wrap)
+fn done(l: simd<u16, 16>, r: simd<u16, 16>) -> [u8; 32] needs { X86 } {
+    let a = raw(std.simd.u16x16.sat_sub(l, all(LIFT)) >> all(7))
+    let b = raw(std.simd.u16x16.sat_sub(r, all(LIFT)) >> all(7))
+    let o = [0u8; 32]
+    std.simd.u8x16.store(X86.pack(Words { v: std.simd.i16x8.load(a, 0) }, Words { v: std.simd.i16x8.load(b, 0) }).v, mut o, 0)
+    std.simd.u8x16.store(X86.pack(Words { v: std.simd.i16x8.load(a, 16) }, Words { v: std.simd.i16x8.load(b, 16) }).v, mut o, 16)
+    o
+}
+
+/// Where things lie in the room to work in; numbers of 32 bits, those of eight units side by side.
+const WEIGHT: u64 = 0           // of the left cell and, in the upper half, of the right one
+const PAIR: u64 = 1664          // the same for the two means that half pixels are made of
+const LUMA: u64 = 3328          // how far on an entry lies in its plane
+const CHROMA: u64 = 4992
+const WAY: u64 = 6656           // its vector
+const USED: u64 = 8320          // which slots have a weight, two times 24 bits
+const HALF: u64 = 8384          // which of them lie between pixels
+const LIFTY: u64 = 8448         // what the means round up in all
+const LIFTC: u64 = 8480
+const BASES: u64 = 8512         // where the planes of a slot's source begin for this row of cells, luma and then chroma
+const STEPS: u64 = 9344         // from the first pixel to those that are taken into the mean with it, by the way of a vector
+const TINTS: u64 = 9472         // the same for chroma, of even and odd references
+const SPARE: u64 = 9600         // units that go past the edges of the picture
+const ROWS: u64 = 9856          // rows of blocks: x, y and weights of every reference
+/// Rows of cells that are made before the next eight units, and rows of blocks to keep for them.
+const TALL: u64 = 8
+
+/// The way from one kept row of numbers to the next.
+fn row_size(nx: u64) -> u64 { (2 * (nx + 2 * RIM) + 63) & ~63u64 }
+pub fn room_for(nx: u64) -> u64 { ROWS + 64 + (TALL + 1) * 3 * REFS * row_size(nx) }
+
+@inline(always) fn sixteen(x: i32) -> simd<i16, 16> { std.simd.i16x16.splat(std.num.clamp(x, -32768i32, 32767i32).to_i16()) }
+@inline(always) fn eight(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// Copies row `j` of the fields to `at` and turns SADs into weights, 256ths of all times 32.
+@overflow(wrap)
+fn prepare(s: Job, j: u64, at: u64) needs { std.Unsafe } {
+    let size = row_size(s.nx)
+    let step = std.simd.i16x16.from_array([0, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240])
+    let low = sixteen(-2 * s.pad - 16 * j.to_i32())
+    let top = sixteen(2 * (8 * s.ny.to_i32() - 8 * j.to_i32() + s.pad - 8) - 1)
+    let b = 0u64
+    while b < s.nx {
+        let left = sixteen(-2 * s.pad - 16 * b.to_i32()) - step
+        let right = sixteen(2 * (8 * s.nx.to_i32() - 8 * b.to_i32() + s.pad - 8) - 1) - step
+        let g = [[eight(0.0); 2]; 8]
+        let sum = [eight(s.own.share * 1.00001); 2]
+        for r in 0..s.n & 15 {
+            let f = s.refs[r & 7]
+            let from = f.field + 2 * b
+            let to = at + r * 3 * size + 2 * (RIM + b)
+            // No vector leads further out than the planes go on, whatever stands there.
+            let x = std.simd.i16x16.load(mvu.flip.load(from + j * f.pitch), 0)
+            let y = std.simd.i16x16.load(mvu.flip.load(from + (s.ny + j) * f.pitch), 0)
+            mvu.px.wr<[u8; 32]>(to, mvu.px.bytes(std.simd.i16x16.min(std.simd.i16x16.max(x, left), right)))
+            mvu.px.wr<[u8; 32]>(to + size, mvu.px.bytes(std.simd.i16x16.min(std.simd.i16x16.max(y, low), top)))
+            let sads = mvu.px.rd<[u16; 16]>(from + (2 * s.ny + j) * f.pitch)
+            let m2 = eight(f.most * f.most)
+            for h in 0u64..2u64 {
+                let e = [0i32; 8]
+                for i in 0u64..8u64 { e[i] = sads[8 * h + i].to_i32() }
+                let e1 = std.simd.i32x8.to_f32(std.simd.i32x8.from_array(e))
+                let e2 = e1 * e1
+                let x = std.simd.f32x8.max((m2 - e2) / (m2 + e2), eight(0.0)) * eight(f.share)
+                g[r & 7][h] = x
+                sum[h] = sum[h] + x
+            }
+        }
+        let k = [eight(256.0) / sum[0], eight(256.0) / sum[1]]
+        for r in 0..s.n & 15 {
+            let o = [0u16; 16]
+            for h in 0u64..2u64 {
+                let e = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(g[r & 7][h] * k[h]))
+                for i in 0u64..8u64 { o[8 * h + i] = e[i].to_u16() << 5 }
+            }
+            mvu.px.wr<[u16; 16]>(at + (r * 3 + 2) * size + 2 * (RIM + b), o)
+        }
+        b += 16
+    }
+    // The cells at the ends lie under one column of blocks, which counts twice.
+    for r in 0..s.n * 3 {
+        let row = at + r * size + 2 * RIM
+        mvu.px.wr<u16>(row - 2, mvu.px.rd<u16>(row))
+        mvu.px.fill<u16>(row + 2 * s.nx, 4, mvu.px.rd<u16>(row + 2 * s.nx - 2))
+    }
+}
+
+@inline(always) fn signed(v: simd<u32, 8>) -> simd<i32, 8> {
+    let o = [0u8; 32]
+    std.simd.u32x8.store(v, mut o, 0)
+    std.simd.i32x8.load(o, 0)
+}
+@inline(always) fn unsigned(v: simd<i32, 8>) -> simd<u32, 8> {
+    let o = [0u8; 32]
+    std.simd.i32x8.store(v, mut o, 0)
+    std.simd.u32x8.load(o, 0)
+}
+@inline(always) fn down(v: simd<i32, 8>, by: i32) -> simd<i32, 8> { v >> std.simd.i32x8.splat(by) }
+/// Lists the entries of eight units from column `k` of blocks on, between the rows of blocks at `above` and `below`.
+@overflow(wrap)
+fn gather(s: Job, room0: u64, above0: u64, below0: u64, k: u64) needs { std.Unsafe } {
+    let room = mvu.px.solid(room0)
+    let above = mvu.px.solid(above0)
+    let below = mvu.px.solid(below0)
+    let size = row_size(s.nx)
+    let low = each(0xFFFF)
+    let high = each(0xFFFF0000)
+    let by = each(16)
+    let zero = each(0)
+    let sum = zero
+    let liftY = zero
+    let liftC = zero
+    let used = [zero; 2]
+    let half = [zero; 2]
+    let at = 2 * (RIM + k)
+    let yp = each(s.own.yp.to_u32())
+    let cp = each(s.own.cp.to_u32())
+    for r in 0..s.n & 15 {
+        let v = [zero; 6]
+        let w = [zero; 6]
+        // The block over both cells, above and below, and those over the left and over the right one only.
+        for h in 0u64..2u64 {
+            let p = (if h == 0 { above } else { below }) + r * 3 * size + at
+            let x = get(p)
+            let y = get(p + size)
+            let xl = get(p - 2)
+            let yl = get(p + size - 2)
+            let q = get(p + 2 * size)
+            v[h] = (x & low) | (y << by)
+            v[2 + h] = (xl & low) | (yl << by)
+            v[4 + h] = (x >> by) | (y & high)
+            w[h] = (q & low) | (q << by)
+            w[2 + h] = get(p + 2 * size - 2) & low
+            w[4 + h] = q & high
+        }
+        // Those at the sides join one in the middle, or one another.
+        for i in 2u64..6u64 {
+            let e = v[i] == v[0]
+            let g = v[i] == v[1]
+            w[0] = w[0] + if_so(e, w[i])
+            w[1] = w[1] + if_so(g & !e, w[i])
+            w[i] = if_so(!(e | g), w[i])
+        }
+        for i in 0u64..3u64 {
+            let e = v[2 * i] == v[2 * i + 1]
+            w[2 * i] = w[2 * i] + if_so(e, w[2 * i + 1])
+            w[2 * i + 1] = if_so(!e, w[2 * i + 1])
+        }
+        for i in 0u64..6u64 {
+            let slot = r * SLOTS + i
+            let to = room + 32 * slot
+            let x = ((w[i] + each(0x00700070)) >> each(8)) & each(0x00FF00FF)
+            put(to + WEIGHT, x)
+            sum = sum + x
+            let here = x != zero
+            let bit = each(1u32 << (slot % 24).to_u32())
+            let part = v[i] & each(0x00010001)
+            let between = part != zero
+            let both = part == each(0x00010001)
+            used[slot / 24 & 1] = used[slot / 24 & 1] | if_so(here, bit)
+            half[slot / 24 & 1] = half[slot / 24 & 1] | if_so(here & between, bit)
+            liftY = liftY + if_so(between, x)
+            liftC = liftC + if_so((v[i] & each(0x00020002)) != zero, x)
+            let quarter = ((x + each(0x00020002)) >> each(2)) & each(0x00FF00FF)
+            let lesser = (x >> each(1)) & each(0x007F007F)
+            let one = std.simd.u32x8.select(both, lesser, x + quarter)
+            let other = std.simd.u32x8.select(both, x - lesser, (each(0x01000100) - quarter) & each(0x00FF00FF))
+            put(to + PAIR, one | (other << each(8)))
+            put(to + WAY, v[i])
+            let px = unsigned(down(signed(v[i] << by), 17))
+            let py = down(signed(v[i]), 17)
+            put(to + LUMA, px + unsigned(py) * yp)
+            put(to + CHROMA, (px & each(0xFFFFFFFE)) + unsigned(down(py, 1)) * cp)
+        }
+    }
+    let own = each(0x00800080) - sum
+    let half_own = (own >> each(1)) & each(0x007F007F)
+    let to = room + WEIGHT + 32 * OWN
+    put(to, half_own)
+    put(to + 32, own - half_own)
+    put(to + 64, own)
+    put(to + 96, zero)
+    for i in 0u64..2u64 {
+        put(room + USED + 32 * i, if i == 0 { used[0] | if_so((own & each(0x00800080)) != zero, each(1u32 << 31)) } else { used[1] })
+        put(room + HALF + 32 * i, half[i])
+    }
+    put(room + LIFTY, (liftY >> each(2)) & each(0x00FF00FF))
+    put(room + LIFTC, (liftC >> each(2)) & each(0x00FF00FF))
+}
+
+/// The entries of one of eight units, one bit each: all, those between pixels, and whether the frame itself makes up all of a cell.
+@inline(always) @overflow(wrap)
+fn listed(room: u64, u: u64) -> (u64, u64, bool) needs { std.Unsafe } {
+    let a = mvu.px.rd<u32>(room + USED + 4 * u)
+    let b = mvu.px.rd<u32>(room + USED + 32 + 4 * u)
+    let c = mvu.px.rd<u32>(room + HALF + 4 * u)
+    let d = mvu.px.rd<u32>(room + HALF + 32 + 4 * u)
+    ((a & 0xFFFFFF).to_u64() | (b.to_u64() << 24), c.to_u64() | (d.to_u64() << 24), a >> 31 != 0)
+}
+/// The slots of the frame itself that fill up a list to pairs.
+@inline(always)
+fn own(m: u64, big: bool) -> u64 { m | if m.popcount() & 1 == 0 { 3u64 << OWN } else { if big { 11u64 << OWN } else { 4u64 << OWN } } }
+@inline(always) @overflow(wrap)
+fn start(lift: u32) -> (simd<u16, 16>, simd<u16, 16>) { (all(64 + LIFT - (lift & 0xFFFF).to_i32()), all(64 + LIFT - (lift >> 16).to_i32())) }
+@inline(always) @overflow(wrap)
+fn place(room: u64, plane: u64, slot: u64, u: u64, x: u64) -> u64 needs { std.Unsafe } {
+    let base = mvu.px.rd<u64>(room + BASES + (if plane == LUMA { 0u64 } else { 8 * ALL }) + 8 * slot)
+    mvu.px.solid(base + x + mvu.px.rd<i32>(room + plane + 32 * slot + 4 * u).to_i64().to_u64())
+}
+
+/// Two rows of an entry between pixels: means of `p` and `q` and of `e` and `f`.
+@inline(always) @overflow(wrap)
+fn halves(mut a: simd<u16, 16>, mut b: simd<u16, 16>, p: u64, q: u64, e: u64, f: u64, pitch: u64, wl: Bytes, wr: Bytes) needs { std.Unsafe, X86 } {
+    let c = mean(rows(p, pitch), rows(q, pitch))
+    let g = mean(rows(e, pitch), rows(f, pitch))
+    a = plus(a, c, g, 0, wl)
+    b = plus(b, c, g, 8, wr)
+}
+/// Two rows of two entries on whole pixels.
+@inline(always) @overflow(wrap)
+fn wholes(mut a: simd<u16, 16>, mut b: simd<u16, 16>, p: u64, q: u64, pitch: u64, wl: Bytes, wr: Bytes) needs { std.Unsafe, X86 } {
+    let c = rows(p, pitch)
+    let g = rows(q, pitch)
+    a = plus(a, c, g, 0, wl)
+    b = plus(b, c, g, 8, wr)
+}
+/// Writes two rows of 16 pixels.
+@inline(always) @overflow(wrap)
+fn write(to: u64, pitch: u64, a: simd<u16, 16>, b: simd<u16, 16>) needs { std.Unsafe, X86 } {
+    let z = done(a, b)
+    mvu.px.wr<[u8; 16]>(to, std.simd.u8x16.to_array(std.simd.u8x16.load(z, 0)))
+    mvu.px.wr<[u8; 16]>(to + pitch, std.simd.u8x16.to_array(std.simd.u8x16.load(z, 16)))
+}
+/// The 16 x 8 pixels of unit `u` of eight, `x` pixels from the left, written to `to`.
+@inline(always) @overflow(wrap)
+fn luma(room0: u64, u0: u64, x: u64, pitch0: u64, to0: u64, tp0: u64) needs { std.Unsafe, X86 } {
+    let room = mvu.px.solid(room0)
+    let u = u0 & 7
+    let pitch = mvu.px.span(pitch0)
+    let (every, between, big) = listed(room, u)
+    let (l, r) = start(mvu.px.rd<u32>(room + LIFTY + 4 * u))
+    let a0 = l
+    let a1 = l
+    let a2 = l
+    let a3 = l
+    let b0 = r
+    let b1 = r
+    let b2 = r
+    let b3 = r
+    let m = between
+    while m != 0 {
+        let slot = m.trailing_zeros() & 63
+        m = m & (m - 1)
+        let w = mvu.px.rd<u32>(room + PAIR + 32 * slot + 4 * u)
+        let wl = spread(w)
+        let wr = spread(w >> 16)
+        let v = mvu.px.rd<u32>(room + WAY + 32 * slot + 4 * u)
+        let steps = room + STEPS + 32 * ((v & 1) | ((v >> 15) & 2)).to_u64()
+        let p = place(room, LUMA, slot, u, x)
+        let q = mvu.px.solid(p + mvu.px.rd<u64>(steps))
+        let e = mvu.px.solid(p + mvu.px.rd<u64>(steps + 8))
+        let f = mvu.px.solid(p + mvu.px.rd<u64>(steps + 16))
+        halves(mut a0, mut b0, p, q, e, f, pitch, wl, wr)
+        halves(mut a1, mut b1, p + 2 * pitch, q + 2 * pitch, e + 2 * pitch, f + 2 * pitch, pitch, wl, wr)
+        halves(mut a2, mut b2, p + 4 * pitch, q + 4 * pitch, e + 4 * pitch, f + 4 * pitch, pitch, wl, wr)
+        halves(mut a3, mut b3, p + 6 * pitch, q + 6 * pitch, e + 6 * pitch, f + 6 * pitch, pitch, wl, wr)
+    }
+    m = own(every & ~between, big)
+    while m != 0 {
+        let s = m.trailing_zeros() & 63
+        m = m & (m - 1)
+        let t = m.trailing_zeros() & 63
+        m = m & (m - 1)
+        let w = mvu.px.rd<u32>(room + WEIGHT + 32 * s + 4 * u) | (mvu.px.rd<u32>(room + WEIGHT + 32 * t + 4 * u) << 8)
+        let wl = spread(w)
+        let wr = spread(w >> 16)
+        let p = place(room, LUMA, s, u, x)
+        let q = place(room, LUMA, t, u, x)
+        wholes(mut a0, mut b0, p, q, pitch, wl, wr)
+        wholes(mut a1, mut b1, p + 2 * pitch, q + 2 * pitch, pitch, wl, wr)
+        wholes(mut a2, mut b2, p + 4 * pitch, q + 4 * pitch, pitch, wl, wr)
+        wholes(mut a3, mut b3, p + 6 * pitch, q + 6 * pitch, pitch, wl, wr)
+    }
+    let to = mvu.px.solid(to0)
+    let tp = mvu.px.span(tp0)
+    write(to, tp, a0, b0)
+    write(to + 2 * tp, tp, a1, b1)
+    write(to + 4 * tp, tp, a2, b2)
+    write(to + 6 * tp, tp, a3, b3)
+}
+/// Two rows of two entries of chroma, each a mean of two.
+@inline(always) @overflow(wrap)
+fn tinted(mut a: simd<u16, 16>, mut b: simd<u16, 16>, p: [u64; 2], q: [u64; 2], pitch: u64, wl: Bytes, wr: Bytes) needs { std.Unsafe, X86 } {
+    let c = mean(rows(p[0], pitch), rows(q[0], pitch))
+    let g = mean(rows(p[1], pitch), rows(q[1], pitch))
+    a = plus(a, c, g, 0, wl)
+    b = plus(b, c, g, 8, wr)
+}
+/// Writes two rows of 8 pixels of U and of V, which stand in turn.
+@inline(always) @overflow(wrap)
+fn part(to_u: u64, to_v: u64, pitch: u64, a: simd<u16, 16>, b: simd<u16, 16>) needs { std.Unsafe, X86 } {
+    let z = done(a, b)
+    let turn = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15])
+    for h in 0u64..2u64 {
+        let o = std.simd.u64x2.to_array(std.simd.u64x2.load(std.simd.u8x16.to_array(std.simd.u8x16.swizzle(std.simd.u8x16.load(z, 16 * h), turn)), 0))
+        mvu.px.wr<u64>(to_u + h * pitch, o[0])
+        mvu.px.wr<u64>(to_v + h * pitch, o[1])
+    }
+}
+/// The same for the 8 x 4 pixels of U and of V.
+@inline(always) @overflow(wrap)
+fn chroma(room0: u64, u0: u64, x: u64, pitch0: u64, to_u0: u64, to_v0: u64, tp0: u64) needs { std.Unsafe, X86 } {
+    let room = mvu.px.solid(room0)
+    let u = u0 & 7
+    let pitch = mvu.px.span(pitch0)
+    let (every, _, big) = listed(room, u)
+    let (l, r) = start(mvu.px.rd<u32>(room + LIFTC + 4 * u))
+    let a0 = l
+    let a1 = l
+    let b0 = r
+    let b1 = r
+    let m = own(every, big)
+    while m != 0 {
+        let p = [0u64; 2]
+        let q = p
+        let w = 0u32
+        for h in 0u64..2u64 {
+            let slot = m.trailing_zeros() & 63
+            m = m & (m - 1)
+            w = w | (mvu.px.rd<u32>(room + WEIGHT + 32 * slot + 4 * u) << (8 * h).to_u32())
+            let v = mvu.px.rd<u32>(room + WAY + 32 * slot + 4 * u)
+            let steps = room + TINTS + 64 * (slot / SLOTS & 1) + 16 * (((v >> 1) & 1) | ((v >> 16) & 2)).to_u64()
+            let from = place(room, CHROMA, slot, u, x)
+            p[h] = mvu.px.solid(from + mvu.px.rd<u64>(steps))
+            q[h] = mvu.px.solid(from + mvu.px.rd<u64>(steps + 8))
+        }
+        let wl = spread(w)
+        let wr = spread(w >> 16)
+        tinted(mut a0, mut b0, p, q, pitch, wl, wr)
+        tinted(mut a1, mut b1, [p[0] + 2 * pitch, p[1] + 2 * pitch], [q[0] + 2 * pitch, q[1] + 2 * pitch], pitch, wl, wr)
+    }
+    let tp = mvu.px.span(tp0)
+    part(mvu.px.solid(to_u0), mvu.px.solid(to_v0), tp, a0, b0)
+    part(mvu.px.solid(to_u0) + 2 * tp, mvu.px.solid(to_v0) + 2 * tp, tp, a1, b1)
+}
+
+/// Makes the picture. All planes of all sources have the pitches of the frame itself.
+@overflow(wrap)
+pub fn run(s: Job, room0: u64) needs { std.Unsafe, mvu.vs.Libc, X86 }
+    requires s.n <= REFS && s.nx > 0 && s.ny > 0
+{
+    let room = (room0 + 63) & ~63u64
+    let yp = s.own.yp
+    let cp = s.own.cp
+    for slot in OWN..ALL { for part in [LUMA, CHROMA, WAY] { put(room + part + 32 * slot, each(0)) } }
+    let steps = [[0u64; 3], [1, 0 - 1, 2], [yp, 0 - yp, 2 * yp], [yp + 1, 1, yp]]
+    for i in 0u64..4u64 { for k in 0u64..3u64 { mvu.px.wr<u64>(room + STEPS + 32 * i + 8 * k, steps[i][k]) } }
+    // Of the four samples around a place between both ways two will do, by turns the one pair and the other.
+    let tints = [[0u64, 0], [0, 2], [0, cp], [0, cp + 2], [0, 0], [0, 2], [0, cp], [2, cp]]
+    for i in 0u64..8u64 { for k in 0u64..2u64 { mvu.px.wr<u64>(room + TINTS + 16 * i + 8 * k, tints[i][k]) } }
+    let size = 3 * s.n * row_size(s.nx)
+    let units = (s.nx + 2) / 2
+    let first = 0u64
+    while first <= s.ny && 8 * first < s.h {
+        let end = std.num.min(first + TALL, s.ny + 1)
+        for j in first..std.num.min(end, s.ny) { prepare(s, j, room + ROWS + j % (TALL + 1) * size) }
+        let k = 0u64
+        while k < units {
+            for j in first..end {
+                if 8 * j >= s.h { break }
+                let above = if j == 0 { 0u64 } else { j - 1 }
+                let below = std.num.min(j, s.ny - 1)
+                gather(s, room, room + ROWS + above % (TALL + 1) * size, room + ROWS + below % (TALL + 1) * size, 2 * k)
+                strip(s, room, j, k, std.num.min(units - k, 8u64))
+            }
+            k += 8
+        }
+        first += TALL
+    }
+}
+/// `n` units of a row of cells from unit `k` on.
+@inline(always) @overflow(wrap)
+fn strip(s: Job, room: u64, j: u64, k: u64, n: u64) needs { std.Unsafe, mvu.vs.Libc, X86 } {
+    for r in 0..=s.n {
+        let f = if r == s.n { s.own } else { s.refs[r & 7] }
+        let from = if r == s.n { OWN } else { r * SLOTS }
+        for i in 0..if r == s.n { 4u64 } else { SLOTS } {
+            mvu.px.wr<u64>(room + BASES + 8 * (from + i), f.y + 8 * j * s.own.yp)
+            mvu.px.wr<u64>(room + BASES + 8 * (ALL + from + i), f.c + 4 * j * s.own.cp)
+        }
+    }
+    let tall = std.num.min(s.h - 8 * j, 8u64)
+    for u in 0..n & 15 {
+        let x = 16 * (k + u)
+        if x >= s.w { break }
+        let whole = x + 16 <= s.w && tall == 8
+        let wide = std.num.min(s.w - x, 16u64)
+        if s.to[0] != 0 {
+            let to = s.to[0] + 8 * j * s.pitch[0] + x
+            if whole { luma(room, u, x, s.own.yp, to, s.pitch[0]) } else {
+                luma(room, u, x, s.own.yp, room + SPARE, 16)
+                mvu.px.copy_rows(to, s.pitch[0], room + SPARE, 16, wide, tall)
+            }
+        }
+        if s.own.c == 0 || (s.to[1] | s.to[2]) == 0 { continue }
+        let at = 4 * j * s.pitch[1] + x / 2
+        if whole && s.to[1] != 0 && s.to[2] != 0 && s.pitch[1] == s.pitch[2] { chroma(room, u, x, s.own.cp, s.to[1] + at, s.to[2] + at, s.pitch[1]) } else {
+            chroma(room, u, x, s.own.cp, room + SPARE + 128, room + SPARE + 160, 8)
+            for p in 1u64..3u64 {
+                if s.to[p] != 0 { mvu.px.copy_rows(s.to[p] + 4 * j * s.pitch[p] + x / 2, s.pitch[p], room + SPARE + 96 + 32 * p, 8, (wide + 1) / 2, (tall + 1) / 2) }
+            }
+        }
+    }
+}

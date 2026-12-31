@@ -56,7 +56,7 @@ pub fn Room.into_raw(move r: Room) -> u64 {
 pub fn Room.free(move r: Room) needs { Libc } { Libc.free(r.into_raw()) }
 
 /// Everything a filter body needs: the host table, libc's memory functions and raw addresses.
-pub bundle Sys = { Host, Libc, std.Unsafe }
+pub bundle Sys = { Host, Libc, std.Unsafe, mvu.flip.X86, mvu.melt.X86 }
 
 /// A refused argument or frame; the text becomes the VapourSynth error message.
 pub struct Bad { pub why: str }

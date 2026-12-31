@@ -40,7 +40,7 @@ pub struct Library {
     pub at: u64
 }
 
-pub bundle Env = { mvu.vs.Host, mvu.vs.Libc, Callbacks, Guarded }
+pub bundle Env = { mvu.vs.Host, mvu.vs.Libc, mvu.flip.X86, mvu.melt.X86, Callbacks, Guarded }
 
 pub const SUPER: u64 = 0
 pub const ANALYSE: u64 = 1

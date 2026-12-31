@@ -11,6 +11,8 @@ struct Spec {
     geo: mvu.pyramid.Geometry
     layout: mvu.field.Layout
     rules: mvu.search.Rules
+    /// The rules instead of these where the super clip was made for the fast way.
+    quick: Option<mvu.flip.Rules>
 }
 
 /// A SAD given for 8-bit samples, on the scale of `bits` deep ones, for floats on that of 16 bits.
@@ -65,8 +67,17 @@ pub fn make(mut m: mvu.filter.Making, delta: Option<i32>) -> (Spec, mvu.vs.Info)
     // The clip itself may have lost its chroma since `Super`.
     let layout = mvu.field.lay_out(sup.geo, grid, a.flag("chroma", true) && vi.format.family != mvu.vs.GRAY, off)?
     layout.geo.levels = levels_of(layout, a.int("levels", 0), sup.geo.levels)?
+    let quick: Option<mvu.flip.Rules> = .None
+    if sup.quick {
+        mvu.filter.check(mvu.quick.suits(vi.format, grid, sup.geo.pel), mvu.quick.LIMITS)?
+        mvu.filter.check(!satd, "a super clip made with fast has no satd")?
+        let d = mvu.flip.Rules {}
+        // The defaults of the arguments stand for those of the rules.
+        let part = std.num.min(a.int("mvlambda", 1000), 20000)
+        quick = .Some(mvu.flip.Rules { lambda: part * d.lambda / 1000, lsad: std.num.max(1i32, std.num.min(a.int("lsad", 400), 16000) * d.lsad / 400), pad: std.num.min(mvu.quick.REACH, std.num.min(sup.geo.hpad, sup.geo.vpad)), ..d })
+    }
     m.uses(clip, mvu.vs.GENERAL)
-    (Spec { clip, frames: vi.frames, geo: sup.geo, layout, rules }, vi)
+    (Spec { clip, frames: vi.frames, geo: sup.geo, layout, rules, quick }, vi)
 }
 
 /// How many levels to search: `want` of them, or for 0 and below all but `-want`.
@@ -123,6 +134,7 @@ pub fn frame(c: mvu.filter.Call<mvu.filter.Second>) -> mvu.vs.Frame needs { mvu.
     let (to, paired) = s.layout.led(c.n, s.frames)
     let src = c.fetch(c.n, s.clip)
     defer v.free_frame(move src)
+    if s.quick is .Some(rules) { return quick(c, s, rules, src, if paired { .Some(to) } else { .None })? }
     let cur = mvu.pyramid.load_like(v, src, c.prefix(), s.layout.geo.levels, s.geo)?
     let found = mvu.field.Field { layout: s.layout, state: .Bare, mv: [] }
     if paired {
@@ -139,5 +151,29 @@ pub fn frame(c: mvu.filter.Call<mvu.filter.Second>) -> mvu.vs.Frame needs { mvu.
     }
     let dst = v.copy_frame(src)
     found.store(v, dst, c.prefix())
+    dst
+}
+
+/// The same with the planes of `mvu.quick`.
+fn quick(c: mvu.filter.Call<mvu.filter.Second>, s: Spec, rules: mvu.flip.Rules, src: mvu.vs.Frame, to: Option<i32>) -> mvu.vs.Frame needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let v = c.vs
+    let _ = mvu.pyramid.load_like(v, src, c.prefix(), 0, s.geo)?
+    let cur = mvu.quick.load(v, src, c.prefix(), s.geo)?
+    let .Some(n) = to else {
+        let dst = v.copy_frame(src)
+        s.layout.mark(v, dst, c.prefix(), .None)
+        return dst
+    }
+    let ref = c.fetch(n, s.clip)
+    defer v.free_frame(move ref)
+    let _ = mvu.pyramid.load_like(v, ref, c.prefix(), 0, s.geo)?
+    let other = mvu.quick.load(v, ref, c.prefix(), s.geo)?
+    let room = mvu.vs.room(mvu.flip.room_for(s.layout.nx.to_u64(), s.layout.ny.to_u64()))
+    defer room.free()
+    let found = cur.search(other, rules, room.at())
+    let planes = v.new_frame(v.gray(0, 16), s.layout.nx, 3 * s.layout.ny, .None)
+    cur.settle(other, s.layout.geo.chroma != 0, found, v.write_ptr(planes, 0), v.stride(planes, 0))
+    let dst = v.copy_frame(src)
+    s.layout.mark(v, dst, c.prefix(), .Some(move planes))
     dst
 }

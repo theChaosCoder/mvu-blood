@@ -1,7 +1,7 @@
 /// The `Super` filter: padded, sub-pel refined and successively halved copies of every plane.
 namespace mvu.supers
 
-pub const ARGS: str = "clip:vnode;blksize:int[];overlap:int[];pad:int[]:opt;onelevel:int:opt;sharp:int:opt;rfilter:int:opt;pel:int:opt;pelclip:vnode:opt;prefix:data:opt;"
+pub const ARGS: str = "clip:vnode;blksize:int[];overlap:int[];pad:int[]:opt;onelevel:int:opt;sharp:int:opt;rfilter:int:opt;pel:int:opt;pelclip:vnode:opt;prefix:data:opt;fast:int:opt;"
 
 @derive(Copy)
 pub struct Spec {
@@ -15,6 +15,8 @@ pub struct Spec {
     sharp: i32
     rfilter: i32
     grid: mvu.pyramid.Grid
+    /// Whether to make the planes of `mvu.quick` instead.
+    quick: bool = false
 }
 
 /// Levels that still hold a whole block, never fewer than one.
@@ -55,8 +57,10 @@ pub fn make(mut m: mvu.filter.Making) -> (Spec, mvu.vs.Info) needs { mvu.vs.Sys 
         "pad must be divisible by the chroma subsampling: the horizontal pad must be even for 4:2:0 and 4:2:2, the vertical pad for 4:2:0 and 4:4:0"
     )?
     let grid = m.grid(mvu.pyramid.Grid { bx: 8, by: 8 }, f, false)?
-    let s = Spec { clip, pelclip: .None, hpad: pad.0, vpad: pad.1, pel, levels: 1, sharp, rfilter, grid }
-    if !a.flag("onelevel", false) { s.levels = max_levels(vi.width, vi.height, xr, yr, s) }
+    let s = Spec { clip, pelclip: .None, hpad: pad.0, vpad: pad.1, pel, levels: 1, sharp, rfilter, grid, quick: a.flag("fast", false) }
+    mvu.filter.check(!s.quick || mvu.quick.suits(f, grid, pel), mvu.quick.LIMITS)?
+    mvu.filter.check(!s.quick || a.count("pelclip") <= 0, "fast makes half pixels by itself and has no use for pelclip")?
+    if !a.flag("onelevel", false) && !s.quick { s.levels = max_levels(vi.width, vi.height, xr, yr, s) }
 
     if m.node_if("pelclip", 0)? is .Some(pc) {
         mvu.filter.check(pel > 1, "pelclip can't be used with pel=1, it supplies the sub-pixel positions of pel=2 and 4")?
@@ -115,6 +119,15 @@ fn build<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, s: Spec, src: mvu.vs.Frame, pel:
         yr: 1i32 << f.ssh
         bits: f.bits
     }
+    g.each { key, mut x => keys.set_int(key, x.to_i64()) }
+    let grid = s.grid
+    grid.each { key, mut x => keys.set_int(key, x.to_i64()) }
+    if s.quick {
+        keys.set_int("Fast", 1)
+        mvu.quick.build(v, g, src, keys)
+        return
+    }
+    let _ = keys.delete("Fast")
     let gray = v.gray(f.sample, f.bits)
     // Twice the width of level 1, which may be larger than half of level 0 by its padding.
     let tmp = mvu.vs.room(((g.w + g.hpad) * f.bytes).to_u64())
@@ -155,9 +168,6 @@ fn build<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, s: Spec, src: mvu.vs.Frame, pel:
             level += 1
         }
     }
-    g.each { key, mut x => keys.set_int(key, x.to_i64()) }
-    let grid = s.grid
-    grid.each { key, mut x => keys.set_int(key, x.to_i64()) }
 }
 
 /// Whether the samples of a plane are few enough for sums in 16 bits: 10 bits at most, and none above their range, which

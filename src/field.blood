@@ -209,6 +209,16 @@ pub fn load(v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str, vectors: bool) -> Fi
     let f = Field { layout: l, state: State.Invalid, mv: [] }
     if !l.sane() { return f }
     f.state = State.Bare
+    if vectors {
+        if move keys.frame_at("Field", 0) is .Some(planes) {
+            defer v.free_frame(move planes)
+            mvu.filter.check(v.format(planes).bytes == 2 && v.width(planes, 0) == l.nx && v.height(planes, 0) == 3 * l.ny, "the planes of the motion vectors have another size")?
+            f.mv = spread(v.read_ptr(planes, 0), v.stride(planes, 0), l)
+            f.validate()?
+            f.state = State.Vectors
+            return f
+        }
+    }
     let n = keys.count("Vectors")
     if !vectors || n != keys.count("SAD") || n.to_i64() != l.nx.to_i64() * l.ny.to_i64() { return f }
     let xy = keys.longs("Vectors")
@@ -218,6 +228,48 @@ pub fn load(v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str, vectors: bool) -> Fi
     f.validate()?
     f.state = State.Vectors
     f
+}
+
+/// What a SAD of the planes that the fast way stores has to be multiplied by to fit the clip's depth.
+pub fn Layout.eight_bit_scale(l: Layout) -> f64 { ((1i32 << std.num.min(16i32, l.geo.bits)) - 1).to_f64() / 255.0 }
+/// Those planes and their pitch, if the frame has vectors. `first` is the layout of the clip's first frame.
+pub fn planes(v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str, first: Layout) -> Option<(u64, u64)> needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let f = load(v, frame, prefix, false)?
+    if f.state is .Invalid { return .None }
+    let there = v.props(frame).under("${prefix}Analysis").frame_at("Field", 0)
+    let .Some(p) = there else { return .None }
+    // The frame of the vector clip keeps its own reference.
+    defer v.free_frame(move p)
+    mvu.filter.check(f.layout.same(first), "a vector clip frame was made with different Analyse/Recalculate arguments than its first frame")?
+    mvu.filter.check(v.format(p).bytes == 2 && v.width(p, 0) == first.nx && v.height(p, 0) == 3 * first.ny, "the planes of the motion vectors have another size")?
+    .Some((v.read_ptr(p, 0), v.stride(p, 0)))
+}
+/// Whether vectors in such planes do not cross a scene change.
+@overflow(wrap)
+pub fn Cut.holds(c: Cut, planes: (u64, u64), l: Layout, scale: f64) -> bool needs { std.Unsafe } {
+    let most = std.num.min((c.sad.to_f64() / scale).to_i64(), 65535).to_u16()
+    let nx = l.nx.to_u64()
+    let ny = l.ny.to_u64()
+    let n = 0u64
+    for y in 0..ny {
+        let row = planes.0 + (2 * ny + y) * planes.1
+        let few = 0u16
+        for x in 0..nx { if mvu.px.rd<u16>(row + 2 * x) > most { few += 1 } }
+        n += few.to_u64()
+    }
+    n.to_f32() <= c.blocks
+}
+
+/// The vectors out of the planes that the fast way stores: x, y and the SADs of 8-bit samples, one below the other.
+@overflow(wrap)
+fn spread(at: u64, pitch: u64, l: Layout) -> Vec<Mv> needs { std.Unsafe } {
+    let nx = l.nx.to_u64()
+    let ny = l.ny.to_u64()
+    let most = ((1i64 << std.num.min(16i32, l.geo.bits).to_i64()) - 1)
+    Vec.from_fn(nx * ny) { i =>
+        let p = at + i / nx * pitch + 2 * (i % nx)
+        Mv { x: mvu.px.rd<i16>(p).to_i32(), y: mvu.px.rd<i16>(p + ny * pitch).to_i32(), sad: mvu.px.rd<u16>(p + 2 * ny * pitch).to_i64() * most / 255 }
+    }
 }
 
 /// `n` vectors out of the two arrays they travel in: `packed`, and the SADs.
@@ -294,16 +346,23 @@ pub fn describe(v: mvu.vs.Vs, node: mvu.vs.Clip, prefix: str) -> Field needs { m
     f
 }
 
+/// Stores the layout in a frame of the caller's own, and vectors that stand in planes, see `spread`, if there are any.
+pub fn Layout.mark(l: Layout, v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str, move planes: Option<mvu.vs.Frame>) needs { mvu.vs.Sys } {
+    let keys = v.props_mut(frame).under("${prefix}Analysis")
+    let l = l
+    // The frame may have those of another analysis.
+    for key in ["Vectors", "SAD", "Field"] { let _ = keys.delete(key) }
+    l.each { key, mut x => keys.set_int(key, x.to_i64()) }
+    if move planes is .Some(f) { keys.give_frame("Field", move f, mvu.vs.REPLACE) }
+}
+
 /// Stores the field in a frame of the caller's own.
 pub fn Field.store(f: Field, v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str) needs { mvu.vs.Sys }
     requires f.state is .Invalid | .Bare || f.mv.len() == (f.layout.nx * f.layout.ny).to_u64()
 {
     let keys = v.props_mut(frame).under("${prefix}Analysis")
-    let l = f.layout
-    l.each { key, mut x => keys.set_int(key, x.to_i64()) }
+    f.layout.mark(v, frame, prefix, .None)
     if !f.has_vectors() {
-        // The frame may have those of another analysis.
-        for key in ["Vectors", "SAD"] { let _ = keys.delete(key) }
         return
     }
     let xy: Vec<i64> = []

@@ -30,6 +30,8 @@ struct Spec {
     limit: [f32; 3]
     /// The windows for luma and for chroma.
     windows: [u64; 2]
+    /// Whether the super clip was made for the fast way.
+    quick: bool
 }
 
 /// `Degrain` itself: picks the radius by the number of vector clips.
@@ -55,7 +57,8 @@ pub fn make(mut m: mvu.filter.Making) -> (Spec, mvu.vs.Info) needs { mvu.vs.Sys 
     let clip = m.node("clip")?
     let vi = m.vs.info(clip)
     let super = m.node("super")?
-    let geo = mvu.pyramid.describe(m.vs, super, m.prefix)?.geo
+    let sup = mvu.pyramid.describe(m.vs, super, m.prefix)?
+    let geo = sup.geo
     let given = m.args.count("vectors")
     if given != 2 * radius { fail mvu.vs.Bad { why: "the number of vector clips must be exactly ${2 * radius}" } }
     let vectors = [clip; 50]
@@ -83,7 +86,9 @@ pub fn make(mut m: mvu.filter.Making) -> (Spec, mvu.vs.Info) needs { mvu.vs.Sys 
     let own = m.node_if("centersuper", 0)?
     let center_geo = geo
     if own is .Some(center) {
-        center_geo = mvu.pyramid.describe(m.vs, center, m.prefix)?.geo
+        let c = mvu.pyramid.describe(m.vs, center, m.prefix)?
+        center_geo = c.geo
+        mvu.filter.check(c.quick == sup.quick, "centersuper must be created with the same Super arguments as super")?
         mvu.filter.check(center_geo.matches(geo), "centersuper must be created with the same Super arguments as super")?
     }
     m.lasts(super, "super", vi.frames, "clip")?
@@ -96,6 +101,11 @@ pub fn make(mut m: mvu.filter.Making) -> (Spec, mvu.vs.Info) needs { mvu.vs.Sys 
     let limits = [thresholds(l, near.0, far.0, radius, "luma")?, thresholds(l, near.1, far.1, radius, "chroma")?]
     let limit = changes(m, vi.format)?
 
+    if sup.quick {
+        mvu.filter.check(mvu.quick.suits(vi.format, l.grid, geo.pel), mvu.quick.LIMITS)?
+        mvu.filter.check(2 * radius <= mvu.melt.REFS.to_i32(), "a super clip made with fast allows a radius of 4 at most")?
+        for p in 0u64..3u64 { mvu.filter.check(!std.f32.is_finite(limit[p]), "a super clip made with fast has no limit")? }
+    }
     let windows = m.windows(vi.format, l, geo)?
 
     m.uses(clip, mvu.vs.STRICT_SPATIAL)
@@ -119,6 +129,7 @@ pub fn make(mut m: mvu.filter.Making) -> (Spec, mvu.vs.Info) needs { mvu.vs.Sys 
         process
         limit
         windows
+        quick: sup.quick
     }
     (s, vi)
 }
@@ -201,6 +212,7 @@ pub fn request(c: mvu.filter.Call<mvu.filter.First>) needs { mvu.vs.Sys } {
 pub fn frame(c: mvu.filter.Call<mvu.filter.Second>) -> mvu.vs.Frame needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let v = c.vs
     let s: Spec = c.spec()
+    if s.quick { return quick(c, s)? }
     // The references, where the clip has them. All are fetched at once, as `others` leads into this list, which cannot grow then.
     let held = Vec.new_linear<Option<mvu.vs.Frame>>()
     defer v.free_all(move held)
@@ -235,6 +247,57 @@ pub fn frame(c: mvu.filter.Call<mvu.filter.Second>) -> mvu.vs.Frame needs { mvu.
         made = set
         let to = mvu.mosaic.area(v, dst, p)
         plane(s, to, p, cur, others, fields, weights)
+    }
+    dst
+}
+/// The same with the planes of `mvu.quick`.
+fn quick(c: mvu.filter.Call<mvu.filter.Second>, s: Spec) -> mvu.vs.Frame needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let v = c.vs
+    let held = Vec.new_linear<Option<mvu.vs.Frame>>()
+    defer v.free_all(move held)
+    for r in 0..s.refs { held.push_linear(if s.inside(c.n, r) { .Some(c.fetch(c.n + s.delta[r], s.super)) } else { .None }) }
+    let fields = Vec.new_linear<Option<mvu.vs.Frame>>()
+    defer v.free_all(move fields)
+    for r in 0..s.refs { fields.push_linear(.Some(c.fetch(c.n, s.vectors[r]))) }
+    let cf = c.fetch(c.n, s.center)
+    defer v.free_frame(move cf)
+    let src = c.fetch(c.n, s.clip)
+    defer v.free_frame(move src)
+    let _ = mvu.pyramid.load_like(v, cf, c.prefix(), 0, s.center_geo)?
+    let cur = mvu.quick.load(v, cf, c.prefix(), s.geo)?
+    let ny = s.layout.ny.to_u64()
+    let own = mvu.melt.Source { y: cur.y, yp: cur.yp, c: cur.c, cp: cur.cp }
+    let job = mvu.melt.Job { nx: s.layout.nx.to_u64(), ny, w: s.vi.width.to_u64(), h: s.vi.height.to_u64(), own, refs: [own; 8], n: 0, to: [0; 3], pitch: [0; 3], pad: std.num.min(mvu.quick.REACH, std.num.min(s.geo.hpad, s.geo.vpad)) }
+    // Which reference each one is. All count into the sum with their share, also those that cannot be used.
+    let which = [0u64; 8]
+    let scale = s.layout.eight_bit_scale()
+    for r in 0..s.refs {
+        let .Some(vf) = mvu.vs.peek(fields[r]) else { continue }
+        let .Some(planes) = mvu.field.planes(v, vf, c.prefix(), mvu.field.Layout { delta: s.delta[r], ..s.layout })? else { continue }
+        let .Some(ref) = mvu.vs.peek(held[r]) else { continue }
+        if !s.cut.holds(planes, s.layout, scale) { continue }
+        let _ = mvu.pyramid.load_like(v, ref, c.prefix(), 0, s.geo)?
+        let p = mvu.quick.load(v, ref, c.prefix(), s.geo)?
+        mvu.filter.check(p.yp == cur.yp && p.cp == cur.cp, "the planes of the super clip differ in their pitch")?
+        job.refs[job.n & 7] = mvu.melt.Source { y: p.y, yp: p.yp, c: p.c, cp: p.cp, field: planes.0, pitch: planes.1, share: s.share[r + 1].to_f32() }
+        which[job.n & 7] = r
+        job.n += 1
+    }
+    job.own.share = s.share[0].to_f32()
+    let dst = v.new_frame_sharing(s.vi, src, s.process)
+    let room = mvu.vs.room(mvu.melt.room_for(job.nx))
+    defer room.free()
+    // Once for luma and once for chroma, or for all if their thresholds agree.
+    let together = s.limits[0] == s.limits[1]
+    for set in 0u64..if together { 1u64 } else { 2 } {
+        for r in 0..job.n { job.refs[r & 7].most = (s.limits[set][which[r & 7]].to_f64() / scale).to_f32() }
+        for p in 0..s.vi.format.planes {
+            let i = p.to_u64()
+            let mine = s.process[i] && (together || (p == 0) == (set == 0))
+            job.to[i] = if mine { v.write_ptr(dst, p) } else { 0 }
+            job.pitch[i] = v.stride(dst, p)
+        }
+        if (job.to[0] | job.to[1] | job.to[2]) != 0 { mvu.melt.run(job, room.at()) }
     }
     dst
 }
