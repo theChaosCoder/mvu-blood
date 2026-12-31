@@ -234,23 +234,26 @@ fn two<T: mvu.px.Px + std.Copy>(p: u64, step: u64, bits: i32) -> simd<u8, 32> ne
     }
     std.simd.u8x32.load(o, 0)
 }
-/// The SAD of 16 samples in the rows 0 and `apart` of every four, `turns` times, spread over 8 lanes. Half pixels are plain means: `right` and `down`
-/// are the ways to the samples to take them with, 0 for whole ones.
+/// The SAD of 16 samples in the rows 0 and `apart` of every four, `turns` times, spread over 8 lanes. Half pixels are plain means: `right`
+/// and `down` are the ways to the samples to take them with, 0 for whole ones.
 @inline(always) @overflow(wrap)
 fn differ<T: mvu.px.Px + std.Copy>(s0: u64, sp0: u64, r0: u64, rp0: u64, right0: u64, down0: u64, apart: u64, turns: u64, bits: i32) -> simd<u32, 8> needs { std.Unsafe, mvu.flip.X86 } {
     // All of it bounded, so that no address needs a check.
-    let s = mvu.px.solid(s0)
     let sp = mvu.px.span(sp0)
-    let r = mvu.px.solid(r0)
     let rp = mvu.px.span(rp0)
     let right = right0 & 7
     let down = mvu.px.span(down0)
+    let both = down + right
+    // From row to row by sums: with 40 products x86 runs out of registers.
+    let s = mvu.px.solid(s0)
+    let r = mvu.px.solid(r0)
     let sum = std.simd.u32x8.splat(0)
-    for i in 0..turns {
-        let p = r + 4 * i * rp
-        let a = mvu.melt.mean(two<T>(p, apart * rp, bits), two<T>(p + right, apart * rp, bits))
-        let b = mvu.melt.mean(two<T>(p + down, apart * rp, bits), two<T>(p + down + right, apart * rp, bits))
-        sum = mvu.flip.differ(sum, std.simd.u8x32.to_array(two<T>(s + 4 * i * sp, apart * sp, bits)), std.simd.u8x32.to_array(mvu.melt.mean(a, b)))
+    for _ in 0..turns {
+        let a = mvu.melt.mean(two<T>(r, apart * rp, bits), two<T>(r + right, apart * rp, bits))
+        let b = mvu.melt.mean(two<T>(r + down, apart * rp, bits), two<T>(r + both, apart * rp, bits))
+        sum = mvu.flip.differ(sum, std.simd.u8x32.to_array(two<T>(s, apart * sp, bits)), std.simd.u8x32.to_array(mvu.melt.mean(a, b)))
+        s = s + 4 * sp
+        r = r + 4 * rp
     }
     sum
 }

@@ -503,10 +503,11 @@ pub fn row32(z: u64, to: u64, n: u64, spare: u64, step: (u64, u64) -> ()) needs 
     if n < 32 { let _ = mvu.vs.Libc.memcpy(to, spare, n * z) }
 }
 
-/// The same address, visibly not null: reads through it, or through sums with `span`s, then need no check. It keeps 62 bits,
-/// more than any system uses; ARM Linux uses 48, and up to 52.
+/// The same address, visibly not null: reads through it, or through sums with `span`s, then need no check. Every sum takes a bit
+/// from what is known of it, so as few as possible are kept: 56 on x86, where a program's addresses have 47, or 56 with five levels
+/// of pages, and 60 on ARM, where they have 48 or 52 and may carry a tag in the bits 56 to 59.
 @inline(always) @overflow(wrap)
-pub fn solid(a: u64) -> u64 { ((a - 1) & 0x3FFFFFFFFFFFFFFF) + 1 }
+pub fn solid(a: u64) -> u64 { ((a - 1) & (if arm() { 0xFFFFFFFFFFFFFFF } else { 0xFFFFFFFFFFFFFF })) + 1 }
 /// The same pitch, visibly not negative.
 @inline(always)
 pub fn span(p: u64) -> u64 { p & 0xFFFFFFF }

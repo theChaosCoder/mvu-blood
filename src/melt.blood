@@ -110,7 +110,7 @@ fn row(p: u64) -> simd<u8, 16> needs { std.Unsafe } {
     std.simd.u8x16.from_array(mvu.px.rd<[u8; 16]>(p))
 }
 /// Two rows of 16 bytes from anywhere.
-@inline(always)
+@inline(always) @overflow(wrap)
 pub fn rows(p: u64, pitch: u64) -> simd<u8, 32> needs { std.Unsafe } {
     let o = [0u8; 32]
     for i in 0u64..2u64 { std.simd.u8x16.store(row(p + i * pitch), mut o, 16 * i) }

@@ -56,7 +56,9 @@ fn plain_satd(z: u64, s: u64, r: u64, pitch: u64, w: u64, h: u64) -> f64 needs {
 }
 
 test "addresses stay as they are, however high a system puts them" {
-    for bit in 0u64..62u64 { assert mvu.px.solid(1u64 << bit) == 1u64 << bit }
+    // x86 gives a program 56 bits with five levels of pages, 47 without. ARM gives up to 52, and may put a tag into the bits 56 to 59.
+    for bit in 0u64..(if mvu.px.arm() { 60u64 } else { 56 }) { assert mvu.px.solid(1u64 << bit) == 1u64 << bit }
+    assert mvu.px.solid(0xFFFFFFFFFFFFFF) == 0xFFFFFFFFFFFFFF
     // One of a crash: ARM Linux gives out all 48 bits.
     assert mvu.px.solid(0xF044E0AAE081) == 0xF044E0AAE081
 }
