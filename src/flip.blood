@@ -1,9 +1,10 @@
 /// The search turned inside out: not vectors for a block, but blocks for a vector. A tile of 7 x 4 blocks gets the SADs of one vector
 /// all at once, out of cells that neighbouring blocks share.
 ///
-/// It runs on "phase planes": a level holds the means of 2 x 2 pixels of its picture, one plane for each way to lay the pairs
-/// (0: from the first pixel, 1: from the second, 2: from the second row, 3: both). So a vector still moves by one pixel, on a quarter
-/// of the samples. Plane 0 is the picture of the next level at the same time. In them a block is 8 x 8 samples and a cell 4 x 4.
+/// It runs on means of 2 x 2 pixels, a quarter of the samples: there a block is 8 x 8 samples and a cell 4 x 4. The means of a picture
+/// are the picture of the next level at the same time. A vector still moves by one pixel. For an odd one the means would have to be laid
+/// one pixel further on in the reference. Instead, they are in the tile: both sides of the comparison move along, so four tiles do for
+/// all, one for each way to lay the squares (0: from the first pixel, 1: from the second, 2: from the second row, 3: both).
 namespace mvu.flip
 
 /// Blocks of a tile.
@@ -11,13 +12,12 @@ const TX: i32 = 7
 const TY: i32 = 4
 /// Vectors around a field, for reads past its edge.
 const RIM: u64 = 8
-/// Samples around a phase plane.
+/// Samples around the means of a picture.
 pub const PAD: u64 = 40
 /// No tile looks at more vectors than this.
 const MOST: u64 = 255
 
-/// `vpsadbw` by the name that LLVM has for it. LLVM makes one instruction of 32 bytes of two next to each other. It works where
-/// vectors go to C in registers, on Linux; on Windows it would be wrong without a word.
+/// `vpsadbw` by the name that LLVM has for it, see `mvu.px.named`. LLVM makes one instruction of 32 bytes of two next to each other.
 @repr(transparent) @derive(Copy) struct Bytes { v: simd<u8, 16> }
 @repr(transparent) @derive(Copy) struct Sums { v: simd<u64, 2> }
 pub extern service X86 { @target(os: "linux") fn psad(a: Bytes, b: Bytes) -> Sums = "llvm.x86.sse2.psad.bw"; }
@@ -65,9 +65,24 @@ pub extern service X86 { @target(os: "linux") fn psad(a: Bytes, b: Bytes) -> Sum
 /// Four sums of 8 absolute differences: `_mm256_sad_epu8`.
 @inline(always)
 fn sad4(a: [u8; 32], b: [u8; 32]) -> simd<u64, 4> needs { X86 } {
-    let x = std.simd.u64x2.to_array(X86.psad(Bytes { v: std.simd.u8x16.load(a, 0) }, Bytes { v: std.simd.u8x16.load(b, 0) }).v)
-    let y = std.simd.u64x2.to_array(X86.psad(Bytes { v: std.simd.u8x16.load(a, 16) }, Bytes { v: std.simd.u8x16.load(b, 16) }).v)
-    std.simd.u64x4.from_array([x[0], x[1], y[0], y[1]])
+    if !mvu.px.named() {
+        let p = std.simd.u8x32.load(a, 0)
+        let q = std.simd.u8x32.load(b, 0)
+        let d = [0u8; 32]
+        std.simd.u8x32.store(std.simd.u8x32.sat_sub(p, q) | std.simd.u8x32.sat_sub(q, p), mut d, 0)
+        let v = std.simd.u16x16.load(d, 0)
+        let o = [0u8; 32]
+        std.simd.i32x8.store(std.simd.i16x16.madd(signed((v & all(255)) + (v >> all(8))), std.simd.i16x16.splat(1)), mut o, 0)
+        let e = std.simd.u64x4.load(o, 0)
+        return (e + (e >> std.simd.u64x4.splat(32))) & std.simd.u64x4.splat(65535)
+    }
+    let o = [0u8; 32]
+    // The compiler wants to see the system itself asked right here.
+    if std.os.target_os() == 0u8 {
+        std.simd.u64x2.store(X86.psad(Bytes { v: std.simd.u8x16.load(a, 0) }, Bytes { v: std.simd.u8x16.load(b, 0) }).v, mut o, 0)
+        std.simd.u64x2.store(X86.psad(Bytes { v: std.simd.u8x16.load(a, 16) }, Bytes { v: std.simd.u8x16.load(b, 16) }).v, mut o, 16)
+    }
+    std.simd.u64x4.load(o, 0)
 }
 /// Two rows of 32 bytes, those of the even cells and those of the odd ones apart: eight bytes in a row belong to one cell.
 @inline(always)
@@ -83,17 +98,108 @@ fn woven(p: u64, q: u64) -> ([u8; 32], [u8; 32]) needs { std.Unsafe } {
     std.simd.u64x4.store((a >> by) | (b & high), mut o, 0)
     (e, o)
 }
-/// Copies the tile at `s`, 20 rows of 32 bytes, in the order of `woven`.
-@overflow(wrap)
-fn keep(to0: u64, s0: u64, pitch0: u64) needs { std.Unsafe } {
-    let to = mvu.px.solid(to0)
-    let s = mvu.px.solid(s0)
-    let pitch = mvu.px.span(pitch0)
-    for r in 0u64..10u64 {
-        let (l, h) = woven(s + 2 * r * pitch, s + (2 * r + 1) * pitch)
-        mvu.px.wr<[u8; 32]>(to + 64 * r, l)
-        mvu.px.wr<[u8; 32]>(to + 64 * r + 32, h)
+/// 16 sums of two pixels side by side.
+@inline(always) @overflow(wrap)
+fn beside(p: u64) -> simd<u16, 16> needs { std.Unsafe, mvu.melt.X86 } {
+    if mvu.px.named() { return std.simd.u16x16.load(mvu.melt.doubled(load(p)), 0) }
+    let v = std.simd.u16x16.load(load(p), 0)
+    (v & all(255)) + (v >> all(8))
+}
+/// Rows `a` and `b` of 32 bytes each, given as numbers of 16 bits, in the order of `woven`, or on ARM one behind the other.
+@inline(always) @overflow(wrap)
+fn weave(to: u64, a: [simd<u16, 16>; 2], b: [simd<u16, 16>; 2]) needs { std.Unsafe, mvu.melt.X86 } {
+    if mvu.px.arm() {
+        mvu.px.wr<[u8; 32]>(to, narrow(a[0], a[1]))
+        mvu.px.wr<[u8; 32]>(to + 32, narrow(b[0], b[1]))
+        return
     }
+    // Eight samples of `a` and as many of `b` in either half.
+    let l = std.simd.u32x8.to_array(std.simd.u32x8.load(mvu.melt.pressed(raw(a[0]), raw(b[0])), 0))
+    let h = std.simd.u32x8.to_array(std.simd.u32x8.load(mvu.melt.pressed(raw(a[1]), raw(b[1])), 0))
+    mvu.px.wr<[u32; 8]>(to, [l[0], l[2], l[4], l[6], h[0], h[2], h[4], h[6]])
+    mvu.px.wr<[u32; 8]>(to + 32, [l[1], l[3], l[5], l[7], h[1], h[3], h[5], h[7]])
+}
+/// The lower halves of all lanes.
+@inline(always) @overflow(wrap)
+fn narrow(a: simd<u16, 16>, b: simd<u16, 16>) -> [u8; 32] {
+    let x = std.simd.u16x16.to_array(a)
+    let y = std.simd.u16x16.to_array(b)
+    let o = [0u8; 32]
+    for i in 0u64..16u64 {
+        o[i] = (x[i] & 255).to_u8()
+        o[16 + i] = (y[i] & 255).to_u8()
+    }
+    o
+}
+/// Keeps the tile whose first pixel is at `s0` as its means, 20 rows of 32 bytes in the order of `woven`, in the four ways to lay them.
+@overflow(wrap)
+fn keep(to0: u64, s0: u64, pitch0: u64) needs { std.Unsafe, mvu.melt.X86 } {
+    let pitch = mvu.px.span(pitch0)
+    for i in 0u64..2u64 {
+        let to = mvu.px.solid(to0 + i * TILE)
+        let s = mvu.px.solid(s0 + i)
+        // What the means are to be rounded by is in every second row.
+        let u0 = beside(s)
+        let v0 = beside(s + 32)
+        for r in 0u64..10u64 {
+            let p = s + 4 * r * pitch
+            let u1 = beside(p + pitch) + all(2)
+            let v1 = beside(p + pitch + 32) + all(2)
+            let u2 = beside(p + 2 * pitch)
+            let v2 = beside(p + 2 * pitch + 32)
+            let u3 = beside(p + 3 * pitch) + all(2)
+            let v3 = beside(p + 3 * pitch + 32) + all(2)
+            let u4 = beside(p + 4 * pitch)
+            let v4 = beside(p + 4 * pitch + 32)
+            weave(to + 64 * r, [(u0 + u1) >> all(2), (v0 + v1) >> all(2)], [(u2 + u3) >> all(2), (v2 + v3) >> all(2)])
+            weave(to + 2 * TILE + 64 * r, [(u1 + u2) >> all(2), (v1 + v2) >> all(2)], [(u3 + u4) >> all(2), (v3 + v4) >> all(2)])
+            u0 = u4
+            v0 = v4
+        }
+    }
+}
+/// How far 16 bytes are apart: `uabd` on ARM.
+@inline(always) @overflow(wrap)
+fn gaps(a: u64, b: u64) -> simd<u8, 16> needs { std.Unsafe } {
+    let x = std.simd.u8x16.from_array(mvu.px.rd<[u8; 16]>(a))
+    let y = std.simd.u8x16.from_array(mvu.px.rd<[u8; 16]>(b))
+    std.simd.u8x16.max(x, y) - std.simd.u8x16.min(x, y)
+}
+/// Eight cells of a row: `udot` adds up four bytes at a time, just what one row of a cell has.
+@inline(always) @overflow(wrap)
+fn cells(s: u64, r: u64, q: u64) -> simd<i16, 8> needs { std.Unsafe } {
+    let one = std.simd.u8x16.splat(1)
+    let a = std.simd.u32x4.splat(0)
+    let b = a
+    for i in 0u64..4u64 {
+        a = std.simd.u8x16.udot(a, gaps(r + i * q, s + 32 * i), one)
+        b = std.simd.u8x16.udot(b, gaps(r + i * q + 16, s + 32 * i + 16), one)
+    }
+    let x = std.simd.u32x4.to_array(a)
+    let y = std.simd.u32x4.to_array(b)
+    let o = [0i16; 8]
+    for i in 0u64..4u64 {
+        o[i] = (x[i] & 0x7FFF).to_i16()
+        o[4 + i] = (y[i] & 0x7FFF).to_i16()
+    }
+    std.simd.i16x8.from_array(o)
+}
+/// `sads` on ARM.
+@inline(always) @overflow(wrap)
+fn dots(s: u64, r: u64, q: u64) -> Grid needs { std.Unsafe } {
+    let o = [0u8; 64]
+    let above = cells(s, r, q)
+    for k in 0u64..4u64 {
+        let here = cells(s + 128 * (k + 1), r + 4 * (k + 1) * q, q)
+        let x = std.simd.i16x8.to_array(above + here)
+        let beside = std.simd.i16x8.from_array([x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[7]])
+        std.simd.i16x8.store((above + here + beside) << std.simd.i16x8.splat(2), mut o, 16 * k)
+        above = here
+    }
+    let x = [std.simd.u16x16.to_array(std.simd.u16x16.load(o, 0)), std.simd.u16x16.to_array(std.simd.u16x16.load(o, 32))]
+    let rows = [[0u16; 8]; 4]
+    for k in 0u64..4u64 { for i in 0u64..8u64 { rows[k][i] = x[k / 2][k % 2 * 8 + i] } }
+    columns(rows)
 }
 /// Four times the SADs of the blocks of the tile kept at `s0`, at `r0`. The last column is void.
 @inline(always) @overflow(wrap)
@@ -101,6 +207,7 @@ fn sads(s0: u64, r0: u64, pitch: u64) -> Grid needs { std.Unsafe, X86 } {
     let s = mvu.px.solid(s0)
     let r = mvu.px.solid(r0)
     let q = mvu.px.span(pitch)
+    if mvu.px.arm() { return dots(s, r, q) }
     let by = std.simd.u64x4.splat(16)
     let top = std.simd.u64x4.splat(48)
     // The last four rows of cells, one below the other in lanes of 16 bits, and the four before the last.
@@ -127,6 +234,10 @@ fn sads(s0: u64, r0: u64, pitch: u64) -> Grid needs { std.Unsafe, X86 } {
 fn turned(p: u64, pitch: u64) -> Grid needs { std.Unsafe } {
     let r = [[0u16; 8]; 4]
     for i in 0u64..4u64 { r[i] = mvu.px.rd<[u16; 8]>(p + i * pitch) }
+    columns(r)
+}
+@inline(always) @overflow(wrap)
+fn columns(r: [[u16; 8]; 4]) -> Grid {
     let a = [0u16; 16]
     let b = a
     for c in 0u64..4u64 {
@@ -144,58 +255,53 @@ fn Grid.back(g: Grid, p: u64, pitch: u64) needs { std.Unsafe } {
     for i in 0u64..4u64 { mvu.px.wr<[u16; 8]>(p + i * pitch, [a[i], b[i], a[4 + i], b[4 + i], a[8 + i], b[8 + i], a[12 + i], b[12 + i]]) }
 }
 
-/// The picture of one level: its size and its four phase planes, each `PAD` samples larger on every side.
+/// The picture of one level and its means.
 @derive(Copy)
 pub struct Level {
     pub w: i32 = 0
     pub h: i32 = 0
-    /// The first sample inside the padding of plane 0, the pitch, and the way to the next plane.
+    /// The first pixel and the pitch. It goes on for 50 pixels to the right and 26 rows below, whatever stands there.
+    pub from: u64 = 0
+    pub fp: u64 = 0
+    /// The first of the means inside their padding of `PAD` on every side, and the pitch.
     pub at: u64 = 0
     pub pitch: u64 = 0
-    pub sub: u64 = 0
 }
-/// The size of a gray picture with room for the planes of one of `w` x `h` pixels, one below the other.
+/// The size of a gray picture with room for the means of one of `w` x `h` pixels.
 pub fn Level.size(w: i32, h: i32) -> (i32, i32) {
     let across = (w / 2 + 2 * PAD.to_i32() + 24 + 63) & ~63i32
-    // Rows of pictures 2048 or 4096 wide would all fall on the same places of a cache.
-    if across % 1024 == 0 { across += 64 }
-    (across, 4 * (h / 2 + 2 * PAD.to_i32()))
+    (across + detour(across), h / 2 + 2 * PAD.to_i32())
 }
-/// The planes of a picture of `w` x `h` pixels that lie at `room`.
+/// Rows of pictures 2048 or 4096 wide would all fall on the same places of a cache.
+pub fn detour(across: i32) -> i32 { if across % 1024 == 0 { 64 } else { 0 } }
+/// The level of the picture of `w` x `h` pixels at `from` whose means lie at `room`.
 @overflow(wrap)
-pub fn Level.lie(room: u64, pitch: u64, w: i32, h: i32) -> Level { Level { w, h, at: room + PAD * pitch + PAD, pitch, sub: pitch * ((h / 2).to_u64() + 2 * PAD) } }
-/// Fills the rows `first` to `last` of the four planes from the picture at `s0`. That has to go on for one pixel to the right and
-/// below, and may be read 64 bytes further.
+pub fn Level.lie(from: u64, fp: u64, w: i32, h: i32, room: u64, pitch: u64) -> Level { Level { w, h, from, fp, at: room + PAD * pitch + PAD, pitch } }
+/// Makes the rows `first` to `last` of the means. The picture may be read 64 bytes further.
 @overflow(wrap)
-pub fn Level.fill(l: Level, s0: u64, spitch0: u64, first: u64, last: u64) needs { std.Unsafe } {
-    let s = mvu.px.solid(s0)
-    let spitch = mvu.px.span(spitch0)
+pub fn Level.fill(l: Level, first: u64, last: u64) needs { std.Unsafe } {
+    let fp = mvu.px.span(l.fp)
     let n = (l.w / 2).to_u64()
     for y in first..last {
-        for i in 0u64..4u64 {
-            let from = s + (2 * y + i / 2) * spitch + i % 2
-            let to = mvu.px.solid(l.at + i * l.sub + y * l.pitch)
-            let x = 0u64
-            while x < n {
-                mvu.px.wr<[u8; 32]>(to + x, quarter(from + 2 * x, from + 2 * x + spitch))
-                x += 32
-            }
-            mvu.px.fill<u8>(to - PAD, PAD, mvu.px.rd<u8>(to))
-            mvu.px.fill<u8>(to + n, PAD, mvu.px.rd<u8>(to + n - 1))
+        let from = mvu.px.solid(l.from + 2 * y * fp)
+        let to = mvu.px.solid(l.at + y * l.pitch)
+        let x = 0u64
+        while x < n {
+            mvu.px.wr<[u8; 32]>(to + x, quarter(from + 2 * x, from + 2 * x + fp))
+            x += 32
         }
+        mvu.px.fill<u8>(to - PAD, PAD, mvu.px.rd<u8>(to))
+        mvu.px.fill<u8>(to + n, PAD, mvu.px.rd<u8>(to + n - 1))
     }
 }
-/// Repeats the first and the last rows of the planes above and below them.
+/// Repeats the first and the last row of the means above and below them.
 @overflow(wrap)
 pub fn Level.close(l: Level) needs { std.Unsafe, mvu.vs.Libc } {
     let n = (l.w / 2).to_u64() + 2 * PAD
-    let rows = (l.h / 2).to_u64()
-    for i in 0u64..4u64 {
-        let first = l.at + i * l.sub - PAD
-        let last = first + (rows - 1) * l.pitch
-        mvu.px.copy_rows(first - PAD * l.pitch, l.pitch, first, 0, n, PAD)
-        mvu.px.copy_rows(last + l.pitch, l.pitch, last, 0, n, PAD)
-    }
+    let first = l.at - PAD
+    let last = first + ((l.h / 2).to_u64() - 1) * l.pitch
+    mvu.px.copy_rows(first - PAD * l.pitch, l.pitch, first, 0, n, PAD)
+    mvu.px.copy_rows(last + l.pitch, l.pitch, last, 0, n, PAD)
 }
 /// The means of 32 squares of 2 x 2 pixels.
 @inline(always) @overflow(wrap)
@@ -241,7 +347,7 @@ struct Tile {
     /// Counts tiles, to tell the marks of this one from older ones.
     epoch: u32 = 0
     r: Level = Level {}
-    /// Its first sample in plane 0 of the reference.
+    /// Its first sample in the means of the reference.
     from: u64 = 0
     /// Vectors between these lead no block out of the padded picture.
     x0: i32 = 0
@@ -258,13 +364,14 @@ struct Tile {
 const COSTS: u64 = 0            // the SADs of every vector tried
 const VECS: u64 = 16384         // the vectors, x and y in 16 bits each
 const MARKS: u64 = 17408        // where a vector stands in that list: a hash table
-const PIXELS: u64 = 33792       // the tile itself
-const PREDX: u64 = 34432
-const PREDY: u64 = 34496
-const LAMBDA: u64 = 34560
-const COST: u64 = 34624
-const BEST: u64 = 34688
-const ROOM: u64 = 34752
+const PIXELS: u64 = 33792       // the tile itself, four times
+const TILE: u64 = 640           // from one of those to the next
+const PREDX: u64 = 36352
+const PREDY: u64 = 36416
+const LAMBDA: u64 = 36480
+const COST: u64 = 36544
+const BEST: u64 = 36608
+const ROOM: u64 = 36672
 
 @inline(always) @overflow(wrap) fn both(x: i32, y: i32) -> u32 { (x.to_u32() & 0xFFFF) | (y.to_u32() << 16) }
 @inline(always) @overflow(wrap) fn slot(x: i32, y: i32) -> u64 { (((x >> 1) & 63) | (((y >> 1) & 63) << 6)).to_u64() * 4 }
@@ -292,8 +399,8 @@ fn Tile.eval(mut t: Tile, x: i32, y: i32) needs { std.Unsafe, X86 } {
     mvu.px.wr<u32>(t.room + VECS + 4 * i, both(x, y))
     let vx = x >> 1
     let vy = y >> 1
-    let phase = ((vx & 1) | ((vy & 1) << 1)).to_u64()
-    let g = sads(t.room + PIXELS, t.from + phase * t.r.sub + (vy >> 1).to_i64().to_u64() * t.r.pitch + (vx >> 1).to_i64().to_u64(), t.r.pitch)
+    // An odd way is one too far for the reference, and the tile is as much further on.
+    let g = sads(t.room + PIXELS + ((vx & 1) | ((vy & 1) << 1)).to_u64() * TILE, t.from + ((vy + 1) >> 1).to_i64().to_u64() * t.r.pitch + ((vx + 1) >> 1).to_i64().to_u64(), t.r.pitch)
     g.put(t.room + COSTS + 64 * i)
     let rim = x < t.x0 || x > t.x1 || y < t.y0 || y > t.y1
     for h in 0u64..2u64 {
@@ -530,7 +637,7 @@ pub fn room_for(nx: u64, ny: u64) -> u64 { ROOM + 9 * (2 * (nx + 2 * RIM + 24) +
 fn field(at: u64, size: u64, pitch: u64, l: Level) -> Plane { Plane { nx: ((l.w - 8) / 8).to_u64(), ny: ((l.h - 8) / 8).to_u64(), x: at, y: at + size, sad: at + 2 * size, pitch } }
 /// Finds where the blocks of `a` lie in `b`. The result, in half pixels, stands in `room` then.
 @overflow(wrap)
-pub fn run(a: [Level], b: [Level], r: Rules, room: u64) -> Plane needs { std.Unsafe, mvu.vs.Libc, X86 } {
+pub fn run(a: [Level], b: [Level], r: Rules, room: u64) -> Plane needs { std.Unsafe, mvu.vs.Libc, X86, mvu.melt.X86 } {
     let base = (room + 63) & ~63u64
     let nx = ((a[0].w - 8) / 8).to_u64()
     let ny = ((a[0].h - 8) / 8).to_u64()
@@ -558,7 +665,7 @@ pub fn run(a: [Level], b: [Level], r: Rules, room: u64) -> Plane needs { std.Uns
     up
 }
 @overflow(wrap)
-fn Tile.level(mut t: Tile, l: Level, ref: Level, pad: i32, up: Plane, p: Plane, o: Plane, r: Rules) needs { std.Unsafe, X86 } {
+fn Tile.level(mut t: Tile, l: Level, ref: Level, pad: i32, up: Plane, p: Plane, o: Plane, r: Rules) needs { std.Unsafe, X86, mvu.melt.X86 } {
     t.r = ref
     t.lo = -2 * pad
     t.hx = (l.w - 16 + pad) * 2 - 1
@@ -577,8 +684,7 @@ fn Tile.level(mut t: Tile, l: Level, ref: Level, pad: i32, up: Plane, p: Plane, 
             t.x1 = t.hx - t.px - 16 * (TX - 1)
             t.y0 = t.lo - t.py
             t.y1 = t.hy - t.py - 16 * (TY - 1)
-            let inside = (4 * by).to_u64() * l.pitch + (4 * bx).to_u64()
-            keep(t.room + PIXELS, l.at + inside, l.pitch)
+            keep(t.room + PIXELS, l.from + (8 * by).to_u64() * l.fp + (8 * bx).to_u64(), l.fp)
             t.from = ref.at + (4 * by).to_u64() * ref.pitch + (4 * bx).to_u64()
             let at = by.to_u64() * p.pitch + 2 * bx.to_u64()
             turned(p.x + at, p.pitch).put(t.room + PREDX)

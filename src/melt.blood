@@ -47,13 +47,47 @@ pub struct Job {
     pub pad: i32
 }
 
-/// Two instructions by the names that LLVM has for them, like `mvu.flip.X86`: products of unsigned and signed bytes, added in pairs, and
+/// Two instructions by the names that LLVM has for them, see `mvu.px.named`: products of unsigned and signed bytes, added in pairs, and
 /// signed numbers of 16 bits cut to unsigned bytes.
 @repr(transparent) @derive(Copy) struct Bytes { v: simd<u8, 16> }
 @repr(transparent) @derive(Copy) struct Words { v: simd<i16, 8> }
 pub extern service X86 {
     @target(os: "linux") fn madd(a: Bytes, b: Bytes) -> Words = "llvm.x86.ssse3.pmadd.ub.sw.128";
     @target(os: "linux") fn pack(a: Words, b: Words) -> Bytes = "llvm.x86.sse2.packuswb.128";
+}
+
+/// 32 bytes of `a` times those of `w`, which have a sign, added in pairs. Only for `mvu.px.named`.
+@inline(always)
+fn products(a: [u8; 32], w: Bytes) -> [u8; 32] needs { X86 } {
+    let o = [0u8; 32]
+    // The compiler wants to see the system itself asked right here.
+    if std.os.target_os() == 0u8 {
+        std.simd.i16x8.store(X86.madd(Bytes { v: std.simd.u8x16.load(a, 0) }, w).v, mut o, 0)
+        std.simd.i16x8.store(X86.madd(Bytes { v: std.simd.u8x16.load(a, 16) }, w).v, mut o, 16)
+    }
+    o
+}
+/// The sums of bytes next to each other, as numbers of 16 bits. Only for `mvu.px.named`.
+@inline(always)
+pub fn doubled(a: [u8; 32]) -> [u8; 32] needs { X86 } { products(a, Bytes { v: std.simd.u8x16.splat(1) }) }
+/// 16 numbers of 16 bits in `a` and in `b` as bytes: the first eight of both, then the last eight.
+@inline(always)
+pub fn pressed(a: [u8; 32], b: [u8; 32]) -> [u8; 32] needs { X86 } {
+    let o = [0u8; 32]
+    if !mvu.px.named() {
+        for h in 0u64..2u64 {
+            for i in 0u64..8u64 {
+                o[16 * h + i] = a[16 * h + 2 * i]
+                o[16 * h + 8 + i] = b[16 * h + 2 * i]
+            }
+        }
+        return o
+    }
+    if std.os.target_os() == 0u8 {
+        std.simd.u8x16.store(X86.pack(Words { v: std.simd.i16x8.load(a, 0) }, Words { v: std.simd.i16x8.load(b, 0) }).v, mut o, 0)
+        std.simd.u8x16.store(X86.pack(Words { v: std.simd.i16x8.load(a, 16) }, Words { v: std.simd.i16x8.load(b, 16) }).v, mut o, 16)
+    }
+    o
 }
 
 @inline(always) fn all(x: i32) -> simd<u16, 16> { std.simd.u16x16.splat(x.to_u16()) }
@@ -99,26 +133,37 @@ fn spread(w: u32) -> Bytes {
     std.simd.i16x8.store(std.simd.i16x8.splat(w.to_i16()), mut o, 0)
     Bytes { v: std.simd.u8x16.load(o, 0) }
 }
+/// The first or the last 8 bytes of every 16 as numbers of 16 bits.
+@inline(always)
+fn longer(a0: simd<u8, 32>, from: u64) -> simd<u16, 16> {
+    let a = std.simd.u8x32.to_array(a0)
+    let o = [0u16; 16]
+    for i in 0u64..8u64 {
+        o[i] = a[from + i].to_u16()
+        o[8 + i] = a[16 + from + i].to_u16()
+    }
+    std.simd.u16x16.from_array(o)
+}
 /// Adds `a` and `b` times their weights to two rows of sums, the first or the last 8 of every row.
 @inline(always) @overflow(wrap)
 fn plus(sum: simd<u16, 16>, a: simd<u8, 32>, b: simd<u8, 32>, from: u64, w: Bytes) -> simd<u16, 16> needs { X86 } {
-    let ab = mingled(a, b, from)
-    let o = [0u8; 32]
-    std.simd.i16x8.store(X86.madd(Bytes { v: std.simd.u8x16.load(ab, 0) }, w).v, mut o, 0)
-    std.simd.i16x8.store(X86.madd(Bytes { v: std.simd.u8x16.load(ab, 16) }, w).v, mut o, 16)
-    sum + std.simd.u16x16.load(o, 0)
+    if !mvu.px.named() {
+        // Neither weight has a sign here, which makes `umlal` of this on ARM.
+        let k = std.simd.u8x16.to_array(w.v)
+        return sum + longer(a, from) * std.simd.u16x16.splat(k[0].to_u16()) + longer(b, from) * std.simd.u16x16.splat(k[1].to_u16())
+    }
+    sum + std.simd.u16x16.load(products(mingled(a, b, from), w), 0)
 }
 /// What the sums are too high by, so that they stay above 0.
 const LIFT: i32 = 8192
 /// The bytes of a unit's two rows out of the sums for their left and right halves.
 @inline(always) @overflow(wrap)
 fn done(l: simd<u16, 16>, r: simd<u16, 16>) -> [u8; 32] needs { X86 } {
-    let a = raw(std.simd.u16x16.sat_sub(l, all(LIFT)) >> all(7))
-    let b = raw(std.simd.u16x16.sat_sub(r, all(LIFT)) >> all(7))
-    let o = [0u8; 32]
-    std.simd.u8x16.store(X86.pack(Words { v: std.simd.i16x8.load(a, 0) }, Words { v: std.simd.i16x8.load(b, 0) }).v, mut o, 0)
-    std.simd.u8x16.store(X86.pack(Words { v: std.simd.i16x8.load(a, 16) }, Words { v: std.simd.i16x8.load(b, 16) }).v, mut o, 16)
-    o
+    let x = std.simd.u16x16.sat_sub(l, all(LIFT)) >> all(7)
+    let y = std.simd.u16x16.sat_sub(r, all(LIFT)) >> all(7)
+    // The instruction of x86 leaves nothing above 255.
+    if mvu.px.named() { return pressed(raw(x), raw(y)) }
+    pressed(raw(x - std.simd.u16x16.sat_sub(x, all(255))), raw(y - std.simd.u16x16.sat_sub(y, all(255))))
 }
 
 /// Where things lie in the room to work in; numbers of 32 bits, those of eight units side by side.
@@ -224,6 +269,7 @@ fn gather(s: Job, room0: u64, above0: u64, below0: u64, k: u64) needs { std.Unsa
     let sum = zero
     let liftY = zero
     let liftC = zero
+    let over = zero
     let used = [zero; 2]
     let half = [zero; 2]
     let at = 2 * (RIM + k)
@@ -278,7 +324,10 @@ fn gather(s: Job, room0: u64, above0: u64, below0: u64, k: u64) needs { std.Unsa
             let quarter = ((x + each(0x00020002)) >> each(2)) & each(0x00FF00FF)
             let lesser = (x >> each(1)) & each(0x007F007F)
             let one = std.simd.u32x8.select(both, lesser, x + quarter)
-            let other = std.simd.u32x8.select(both, x - lesser, (each(0x01000100) - quarter) & each(0x00FF00FF))
+            // Where weights have no sign, what is to be taken off is added upside down, 255 times the weight too much.
+            let less = if mvu.px.named() { (each(0x01000100) - quarter) & each(0x00FF00FF) } else { quarter }
+            let other = std.simd.u32x8.select(both, x - lesser, less)
+            over = over + if_so(here & between & !both, quarter)
             put(to + PAIR, one | (other << each(8)))
             put(to + WAY, v[i])
             let px = unsigned(down(signed(v[i] << by), 17))
@@ -298,7 +347,8 @@ fn gather(s: Job, room0: u64, above0: u64, below0: u64, k: u64) needs { std.Unsa
         put(room + USED + 32 * i, if i == 0 { used[0] | if_so((own & each(0x00800080)) != zero, each(1u32 << 31)) } else { used[1] })
         put(room + HALF + 32 * i, half[i])
     }
-    put(room + LIFTY, (liftY >> each(2)) & each(0x00FF00FF))
+    let round = (liftY >> each(2)) & each(0x00FF00FF)
+    put(room + LIFTY, if mvu.px.named() { round } else { round + (over << each(8)) - over })
     put(room + LIFTC, (liftC >> each(2)) & each(0x00FF00FF))
 }
 
@@ -324,9 +374,10 @@ fn place(room: u64, plane: u64, slot: u64, u: u64, x: u64) -> u64 needs { std.Un
 
 /// Two rows of an entry between pixels: means of `p` and `q` and of `e` and `f`.
 @inline(always) @overflow(wrap)
-fn halves(mut a: simd<u16, 16>, mut b: simd<u16, 16>, p: u64, q: u64, e: u64, f: u64, pitch: u64, wl: Bytes, wr: Bytes) needs { std.Unsafe, X86 } {
+fn halves(mut a: simd<u16, 16>, mut b: simd<u16, 16>, p: u64, q: u64, e: u64, f: u64, pitch: u64, wl: Bytes, wr: Bytes, turn: simd<u8, 32>) needs { std.Unsafe, X86 } {
     let c = mean(rows(p, pitch), rows(q, pitch))
     let g = mean(rows(e, pitch), rows(f, pitch))
+    if !mvu.px.named() { g = g ^ turn }
     a = plus(a, c, g, 0, wl)
     b = plus(b, c, g, 8, wr)
 }
@@ -374,10 +425,11 @@ fn luma(room0: u64, u0: u64, x: u64, pitch0: u64, to0: u64, tp0: u64) needs { st
         let q = mvu.px.solid(p + mvu.px.rd<u64>(steps))
         let e = mvu.px.solid(p + mvu.px.rd<u64>(steps + 8))
         let f = mvu.px.solid(p + mvu.px.rd<u64>(steps + 16))
-        halves(mut a0, mut b0, p, q, e, f, pitch, wl, wr)
-        halves(mut a1, mut b1, p + 2 * pitch, q + 2 * pitch, e + 2 * pitch, f + 2 * pitch, pitch, wl, wr)
-        halves(mut a2, mut b2, p + 4 * pitch, q + 4 * pitch, e + 4 * pitch, f + 4 * pitch, pitch, wl, wr)
-        halves(mut a3, mut b3, p + 6 * pitch, q + 6 * pitch, e + 6 * pitch, f + 6 * pitch, pitch, wl, wr)
+        let turn = std.simd.u8x32.splat(if (v & 1) + ((v >> 16) & 1) == 2 { 0 } else { 255 })
+        halves(mut a0, mut b0, p, q, e, f, pitch, wl, wr, turn)
+        halves(mut a1, mut b1, p + 2 * pitch, q + 2 * pitch, e + 2 * pitch, f + 2 * pitch, pitch, wl, wr, turn)
+        halves(mut a2, mut b2, p + 4 * pitch, q + 4 * pitch, e + 4 * pitch, f + 4 * pitch, pitch, wl, wr, turn)
+        halves(mut a3, mut b3, p + 6 * pitch, q + 6 * pitch, e + 6 * pitch, f + 6 * pitch, pitch, wl, wr, turn)
     }
     m = own(every & ~between, big)
     while m != 0 {

@@ -7,6 +7,10 @@ const ARM_LINUX: bool = false
 /// Whether this is a build for ARM, where some sums are faster in another form. 0 is Linux, 1 macOS.
 @inline(always)
 pub fn arm() -> bool { std.os.target_os() == 1u8 && ARM_MAC || std.os.target_os() == 0u8 && ARM_LINUX }
+/// Whether single instructions of x86 can be had by the names that LLVM has for them: on Linux, where vectors go to C in registers.
+/// Windows hands them over by pointer, and the instruction would work on that without a word.
+@inline(always)
+pub fn named() -> bool { std.os.target_os() == 0u8 && !arm() }
 
 /// A sample type. Formulas are written once over it: integers compute in `i32`, floats in `f32`.
 pub trait Px {
