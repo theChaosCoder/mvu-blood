@@ -26,6 +26,7 @@ jobs:
         include:
           # An old system, since the plugin needs the glibc it was built with, but with a Clang that Blood takes.
           - {on: ubuntu-24.04, container: "debian:12", blood: linux-x86_64.tar.gz, sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b}
+          - {on: ubuntu-24.04-arm, container: "debian:12", blood: linux-arm64.tar.gz, sha256: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce}
           - {on: windows-2025, blood: windows-x86_64.zip, sha256: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b}
           - {on: macos-26, blood: macos-arm64.tar.gz, sha256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1}
     name: build on ${{ matrix.on }}
@@ -76,8 +77,11 @@ jobs:
           }
           case $RUNNER_OS in
             Linux)
-              plugin linux-x64 mvub.so vpsadbw
-              objdump -p build/linux-x64/mvub.so | grep -o "GLIBC_.*" | sort -Vu | tee ../needs
+              if [ "$RUNNER_ARCH" = ARM64 ]; then
+                sed -i 's/^const ARM_LINUX: bool = false$/const ARM_LINUX: bool = true/' src/px.blood
+                plugin linux-arm64 mvub.so udot
+              else plugin linux-x64 mvub.so vpsadbw; fi
+              objdump -p build/linux-*/mvub.so | grep -o "GLIBC_.*" | sort -Vu | tee ../needs
               if grep "GLIBC_ABI\|GLIBC_2\.3[5-9]\|GLIBC_2\.[4-9][0-9]" ../needs; then exit 1; fi ;;
             Windows)
               plugin windows-x64 mvub.dll vpsadbw --lto thin
@@ -118,6 +122,7 @@ jobs:
         include:
           # The oldest that GitHub has, until April 2027.
           - {system: linux-x64, on: ubuntu-22.04, built: ubuntu-24.04, file: mvub.so}
+          - {system: linux-arm64, on: ubuntu-22.04-arm, built: ubuntu-24.04-arm, file: mvub.so}
           - {system: windows-x64, on: windows-2025, built: windows-2025, file: mvub.dll}
     name: compare on ${{ matrix.on }}
     runs-on: ${{ matrix.on }}
@@ -145,11 +150,11 @@ jobs:
           path: parts
           merge-multiple: true
       - name: The results are the same on every system
-        run: for s in windows-x64 macos-arm64; do cmp parts/linux-x64.txt parts/$s.txt; done
+        run: for s in linux-arm64 windows-x64 macos-arm64; do cmp parts/linux-x64.txt parts/$s.txt; done
       - name: Pack
         run: |
           mkdir out
-          for s in linux-x64 windows-x64 macos-arm64; do
+          for s in linux-x64 linux-arm64 windows-x64 macos-arm64; do
             cp LICENSE README.md UPSTREAM-FINDINGS.md parts/$s/
             (cd parts/$s && zip -q "$GITHUB_WORKSPACE/out/mvub-${GITHUB_REF_NAME//\//-}-$s.zip" ./*)
             unzip -l "out/mvub-${GITHUB_REF_NAME//\//-}-$s.zip"

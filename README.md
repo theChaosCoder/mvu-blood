@@ -33,10 +33,11 @@ branch [`fast`](https://github.com/theChaosCoder/mvu-blood/tree/fast), whose sea
 | File | Needs |
 |---|---|
 | `linux-x64` | AVX2 and glibc 2.34 or newer, for example Debian 12 or Ubuntu 22.04 |
+| `linux-arm64` | a CPU with the dot product instructions, as a Raspberry Pi 5 has, but not a 4, and glibc 2.34 or newer |
 | `windows-x64` | AVX2, Windows 10 or 11, and the Visual C++ runtime, as VapourSynth does |
 | `macos-arm64` | macOS 15 |
 
-Releases whose number begins with 11 follow version 11 of the original.
+Releases whose number begins with 11 follow version 11 of the original and have no `linux-arm64`.
 
 macOS refuses to load what a browser has downloaded, until `xattr -d com.apple.quarantine mvub.dylib` allows it.
 
@@ -53,8 +54,7 @@ blood build mvutensils_blood --emit cdylib --opt 3 -o build/mvub.so
 - Windows: the name ends in `.dll`. Add `--lto thin`, or the search is slow. An older Clang makes it slow in any case.
 - Mac: the name ends in `.dylib`. For Intel Macs, which have no release, set `ARM_MAC` in `src/px.blood` to false and add
   `--target macos-x64`; this works on ARM Macs only.
-- Linux on ARM, which has no release either: set `ARM_LINUX` in `src/px.blood` to true. Without it the results are the same, but
-  the search takes longer. The CPU must have the dot product instructions, as a Raspberry Pi 5 does, but not a 4.
+- Linux on ARM: set `ARM_LINUX` in `src/px.blood` to true. Without it the results are the same, but the search takes longer.
 - Linux: on a system with glibc 2.36 or newer the plugin needs that, too, unless the variable `BLOOD_NO_RELR=1` is set.
 
 `.github/workflows/build.yml` does all of it, and makes a release of each tag.
@@ -102,7 +102,7 @@ Against the original, and in the real VapourSynth:
   property and error message. Some of the clips are changed by hand, as no filter would make them. It needs Python with VapourSynth, numpy
   and version 12 of the original. PyPI does not have that yet: `pip install git+https://github.com/myrsloik/mvutensils@09c4fb0`
   builds it, with Clang or GCC and FFTW. With `--digest DIR` it writes checksums of the port's results instead, which must be the
-  same on every system. Each release has passed both on all three.
+  same on every system. Each release has passed both on all of its systems.
 - `tests/leaks.py` runs the same cases with the port alone, and clips whose properties are missing or of another kind. Nothing may
   be left when VapourSynth frees the core, no frame that a filter was given may change, and several threads must get the same
   frames as one.

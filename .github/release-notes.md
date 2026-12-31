@@ -7,6 +7,7 @@ Speed of `Super` + `AnalyseMany` + `Degrain` with radius 2 against the original,
 | File | Needs |
 |---|---|
 | `linux-x64` | AVX2 and glibc 2.34 or newer, for example Debian 12 or Ubuntu 22.04 |
+| `linux-arm64` | a CPU with the dot product instructions, as a Raspberry Pi 5 has, but not a 4, and glibc 2.34 or newer |
 | `windows-x64` | AVX2, Windows 10 or 11, and the Visual C++ runtime, as VapourSynth does |
 | `macos-arm64` | macOS 15 |
 
@@ -19,4 +20,4 @@ clean = core.mvub.Degrain(clip, sup, vectors, thsad=300)
 
 The namespace is `mvub`, so the original can stay loaded. Names and arguments are the same. On a Mac, allow what the browser has downloaded first: `xattr -d com.apple.quarantine mvub.dylib`.
 
-Each file was held against the original on its own system, with about 41,000 cases, and all three files give the same results.
+Each file was held against the original on its own system, with about 41,000 cases, and all four files give the same results.
