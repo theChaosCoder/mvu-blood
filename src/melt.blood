@@ -196,16 +196,20 @@ pub fn room_for(nx: u64) -> u64 { ROWS + 64 + (TALL + 1) * 3 * REFS * row_size(n
 @inline(always) fn sixteen(x: i32) -> simd<i16, 16> { std.simd.i16x16.splat(std.num.clamp(x, -32768i32, 32767i32).to_i16()) }
 @inline(always) fn eight(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
 
-/// Copies row `j` of the fields to `at` and turns SADs into weights, 256ths of all times 32.
+/// Copies row `j` of the fields to `at` and turns SADs into weights, 256ths of all times 32. Tells whether all vectors were sound: no
+/// search finds one that leads further out than the planes go on, and here none does, whatever stands there.
 @overflow(wrap)
-fn prepare(s: Job, j: u64, at: u64) needs { std.Unsafe } {
+fn prepare(s: Job, j: u64, at: u64) -> bool needs { std.Unsafe } {
     let size = row_size(s.nx)
     let step = std.simd.i16x16.from_array([0, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240])
     let low = sixteen(-2 * s.pad - 16 * j.to_i32())
     let top = sixteen(2 * (8 * s.ny.to_i32() - 8 * j.to_i32() + s.pad - 8) - 1)
+    let wild = 0u32
     let b = 0u64
     while b < s.nx {
-        let left = sixteen(-2 * s.pad - 16 * b.to_i32()) - step
+        let here = (1u32 << std.num.min(s.nx - b, 16u64).to_u32()) - 1
+        // Near the right edge of the widest pictures the way to the left one may need more than 16 bits; no vector needs as much.
+        let left = sixteen(std.num.max(-2 * s.pad - 16 * b.to_i32(), -32528)) - step
         let right = sixteen(2 * (8 * s.nx.to_i32() - 8 * b.to_i32() + s.pad - 8) - 1) - step
         let g = [[eight(0.0); 2]; 8]
         let sum = [eight(s.own.share * 1.00001); 2]
@@ -213,11 +217,13 @@ fn prepare(s: Job, j: u64, at: u64) needs { std.Unsafe } {
             let f = s.refs[r & 7]
             let from = f.field + 2 * b
             let to = at + r * 3 * size + 2 * (RIM + b)
-            // No vector leads further out than the planes go on, whatever stands there.
-            let x = std.simd.i16x16.load(mvu.flip.load(from + j * f.pitch), 0)
-            let y = std.simd.i16x16.load(mvu.flip.load(from + (s.ny + j) * f.pitch), 0)
-            mvu.px.wr<[u8; 32]>(to, mvu.px.bytes(std.simd.i16x16.min(std.simd.i16x16.max(x, left), right)))
-            mvu.px.wr<[u8; 32]>(to + size, mvu.px.bytes(std.simd.i16x16.min(std.simd.i16x16.max(y, low), top)))
+            let x0 = std.simd.i16x16.load(mvu.flip.load(from + j * f.pitch), 0)
+            let y0 = std.simd.i16x16.load(mvu.flip.load(from + (s.ny + j) * f.pitch), 0)
+            let x = std.simd.i16x16.min(std.simd.i16x16.max(x0, left), right)
+            let y = std.simd.i16x16.min(std.simd.i16x16.max(y0, low), top)
+            wild = wild | (std.simd.boolx16.bitmask((x != x0) | (y != y0)) & here)
+            mvu.px.wr<[u8; 32]>(to, mvu.px.bytes(x))
+            mvu.px.wr<[u8; 32]>(to + size, mvu.px.bytes(y))
             let sads = mvu.px.rd<[u16; 16]>(from + (2 * s.ny + j) * f.pitch)
             let m2 = eight(f.most * f.most)
             for h in 0u64..2u64 {
@@ -247,6 +253,7 @@ fn prepare(s: Job, j: u64, at: u64) needs { std.Unsafe } {
         mvu.px.wr<u16>(row - 2, mvu.px.rd<u16>(row))
         mvu.px.fill<u16>(row + 2 * s.nx, 4, mvu.px.rd<u16>(row + 2 * s.nx - 2))
     }
+    wild == 0
 }
 
 @inline(always) fn signed(v: simd<u32, 8>) -> simd<i32, 8> {
@@ -597,9 +604,9 @@ fn chroma(room0: u64, u0: u64, x: u64, pitch0: u64, to_u0: u64, to_v0: u64, tp0:
     part(mvu.px.solid(to_u0) + 2 * tp, mvu.px.solid(to_v0) + 2 * tp, tp, a1, b1)
 }
 
-/// Makes the picture. All planes of all sources have the pitches of the frame itself.
+/// Makes the picture. All planes of all sources have the pitches of the frame itself. Tells whether all vectors were sound.
 @overflow(wrap)
-pub fn run(s: Job, room0: u64) needs { std.Unsafe, mvu.vs.Libc, X86 }
+pub fn run(s: Job, room0: u64) -> bool needs { std.Unsafe, mvu.vs.Libc, X86 }
     requires s.n <= REFS && s.nx > 0 && s.ny > 0
 {
     let room = (room0 + 63) & ~63u64
@@ -612,10 +619,11 @@ pub fn run(s: Job, room0: u64) needs { std.Unsafe, mvu.vs.Libc, X86 }
     for i in 0u64..8u64 { for k in 0u64..2u64 { mvu.px.wr<u64>(room + TINTS + 16 * i + 8 * k, tints[i][k]) } }
     let size = 3 * s.n * row_size(s.nx)
     let units = (s.nx + 2) / 2
+    let sound = true
     let first = 0u64
     while first <= s.ny && 8 * first < s.h {
         let end = std.num.min(first + TALL, s.ny + 1)
-        for j in first..std.num.min(end, s.ny) { prepare(s, j, room + ROWS + j % (TALL + 1) * size) }
+        for j in first..std.num.min(end, s.ny) { sound = prepare(s, j, room + ROWS + j % (TALL + 1) * size) && sound }
         let k = 0u64
         while k < units {
             for j in first..end {
@@ -633,6 +641,7 @@ pub fn run(s: Job, room0: u64) needs { std.Unsafe, mvu.vs.Libc, X86 }
         }
         first += TALL
     }
+    sound
 }
 /// `n` units of a row of cells from unit `k` on.
 @inline(always) @overflow(wrap)

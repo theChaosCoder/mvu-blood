@@ -285,6 +285,7 @@ fn quick(c: mvu.filter.Call<mvu.filter.Second>, s: Spec) -> mvu.vs.Frame needs {
     }
     job.own.share = s.share[0].to_f32()
     let dst = v.new_frame_sharing(s.vi, src, s.process)
+    errdefer v.free_frame(move dst)
     let room = mvu.vs.room(mvu.melt.room_for(job.nx))
     defer room.free()
     // Once for luma and once for chroma, or for all if their thresholds agree.
@@ -297,7 +298,7 @@ fn quick(c: mvu.filter.Call<mvu.filter.Second>, s: Spec) -> mvu.vs.Frame needs {
             job.to[i] = if mine { v.write_ptr(dst, p) } else { 0 }
             job.pitch[i] = v.stride(dst, p)
         }
-        if (job.to[0] | job.to[1] | job.to[2]) != 0 { mvu.melt.run(job, room.at()) }
+        if (job.to[0] | job.to[1] | job.to[2]) != 0 { mvu.filter.check(mvu.melt.run(job, room.at()), mvu.field.WILD)? }
     }
     dst
 }

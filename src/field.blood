@@ -313,6 +313,7 @@ fn Field.sound(f: Field) -> bool {
     sads >= 0 && far.0.to_i64() < room.0 * g.pel.to_i64() && far.1.to_i64() < room.1 * g.pel.to_i64()
 }
 
+pub const WILD: str = "Motion vector out of bounds; it would cause an out-of-bounds reference read"
 /// Refuses vectors no search can have produced, before anything is read through them.
 fn Field.validate(f: Field) fails { mvu.vs.Bad } {
     if f.sound() { return }
@@ -322,7 +323,7 @@ fn Field.validate(f: Field) fails { mvu.vs.Bad } {
         for bx in 0..l.nx {
             let v = f.at(bx, by)
             mvu.filter.check(v.sad >= 0, "Motion vector data contains a negative SAD value")?
-            mvu.filter.check(l.keeps(l.step_x().to_i64() * bx.to_i64(), l.step_y().to_i64() * by.to_i64(), v), "Motion vector out of bounds; it would cause an out-of-bounds reference read")?
+            mvu.filter.check(l.keeps(l.step_x().to_i64() * bx.to_i64(), l.step_y().to_i64() * by.to_i64(), v), WILD)?
         }
     }
 }
