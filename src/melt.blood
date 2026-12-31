@@ -277,9 +277,12 @@ fn Middle.join(mut m: Middle, v: [simd<u32, 8>; 2], w: [simd<u32, 8>; 2]) -> [si
     let same = v[0] == v[1]
     [left[0] + if_so(same, left[1]), if_so(!same, left[1])]
 }
-/// Lists the entries of eight units from column `k` of blocks on, between the rows of blocks at `above` and `below`.
+/// What is added to a weight, 256ths of its unit, before it is cut: a half goes down.
+const HALF: u32 = 0x00700070
+/// Lists the entries of eight units from column `k` of blocks on, between the rows of blocks at `above` and `below`. Weights are rounded
+/// by `half`. Tells, with a 1 for each, in which cells they add up to more than 128 then.
 @overflow(wrap)
-fn gather(s: Job, room0: u64, above0: u64, below0: u64, k: u64) needs { std.Unsafe } {
+fn gather(s: Job, room0: u64, above0: u64, below0: u64, k: u64, half: simd<u32, 8>) -> simd<u32, 8> needs { std.Unsafe } {
     let room = mvu.px.solid(room0)
     let above = mvu.px.solid(above0)
     let below = mvu.px.solid(below0)
@@ -323,7 +326,7 @@ fn gather(s: Job, room0: u64, above0: u64, below0: u64, k: u64) needs { std.Unsa
             let slot = r * SLOTS + i
             let to = room + 32 * slot
             let way = ways[i]
-            let x = ((loads[i] + each(0x00700070)) >> each(8)) & each(0x00FF00FF)
+            let x = ((loads[i] + half) >> each(8)) & each(0x00FF00FF)
             put(to + WEIGHT, x)
             sum = sum + x
             let here = if_so(x != zero, each(1u32 << (slot % 24).to_u32()))
@@ -365,6 +368,7 @@ fn gather(s: Job, room0: u64, above0: u64, below0: u64, k: u64) needs { std.Unsa
     put(room + WHOLE, own & each(0x00800080))
     put(room + LIFTY, (liftY >> each(2)) & each(0x00FF00FF))
     put(room + LIFTC, (liftC >> each(2)) & each(0x00FF00FF))
+    ((sum + each(0x007F007F)) >> each(8)) & each(0x00010001)
 }
 
 /// The entries of one of eight units, one bit each: all, those between columns and between rows, and whether the frame itself makes up
@@ -612,7 +616,11 @@ pub fn run(s: Job, room0: u64) needs { std.Unsafe, mvu.vs.Libc, X86 }
                 if 8 * j >= s.h { break }
                 let above = if j == 0 { 0u64 } else { j - 1 }
                 let below = std.num.min(j, s.ny - 1)
-                gather(s, room, room + ROWS + above % (TALL + 1) * size, room + ROWS + below % (TALL + 1) * size, 2 * k)
+                let (a, b) = (room + ROWS + above % (TALL + 1) * size, room + ROWS + below % (TALL + 1) * size)
+                let over = gather(s, room, a, b, 2 * k, each(HALF))
+                // The frame itself cannot have less than nothing, which many roundings up would leave it where its share is small. In those
+                // cells all go down.
+                if std.simd.boolx8.bitmask(over != each(0)) != 0 { let _ = gather(s, room, a, b, 2 * k, each(HALF) - over * each(HALF & 0xFFFF)) }
                 strip(s, room, j, k, std.num.min(units - k, 8u64))
             }
             k += 8
