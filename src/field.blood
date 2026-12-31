@@ -236,8 +236,12 @@ pub fn Layout.eight_bit_scale(l: Layout) -> f64 { ((1i32 << std.num.min(16i32, l
 pub fn planes(v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str, first: Layout) -> Option<(u64, u64)> needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let f = load(v, frame, prefix, false)?
     if f.state is .Invalid { return .None }
-    let there = v.props(frame).under("${prefix}Analysis").frame_at("Field", 0)
-    let .Some(p) = there else { return .None }
+    let keys = v.props(frame).under("${prefix}Analysis")
+    let there = keys.frame_at("Field", 0)
+    let .Some(p) = there else {
+        mvu.filter.check(keys.count("Vectors") <= 0, "a super clip made with fast needs vectors that Analyse found in such a one")?
+        return .None
+    }
     // The frame of the vector clip keeps its own reference.
     defer v.free_frame(move p)
     mvu.filter.check(f.layout.same(first), "a vector clip frame was made with different Analyse/Recalculate arguments than its first frame")?
