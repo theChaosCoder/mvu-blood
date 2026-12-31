@@ -283,8 +283,9 @@ fn Picture.sad<T: mvu.px.Px + std.Copy>(p: Picture, r: Picture, chroma: bool, x:
     sum + apart<T>(p.c + (y / 2).to_u64() * p.cp + x.to_u64() * z, p.cp, w, r.cp, (cx & 1) | ((cy & 1) << 1), 2 * z, 8, p.bits)
 }
 
-/// Blocks across and down for every one whose true SAD is taken.
-const EVERY: u64 = 10
+/// Of `n` blocks in a row or column the true SAD of every tenth is taken, or of more, so that there are twelve or all. In a small
+/// picture a few that lie badly would bend the line for all others.
+fn every(n: u64) -> u64 { std.num.clamp(n / 12, 1, 10) }
 /// Writes the vectors of `f` to `to` as three planes of `f.nx` x `f.ny` numbers of 16 bits, x, y and SAD, one below the other. The
 /// search measured the SADs on means of pixels. What they would be on the pixels themselves, chroma included, a line through some
 /// true ones tells.
@@ -295,9 +296,10 @@ pub fn Picture.settle(p: Picture, r: Picture, chroma: bool, f: mvu.flip.Plane, t
     let sy = 0.0f64
     let sxx = 0.0f64
     let sxy = 0.0f64
-    let j = std.num.min(EVERY / 2, f.ny - 1)
+    let (across, down) = (every(f.nx), every(f.ny))
+    let j = down / 2
     while j < f.ny {
-        let i = std.num.min(EVERY / 2, f.nx - 1)
+        let i = across / 2
         while i < f.nx {
             let at = j * f.pitch + 2 * i
             let a = mvu.px.rd<u16>(f.sad + at).to_f64()
@@ -309,9 +311,9 @@ pub fn Picture.settle(p: Picture, r: Picture, chroma: bool, f: mvu.flip.Plane, t
             sy += b
             sxx += a * a
             sxy += a * b
-            i += EVERY
+            i += across
         }
-        j += EVERY
+        j += down
     }
     let spread = n * sxx - sx * sx
     // Where all are the same there is no line, only a level.
