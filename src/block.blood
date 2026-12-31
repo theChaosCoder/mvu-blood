@@ -614,10 +614,10 @@ fn abreast<T: std.Copy, G: Sum + Four + std.Copy, M: Metric, W: std.Copy, N: std
 }
 /// The address one before `a`, visibly not negative: a read at any distance of at least 1 from it needs no check for null.
 @inline(always) @overflow(wrap)
-fn before(a: u64) -> u64 { (a - 1) & 0x7FFFFFFFFFFF }
+fn before(a: u64) -> u64 { mvu.px.solid(a) - 1 }
 /// A distance, plus the 1 that `before` took off, visibly at least 1.
 @inline(always) @overflow(wrap)
-fn onward(by: u64) -> u64 { (by & 0x7FFFFFFFFFFF) + 1 }
+fn onward(by: u64) -> u64 { mvu.px.solid(by + 1) }
 /// Adds to each of the first `N` sums the distances of `h` rows, those of `at` `by` bytes further on. All addresses come from
 /// `before`.
 @inline(always) @overflow(wrap)

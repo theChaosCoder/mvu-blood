@@ -53,6 +53,8 @@ blood build mvutensils_blood --emit cdylib --opt 3 -o build/mvub.so
 - Windows: the name ends in `.dll`. Add `--lto thin`, or the search is slow. An older Clang makes it slow in any case.
 - Mac: the name ends in `.dylib`. For Intel Macs, which have no release, set `ARM_MAC` in `src/px.blood` to false and add
   `--target macos-x64`; this works on ARM Macs only.
+- Linux on ARM, which has no release either: set `ARM_LINUX` in `src/px.blood` to true. Without it the results are the same, but
+  the search takes longer. The CPU must have the dot product instructions, as a Raspberry Pi 5 does, but not a 4.
 - Linux: on a system with glibc 2.36 or newer the plugin needs that, too, unless the variable `BLOOD_NO_RELR=1` is set.
 
 `.github/workflows/build.yml` does all of it, and makes a release of each tag.
@@ -246,7 +248,7 @@ synthetic picture; `--clip FILE.y4m` takes a real one.
 compares the results on any video, and the speed; it needs `pip install vapoursynth-bestsource`.
 
 Blood's `std.simd` has no `vpsadbw`, the instruction for sums of absolute differences. `block.blood` writes them in a form
-that LLVM 19 turns into it. Another version of LLVM may not, which would show only in the speed. For ARM Macs they are written
+that LLVM 19 turns into it. Another version of LLVM may not, which would show only in the speed. For ARM they are written
 with `udot`, and those of 16-bit samples with `uabd` and `uaddw`.
 
 Where blocks of 16 and more overlap by half, as in `blksize=16, overlap=8`, neighbours share half of their pixels, and mostly look

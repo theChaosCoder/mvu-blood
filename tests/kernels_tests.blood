@@ -55,6 +55,12 @@ fn plain_satd(z: u64, s: u64, r: u64, pitch: u64, w: u64, h: u64) -> f64 needs {
     if z == 4 { half } else { std.f64.floor(half) }
 }
 
+test "addresses stay as they are, however high a system puts them" {
+    for bit in 0u64..62u64 { assert mvu.px.solid(1u64 << bit) == 1u64 << bit }
+    // One of a crash: ARM Linux gives out all 48 bits.
+    assert mvu.px.solid(0xF044E0AAE081) == 0xF044E0AAE081
+}
+
 test "SAD is the sum of absolute differences" {
     provide { std.Unsafe } { provide { Pages } {
         agree("sad", false, { z, s, r, rp, w, h => match z {
