@@ -390,58 +390,28 @@ test "the fast search finds how far a picture has moved" {
     }
 }
 
-/// The sample half a pixel or none to the right of `x`, `y`, and as much below, first between rows and then between columns. Of
-/// samples with more than 11 bits, `cut` are left out.
-fn halfway(s: Spot, x: i32, y: i32, right: i32, below: i32, cut: i32, top: i32) -> i32 needs { std.Unsafe } {
-    if right + below == 0 { return s.see(x, y) >> cut }
-    let v = [0.0f64; 6]
-    for k in 0i32..6i32 { v[k.to_u64()] = (if right == 1 { halfway(s, x + k - 2, y, 0, below, cut, top) } else { s.see(x, y + k - 2) >> cut }).to_f64() }
-    weighed(SHARP[2], v, top.to_f64()).to_i32()
-}
-/// Twice the sum of absolute differences in every other row between the `size` x `size` samples at `x`, `y` and those that a vector in
-/// half samples leads to, as if they had 8 bits.
-fn half_sad(s: Spot, r: Spot, x: i32, y: i32, vx: i32, vy: i32, size: i32, bits: i32) -> f64 needs { std.Unsafe } {
-    let kept = std.num.min(bits, 11)
+/// The sum of absolute differences between `size` samples in each of `rows` from `x`, `y` on and those that a vector in half samples leads
+/// to, in 8 bits. Between samples it is the mean of the two to the sides, rounded up, or of the means of such two in both rows.
+fn rows_sad(s: Spot, r: Spot, x: i32, y: i32, vx: i32, vy: i32, size: i32, rows: [i32], cut: i32) -> i32 needs { std.Unsafe } {
     let sum = 0i32
-    for j in 0..size / 2 {
-        for i in 0..size { sum += distance_of(s.see(x + i, y + 2 * j) >> (bits - kept), halfway(r, x + i + (vx >> 1), y + 2 * j + (vy >> 1), vx & 1, vy & 1, bits - kept, (1i32 << kept) - 1)) }
-    }
-    (2 * sum).to_f64() / (1i32 << (kept - 8)).to_f64()
-}
-/// The SAD on the pixels themselves, of the first `planes` planes.
-fn true_sad(a: Shown, b: Shown, planes: u64, x: i32, y: i32, vx: i32, vy: i32) -> f64 needs { std.Unsafe } {
-    let sum = half_sad(a.planes[0], b.planes[0], x, y, vx, vy, 16, a.bits)
-    for p in 1..planes { sum += half_sad(a.planes[p], b.planes[p], x / 2, y / 2, vx >> 1, vy >> 1, 8, a.bits) }
-    sum
-}
-/// The straight line through true SADs, by the SADs that the search has, which comes nearest to all: how it rises, never down, and where
-/// it begins. They are those of every tenth block both ways, or of more where that would be fewer than twelve.
-fn line_of(a: Shown, b: Shown, planes: u64, f: mvu.flip.Plane) -> (f64, f64) needs { std.Unsafe } {
-    let known: Vec<(f64, f64)> = []
-    let (across, down) = (std.num.clamp(f.nx.to_i32() / 12, 1, 10), std.num.clamp(f.ny.to_i32() / 12, 1, 10))
-    for by in 0..f.ny.to_i32() {
-        for bx in 0..f.nx.to_i32() {
-            if by % down != down / 2 || bx % across != across / 2 { continue }
-            let (vx, vy, sad) = vector_of(f, bx, by)
-            known.push((sad.to_f64(), true_sad(a, b, planes, 8 * bx, 8 * by, vx, vy)))
+    for j in rows {
+        for i in 0..size {
+            let (tx, ty) = (x + i + (vx >> 1), y + j + (vy >> 1))
+            let v = [0i32; 2]
+            for k in 0i32..2i32 { v[k.to_u64()] = ((r.see(tx, ty + k * (vy & 1)) >> cut) + (r.see(tx + (vx & 1), ty + k * (vy & 1)) >> cut) + 1) >> 1 }
+            sum += distance_of(s.see(x + i, y + j) >> cut, (v[0] + v[1] + 1) >> 1)
         }
     }
-    let n = known.len().to_f64()
-    let (mx, my) = (0.0f64, 0.0f64)
-    for k in known {
-        mx += k.0 / n
-        my += k.1 / n
-    }
-    let (up, all) = (0.0f64, 0.0f64)
-    for k in known {
-        up += (k.0 - mx) * (k.1 - my)
-        all += (k.0 - mx) * (k.0 - mx)
-    }
-    let slope = if all > 0.01 { std.f64.max(up / all, 0.0) } else { 0.0 }
-    (slope, my - slope * mx)
+    sum
+}
+/// The SAD on the pixels themselves, of the first `planes` planes: of luma every other row counts twice, of chroma one of four four times.
+fn pixel_sad(a: Shown, b: Shown, planes: u64, x: i32, y: i32, vx: i32, vy: i32) -> i32 needs { std.Unsafe } {
+    let sum = rows_sad(a.eight, b.eight, x, y, vx, vy, 16, [0i32, 3, 4, 7, 8, 11, 12, 15][..], 0)
+    for p in 1..planes { sum += 2 * rows_sad(a.planes[p], b.planes[p], x / 2, y / 2, vx >> 1, vy >> 1, 8, [1i32, 6][..], a.bits - 8) }
+    std.num.min(sum * [519i32, 547, 570][((vx & 1) + (vy & 1)).to_u64()] >> 8, 65535)
 }
 
-test "Analyse stores the vectors of the fast search, with SADs on a line through true ones" {
+test "Analyse stores the vectors of the fast search, with SADs of the pixels themselves" {
     provide { std.Unsafe } { provide { Parts, mvu.flip.X86, mvu.melt.X86 } {
         verify.property(.{ name: "analyse", trials: 200 }) { mut t =>
             let d = Dice { state: t.uint_span(1, 1u64 << 60) }
@@ -460,15 +430,15 @@ test "Analyse stores the vectors of the fast search, with SADs on a line through
             let (a, b) = (shown(frame_of(s.clip("super"), from)), shown(frame_of(s.clip("super"), 1 - from)))
             let r = mvu.flip.Rules { lambda: (150 * lambda / 1000).to_i32(), lsad: (lsad / 2).to_i32(), pad: std.num.min(pad, 16).to_i32(), ..mvu.flip.Rules {} }
             let f = d.searched(d.levels(a.eight, grown(w), grown(h))[..], d.levels(b.eight, grown(w), grown(h))[..], r)
-            let line = line_of(a, b, if chroma { a.planes.len() } else { 1 }, f)
+            let planes = if chroma { a.planes.len() } else { 1u64 }
             let got = children(frame_of(s.clip("vectors"), from), "MVUtensilsAnalysisField")
             assert got.len() == 1 && got[0].w.to_u64() == f.nx && got[0].h.to_u64() == 3 * f.ny
             let (at, ny) = (got[0].spot(0, 0, 0, 1), f.ny.to_i32())
             for by in 0..ny {
                 for bx in 0..f.nx.to_i32() {
-                    let (vx, vy, sad) = vector_of(f, bx, by)
-                    let want = std.f64.min(std.f64.max(line.1 + line.0 * sad.to_f64(), 0.0), 65535.0)
-                    if at.see(bx, by) == (vx & 0xFFFF) && at.see(bx, ny + by) == (vy & 0xFFFF) && near(at.see(bx, 2 * ny + by).to_f64(), want, 1.0 + want * 1e-5) { continue }
+                    let (vx, vy, _) = vector_of(f, bx, by)
+                    let want = pixel_sad(a, b, planes, 8 * bx, 8 * by, vx, vy)
+                    if at.see(bx, by) == (vx & 0xFFFF) && at.see(bx, ny + by) == (vy & 0xFFFF) && at.see(bx, 2 * ny + by) == want { continue }
                     t.show("block", "$bx $by: ${at.see(bx, by)} ${at.see(bx, ny + by)} ${at.see(bx, 2 * ny + by)}, should be $vx $vy $want")
                     return false
                 }

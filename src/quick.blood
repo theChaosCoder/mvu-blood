@@ -223,123 +223,72 @@ pub fn load(v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str, g: mvu.pyramid.Geome
     Picture { frame, y: y + ENDS * yp + SIDE * z, yp, c: if c == 0 { 0 } else { c + ENDS / 2 * cp + SIDE * z }, cp, bits: g.bits, levels: ls, n }
 }
 
-@inline(always) fn all(x: i16) -> simd<i16, 16> { std.simd.i16x16.splat(x) }
-/// The most bits that `taps` can take.
-const FINE: i32 = 11
-/// 16 samples as numbers of 16 bits, without what they have beyond `FINE` bits.
-@inline(always)
-fn sixteen<T: mvu.px.Px + std.Copy>(p: u64, bits: i32) -> simd<i16, 16> needs { std.Unsafe } {
-    if std.mem.size_of<T>() == 1 { return std.simd.i16x16.widen_u8(std.simd.u8x16.from_array(mvu.px.rd<[u8; 16]>(p))) }
+/// Two rows of 16 samples in 8 bits, `step` bytes apart. What chroma of deeper clips has beyond that is cut off.
+@inline(always) @overflow(wrap)
+fn two<T: mvu.px.Px + std.Copy>(p: u64, step: u64, bits: i32) -> simd<u8, 32> needs { std.Unsafe } {
+    if std.mem.size_of<T>() == 1 { return mvu.melt.rows(p, step) }
     let o = [0u8; 32]
-    std.simd.u16x16.store(std.simd.u16x16.load(mvu.flip.load(p), 0) >> std.simd.u16x16.splat(std.num.max(bits - FINE, 0).to_u16()), mut o, 0)
-    std.simd.i16x16.load(o, 0)
+    for i in 0u64..2u64 {
+        let a = std.simd.u16x16.to_array(std.simd.u16x16.load(mvu.flip.load(p + i * step), 0) >> std.simd.u16x16.splat((bits - 8).to_u16()))
+        for k in 0u64..16u64 { o[16 * i + k] = (a[k] & 255).to_u8() }
+    }
+    std.simd.u8x32.load(o, 0)
 }
-/// Half a sample behind each of 16, out of six neighbours: the taps 1 -5 20 20 -5 1 of `Super`, over 32.
+/// The SAD of 16 samples in the rows 0 and `apart` of every four, `turns` times, spread over 8 lanes. Half pixels are plain means: `right` and `down`
+/// are the ways to the samples to take them with, 0 for whole ones.
 @inline(always) @overflow(wrap)
-fn taps(a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: simd<i16, 16>, e: simd<i16, 16>, f: simd<i16, 16>, top: simd<i16, 16>) -> simd<i16, 16> {
-    let near = c + d
-    let far = b + e
-    let v = (near + ((((near - far) << all(2)) - far + a + f + all(16)) >> all(4))) >> all(1)
-    std.simd.i16x16.min(std.simd.i16x16.max(v, all(0)), top)
-}
-@inline(always) @overflow(wrap)
-fn half<T: mvu.px.Px + std.Copy>(p: u64, by: u64, bits: i32, top: simd<i16, 16>) -> simd<i16, 16> needs { std.Unsafe } {
-    taps(sixteen<T>(p - 2 * by, bits), sixteen<T>(p - by, bits), sixteen<T>(p, bits), sixteen<T>(p + by, bits), sixteen<T>(p + 2 * by, bits), sixteen<T>(p + 3 * by, bits), top)
-}
-/// Twice the sum of absolute differences between 16 samples in every other one of `h` rows at `s` and those at `r`, half a step further
-/// as the two bits of `way` say: 1 to the next sample, `by` bytes on, 2 to the next row. In 8 bits.
-@overflow(wrap)
-fn apart<T: mvu.px.Px + std.Copy>(s0: u64, sp0: u64, r0: u64, rp0: u64, way: i32, by: u64, h: u64, bits: i32) -> f64 needs { std.Unsafe } {
+fn differ<T: mvu.px.Px + std.Copy>(s0: u64, sp0: u64, r0: u64, rp0: u64, right0: u64, down0: u64, apart: u64, turns: u64, bits: i32) -> simd<u32, 8> needs { std.Unsafe, mvu.flip.X86 } {
+    // All of it bounded, so that no address needs a check.
     let s = mvu.px.solid(s0)
     let sp = mvu.px.span(sp0)
     let r = mvu.px.solid(r0)
     let rp = mvu.px.span(rp0)
-    let more = std.num.min(bits, FINE) - 8
-    let top = all(((256i32 << more) - 1).to_i16())
-    let sum = all(0)
-    for i in 0..mvu.px.few(h / 2) {
-        let j = 2 * i
-        let p = r + j * rp
-        let b = match way {
-            0 => sixteen<T>(p, bits)
-            1 => half<T>(p, by, bits, top)
-            2 => half<T>(p, rp, bits, top)
-            _ => taps(half<T>(p - 2 * by, rp, bits, top), half<T>(p - by, rp, bits, top), half<T>(p, rp, bits, top), half<T>(p + by, rp, bits, top), half<T>(p + 2 * by, rp, bits, top), half<T>(p + 3 * by, rp, bits, top), top)
-        }
-        let d = sixteen<T>(s + j * sp, bits) - b
-        sum = sum + std.simd.i16x16.max(d, all(0) - d)
+    let right = right0 & 7
+    let down = mvu.px.span(down0)
+    let sum = std.simd.u32x8.splat(0)
+    for i in 0..turns {
+        let p = r + 4 * i * rp
+        let a = mvu.melt.mean(two<T>(p, apart * rp, bits), two<T>(p + right, apart * rp, bits))
+        let b = mvu.melt.mean(two<T>(p + down, apart * rp, bits), two<T>(p + down + right, apart * rp, bits))
+        sum = mvu.flip.differ(sum, std.simd.u8x32.to_array(two<T>(s + 4 * i * sp, apart * sp, bits)), std.simd.u8x32.to_array(mvu.melt.mean(a, b)))
     }
-    let o = std.simd.i16x16.to_array(sum)
-    let n = 0i32
-    for i in 0u64..16u64 { n += o[i].to_i32() }
-    (2 * n).to_f64() / (1i32 << more).to_f64()
+    sum
 }
-/// The SAD of the block at pixel `x`, `y` and the one in `r` that a vector leads to, with chroma where both have it.
-@overflow(wrap)
-fn Picture.sad<T: mvu.px.Px + std.Copy>(p: Picture, r: Picture, chroma: bool, x: i32, y: i32, vx: i32, vy: i32) -> f64 needs { std.Unsafe } {
-    let z = std.mem.size_of<T>()
-    let t = r.y + (y + (vy >> 1)).to_i64().to_u64() * r.yp + (x + (vx >> 1)).to_i64().to_u64() * z
-    let sum = apart<T>(p.y + y.to_u64() * p.yp + x.to_u64() * z, p.yp, t, r.yp, (vx & 1) | ((vy & 1) << 1), z, 16, p.bits)
-    if !chroma { return sum }
-    let cx = vx >> 1
-    let cy = vy >> 1
-    let w = r.c + (y / 2 + (cy >> 1)).to_i64().to_u64() * r.cp + (x + 2 * (cx >> 1)).to_i64().to_u64() * z
-    sum + apart<T>(p.c + (y / 2).to_u64() * p.cp + x.to_u64() * z, p.cp, w, r.cp, (cx & 1) | ((cy & 1) << 1), 2 * z, 8, p.bits)
-}
-
-/// Of `n` blocks in a row or column the true SAD of every tenth is taken, or of more, so that there are twelve or all. In a small
-/// picture a few that lie badly would bend the line for all others.
-fn every(n: u64) -> u64 { std.num.clamp(n / 12, 1, 10) }
+/// What a SAD of `Super`'s half pixels and all rows is to one of plain means and half the rows, 256ths, with none, one or both ways between
+/// pixels. The means have less noise than those half pixels and less detail, which makes up for part of it. Medians of 14 pairs of
+/// frames, seven clips with little and more noise; none of them was more than 3 % away.
+const SCALE: [u32; 3] = [519, 547, 570]
 /// Writes the vectors of `f` to `to` as three planes of `f.nx` x `f.ny` numbers of 16 bits, x, y and SAD, one below the other. The
-/// search measured the SADs on means of pixels. What they would be on the pixels themselves, chroma included, a line through some
-/// true ones tells.
+/// search measured the SADs on means of pixels. Here they are taken once more on the pixels themselves, in 8 bits: 8 of 16 rows of
+/// luma and 2 of 8 of chroma tell enough, as many even as odd ones, which are another moment in interlaced pictures.
 @overflow(wrap)
-pub fn Picture.settle(p: Picture, r: Picture, chroma: bool, f: mvu.flip.Plane, to: u64, pitch: u64) needs { mvu.vs.Sys } {
-    let n = 0.0f64
-    let sx = 0.0f64
-    let sy = 0.0f64
-    let sxx = 0.0f64
-    let sxy = 0.0f64
-    let (across, down) = (every(f.nx), every(f.ny))
-    let j = down / 2
-    while j < f.ny {
-        let i = across / 2
-        while i < f.nx {
-            let at = j * f.pitch + 2 * i
-            let a = mvu.px.rd<u16>(f.sad + at).to_f64()
-            let (px, py) = (8 * i.to_i32(), 8 * j.to_i32())
-            let (vx, vy) = (mvu.px.rd<i16>(f.x + at).to_i32(), mvu.px.rd<i16>(f.y + at).to_i32())
-            let b = if p.bits == 8 { p.sad<u8>(r, chroma, px, py, vx, vy) } else { p.sad<u16>(r, chroma, px, py, vx, vy) }
-            n += 1.0
-            sx += a
-            sy += b
-            sxx += a * a
-            sxy += a * b
-            i += across
-        }
-        j += down
-    }
-    let spread = n * sxx - sx * sx
-    // Where all are the same there is no line, only a level.
-    let slope = if spread > 0.5 { std.num.max((n * sxy - sx * sy) / spread, 0.0) } else { 0.0 }
-    let by = std.simd.f32x8.splat(slope.to_f32())
-    let base = std.simd.f32x8.splat(((sy - slope * sx) / n).to_f32())
+pub fn Picture.settle(p: Picture, r: Picture, chroma: bool, f: mvu.flip.Plane, to: u64, pitch: u64) needs { mvu.vs.Sys, mvu.flip.X86 } {
+    if p.bits == 8 { p.settle_as<u8>(r, chroma, f, to, pitch) } else { p.settle_as<u16>(r, chroma, f, to, pitch) }
+}
+@overflow(wrap)
+fn Picture.settle_as<T: mvu.px.Px + std.Copy>(p: Picture, r: Picture, chroma: bool, f: mvu.flip.Plane, to: u64, pitch: u64) needs { mvu.vs.Sys, mvu.flip.X86 } {
+    let z = std.mem.size_of<T>()
+    // Luma in 8 bits, whatever the clip has.
+    let l = p.levels[0]
+    let o = r.levels[0]
     for y in 0..f.ny {
         let _ = mvu.vs.Libc.memcpy(to + y * pitch, f.x + y * f.pitch, 2 * f.nx)
         let _ = mvu.vs.Libc.memcpy(to + (f.ny + y) * pitch, f.y + y * f.pitch, 2 * f.nx)
         let row = to + (2 * f.ny + y) * pitch
-        let from = mvu.px.solid(f.sad + y * f.pitch)
-        // Both go on for at least 8 numbers: the search has a rim, and rows of frames end at multiples of 64 bytes.
-        let x = 0u64
-        while x < f.nx {
-            let a = mvu.px.rd<[u16; 8]>(from + 2 * x)
-            let w = [0i32; 8]
-            for i in 0u64..8u64 { w[i] = a[i].to_i32() }
-            let e = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(std.simd.f32x8.min(std.simd.f32x8.max(std.simd.i32x8.to_f32(std.simd.i32x8.from_array(w)) * by + base, std.simd.f32x8.splat(0.0)), std.simd.f32x8.splat(65535.0))))
-            let o = [0u16; 8]
-            for i in 0u64..8u64 { o[i] = e[i].to_u16() }
-            mvu.px.wr<[u16; 8]>(row + 2 * x, o)
-            x += 8
+        for x in 0..f.nx {
+            let at = y * f.pitch + 2 * x
+            let vx = mvu.px.rd<i16>(f.x + at).to_i64()
+            let vy = mvu.px.rd<i16>(f.y + at).to_i64()
+            let from = o.from + (8 * y + (vy >> 1).to_u64()) * o.fp + 8 * x + (vx >> 1).to_u64()
+            let sum = differ<u8>(l.from + 8 * y * l.fp + 8 * x, l.fp, from, o.fp, (vx & 1).to_u64(), (vy & 1).to_u64() * o.fp, 3, 4, 8)
+            if chroma {
+                let from = r.c + (4 * y + 1 + (vy >> 2).to_u64()) * r.cp + (8 * x + 2 * (vx >> 2).to_u64()) * z
+                let c = differ<T>(p.c + (4 * y + 1) * p.cp + 8 * x * z, p.cp, from, r.cp, (vx & 2).to_u64() * z, (vy >> 1 & 1).to_u64() * r.cp, 5, 1, p.bits)
+                // A row stands for four, one of luma for two.
+                sum = sum + c + c
+            }
+            let scale = SCALE[((vx & 1) + (vy & 1)).to_u64() % 3]
+            mvu.px.wr<u16>(row + 2 * x, std.num.min(std.simd.u32x8.reduce_add(sum) * scale >> 8, 65535u32).to_u16())
         }
     }
 }

@@ -84,6 +84,23 @@ fn sad4(a: [u8; 32], b: [u8; 32]) -> simd<u64, 4> needs { X86 } {
     }
     std.simd.u64x4.load(o, 0)
 }
+/// Adds the absolute differences of 32 bytes to `sum`, whose 8 lanes make up the total.
+@inline(always) @overflow(wrap)
+pub fn differ(sum: simd<u32, 8>, a: [u8; 32], b: [u8; 32]) -> simd<u32, 8> needs { X86 } {
+    let o = [0u8; 32]
+    if !mvu.px.arm() {
+        std.simd.u64x4.store(sad4(a, b), mut o, 0)
+        return sum + std.simd.u32x8.load(o, 0)
+    }
+    let s = o
+    std.simd.u32x8.store(sum, mut s, 0)
+    for i in 0u64..2u64 {
+        let x = std.simd.u8x16.load(a, 16 * i)
+        let y = std.simd.u8x16.load(b, 16 * i)
+        std.simd.u32x4.store(std.simd.u8x16.udot(std.simd.u32x4.load(s, 16 * i), std.simd.u8x16.max(x, y) - std.simd.u8x16.min(x, y), std.simd.u8x16.splat(1)), mut o, 16 * i)
+    }
+    std.simd.u32x8.load(o, 0)
+}
 /// Two rows of 32 bytes, those of the even cells and those of the odd ones apart: eight bytes in a row belong to one cell.
 @inline(always)
 fn woven(p: u64, q: u64) -> ([u8; 32], [u8; 32]) needs { std.Unsafe } {
@@ -329,7 +346,7 @@ pub struct Rules {
     /// Groups of coarser vectors to follow.
     pub groups: i32 = 6
     /// A half pixel is taken if the lower cost beside the best is nearer to that than this many 256ths of the higher one,
-    pub bias: i32 = 100
+    pub bias: i32 = 75
     /// or by less than that many 256ths of the best cost.
     pub tie: i32 = 32
     /// Whole pixels to all sides on the coarsest level.
