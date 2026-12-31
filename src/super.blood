@@ -58,7 +58,7 @@ pub fn make(mut m: mvu.filter.Making) -> (Spec, mvu.vs.Info) needs { mvu.vs.Sys 
     )?
     let grid = m.grid(mvu.pyramid.Grid { bx: 8, by: 8 }, f, false)?
     let s = Spec { clip, pelclip: .None, hpad: pad.0, vpad: pad.1, pel, levels: 1, sharp, rfilter, grid, quick: a.flag("fast", false) }
-    mvu.filter.check(!s.quick || mvu.quick.suits(f, grid, pel), mvu.quick.LIMITS)?
+    mvu.filter.check(!s.quick || mvu.quick.suits(vi, grid, pel), mvu.quick.LIMITS)?
     mvu.filter.check(!s.quick || a.count("pelclip") <= 0, "fast makes half pixels by itself and has no use for pelclip")?
     if !a.flag("onelevel", false) && !s.quick { s.levels = max_levels(vi.width, vi.height, xr, yr, s) }
 

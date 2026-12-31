@@ -69,7 +69,7 @@ pub fn make(mut m: mvu.filter.Making, delta: Option<i32>) -> (Spec, mvu.vs.Info)
     layout.geo.levels = levels_of(layout, a.int("levels", 0), sup.geo.levels)?
     let quick: Option<mvu.flip.Rules> = .None
     if sup.quick {
-        mvu.filter.check(mvu.quick.suits(vi.format, grid, sup.geo.pel), mvu.quick.LIMITS)?
+        mvu.filter.check(mvu.quick.suits(vi, grid, sup.geo.pel), mvu.quick.LIMITS)?
         mvu.filter.check(!satd, "a super clip made with fast has no satd")?
         let d = mvu.flip.Rules {}
         // The defaults of the arguments stand for those of the rules.

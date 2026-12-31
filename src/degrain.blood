@@ -102,7 +102,7 @@ pub fn make(mut m: mvu.filter.Making) -> (Spec, mvu.vs.Info) needs { mvu.vs.Sys 
     let limit = changes(m, vi.format)?
 
     if sup.quick {
-        mvu.filter.check(mvu.quick.suits(vi.format, l.grid, geo.pel), mvu.quick.LIMITS)?
+        mvu.filter.check(mvu.quick.suits(vi, l.grid, geo.pel), mvu.quick.LIMITS)?
         mvu.filter.check(2 * radius <= mvu.melt.REFS.to_i32(), "a super clip made with fast allows a radius of 4 at most")?
         for p in 0u64..3u64 { mvu.filter.check(!std.f32.is_finite(limit[p]), "a super clip made with fast has no limit")? }
     }

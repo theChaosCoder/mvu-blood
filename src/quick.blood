@@ -12,11 +12,14 @@ pub const REACH: i32 = 16
 /// Levels at most.
 pub const MOST: u64 = 8
 
+/// Pixels across or down at most. From one end of such a picture to the other it is as many half pixels as 16 bits can tell apart.
+const LONGEST: i32 = 16384
 /// Whether a clip and its blocks can go this way.
-pub fn suits(f: mvu.vs.Format, g: mvu.pyramid.Grid, pel: i32) -> bool {
-    f.sample == 0 && f.bits <= 16 && (f.planes == 1 || (f.ssw == 1 && f.ssh == 1)) && pel == 2 && g == mvu.pyramid.Grid { bx: 16, by: 16, ox: 8, oy: 8 }
+pub fn suits(vi: mvu.vs.Info, g: mvu.pyramid.Grid, pel: i32) -> bool {
+    let f = vi.format
+    f.sample == 0 && f.bits <= 16 && (f.planes == 1 || (f.ssw == 1 && f.ssh == 1)) && pel == 2 && g == mvu.pyramid.Grid { bx: 16, by: 16, ox: 8, oy: 8 } && std.num.max(vi.width, vi.height) <= LONGEST
 }
-pub const LIMITS: str = "fast needs a clip of 8 to 16 bits, GRAY or YUV420, pel=2, blksize=16 and overlap=8"
+pub const LIMITS: str = "fast needs a clip of 8 to 16 bits, GRAY or YUV420, up to 16384 pixels wide and high, pel=2, blksize=16 and overlap=8"
 
 /// How many levels to search. The coarsest still has a few blocks each way.
 fn levels(g: mvu.pyramid.Geometry) -> u64 {
