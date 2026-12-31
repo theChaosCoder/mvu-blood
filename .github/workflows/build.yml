@@ -79,6 +79,7 @@ jobs:
             Linux)
               if [ "$RUNNER_ARCH" = ARM64 ]; then
                 sed -i 's/^const ARM_LINUX: bool = false$/const ARM_LINUX: bool = true/' src/px.blood
+                sed -i 's/target_os() == 0u8/target_os() == 255u8/' src/x86.blood
                 plugin linux-arm64 mvub.so udot
               else plugin linux-x64 mvub.so vpsadbw; fi
               objdump -p build/linux-*/mvub.so | grep -o "GLIBC_.*" | sort -Vu | tee ../needs

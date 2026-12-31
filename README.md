@@ -13,7 +13,7 @@ are not part of it.
 
 The filters live in the namespace `mvub`, so both plugins can be loaded together. Names, arguments and frame properties are the
 original's, and its [readme](https://github.com/myrsloik/mvutensils) describes them. Super and vector clips of one plugin
-work in the other.
+work in the other, except those made with `fast=1`.
 
 ```py
 import vapoursynth as vs
@@ -56,7 +56,8 @@ blood build mvutensils_blood --emit cdylib --opt 3 -o build/mvub.so
 - Windows: the name ends in `.dll`. Add `--lto thin`, or the search is slow. An older Clang makes it slow in any case.
 - Mac: the name ends in `.dylib`. For Intel Macs, which have no release, set `ARM_MAC` in `src/px.blood` to false and add
   `--target macos-x64`; this works on ARM Macs only.
-- Linux on ARM: set `ARM_LINUX` in `src/px.blood` to true. Without it the results are the same, but the search takes longer.
+- Linux on ARM: set `ARM_LINUX` in `src/px.blood` to true and change `0u8` to `255u8` in `src/x86.blood`. Without the second the build
+  ends with an error of LLVM.
 - Linux: on a system with glibc 2.36 or newer the plugin needs that, too, unless the variable `BLOOD_NO_RELR=1` is set.
 
 `.github/workflows/build.yml` does all of it, and makes a release of each tag.
@@ -106,8 +107,13 @@ Vectors, SADs and pictures are others. The pictures are about as close to clean 
 changes.
 
 It takes GRAY and YUV420 of 8 to 16 bits and up to 16384 pixels either way, with `pel=2`, `blksize=16` and `overlap=8`, and a radius
-of 4 at most. Everything else ends with an error that says so. The other filters refuse such a super clip, but its vectors work
-everywhere.
+of 4 at most. Everything else ends with an error that says so. `Degrain` takes only vectors that were found in such a super clip with it,
+not those of `Recalculate`.
+
+The other filters of the port refuse such a super clip but take the vectors, together with a usual super clip of the same `pad`. **Do not
+give these vectors to the original's filters.** They do not know how they are stored, take every frame for a scene change and return the
+source without an error, and `DepanAnalyse` finds no motion. Scripts that read `MVUtensilsAnalysisVectors` or `MVUtensilsAnalysisSAD`
+find neither.
 
 Speed of the three filters together, six clips of 1080p in 8 bits, radius 2. Each figure is the mean of the clips, in frames per second:
 
@@ -118,7 +124,9 @@ Speed of the three filters together, six clips of 1080p in 8 bits, radius 2. Eac
 | Apple M4 | 1 | 19 | 35 | 109 | 4.9 to 6.8 times | 2.8 to 3.6 times |
 | Apple M4 | 10 | 96 | 179 | 535 | 4.8 to 6.3 times | 2.7 to 3.4 times |
 
-10 and 16 bits take about 30 % more time than 8 on the M4, and a super clip has 5 MB a frame instead of 14, or 11 instead of 28 in 16 bits.
+The EPYC is a shared server, whose figures vary by some 15 %. On Windows, where the fast way has to do without three instructions, it was
+not measured. 10 and 16 bits take about a quarter more time than 8 on the M4, and a super clip has 5 MB a frame instead of 14, or 11
+instead of 28 in 16 bits.
 
 Closeness to the clean picture, PSNR of luma in dB. Noise with a deviation of 3 was added to the clips, and each side had the `thsad` that
 suits it best, out of nine from 200 to 680:
@@ -132,9 +140,10 @@ suits it best, out of nine from 200 to 680:
 | `blue_sky` | 43.17 | 43.86 | +0.69 |
 | `pedestrian_area` | 41.89 | 42.60 | +0.71 |
 
-At the same `thsad`, PSNR was no lower at any of the nine on these clips, nor SSIM at the four that were tried. Chroma gains more than
-luma. On another clip, houses full of fine regular lines with more noise and radius 3, luma was between 0.26 dB worse and 0.26 dB
-better, depending on `thsad`. Repeating patterns are the hard case, because the search does not see the finest detail.
+At the same `thsad`, PSNR was no lower at any of the nine on these clips, nor SSIM at the four that were tried. With the best `thsad` for
+each, chroma gains more than luma. On another clip, buildings full of fine regular lines, luma was up to 0.6 dB worse or 0.3 dB better at
+the same `thsad`, depending on it, and about equal (-0.04 to +0.25 dB) where each side had the one that suits it best. Repeating
+patterns are the hard case, because the search does not see the finest detail.
 
 What is different:
 
@@ -146,15 +155,18 @@ What is different:
   chroma, and brought to the scale of the others.
 - `Super` stores whole pixels only, U and V in turn, and small pictures of plain means.
 - `Degrain` goes by cells of 8x8 pixels, in which four blocks lie on each other. Each cell is the plain mean of what they predict,
-  without a window. Where they have the same vector, which is most often the case, the pixels are read once. Half pixels are made on
-  the way.
+  without a window. Blocks with the same vector are taken together, so that their pixels are read once: at least two in more than half
+  of the cells, all four in about a tenth. Half pixels are made on the way.
 
-In flat areas, black bars for instance, all vectors are as good, and the fast way often takes one of a neighbour. `Degrain` gives the same
-picture with each, but `VectorLengthMask` shows them.
+In flat areas, black bars for instance, most vectors are as good as any other, and the fast way often takes one of a neighbour.
+`VectorLengthMask` shows them. `Degrain` gives the same picture with each, except where such a block touches the picture, as in bars
+whose height is a multiple of 8: up to five rows at the edge of the bar can change by a few steps, in single pixels by up to 27 of 255.
+The original does that, too, in fewer pixels.
 
 Some arguments have nothing to act on there:
 
-- `Super`: `onelevel`, `sharp` and `rfilter` do nothing, and a `pad` above 16 changes nothing.
+- `Super`: `onelevel`, `sharp` and `rfilter` do nothing, and `pelclip` is refused. A `pad` above 16 changes nothing, and of two
+  different ones below that the smaller counts both ways.
 - `Analyse` and `AnalyseMany`: `search`, `searchparam`, `pelsearch`, `plevel`, `globalmv`, `pnew`, `pzero`, `pglobal`, `badsad`,
   `badrange`, `meander` and `trymany` do nothing, and `chroma` only decides whether the SADs count it. `levels` may be 0 or 1, `satd=1` is
   refused. `mvlambda` and `lsad` count up to 20000 and 16000.

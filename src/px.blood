@@ -1,7 +1,8 @@
 /// Pixels, raw rows and the elementwise kernels every filter is built from.
 namespace mvu.px
 
-/// Whether builds for macOS and for Linux are for ARM, which Blood has no constant for. Change them for Intel Macs and ARM Linux.
+/// Whether builds for macOS and for Linux are for ARM, which Blood has no constant for. Change them for Intel Macs and ARM Linux; the
+/// latter needs a change in `mvu.x86`, too.
 const ARM_MAC: bool = true
 const ARM_LINUX: bool = false
 /// Whether this is a build for ARM, where some sums are faster in another form. 0 is Linux, 1 macOS.

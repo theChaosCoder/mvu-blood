@@ -143,7 +143,7 @@ test "the planes of a fast super clip are what plain formulas make of the pictur
 }
 
 test "the SADs of a tile are sums over plain means of 2 x 2 pixels, whichever way those are laid" {
-    provide { std.Unsafe, mvu.vs.Libc, Pages, mvu.flip.X86, mvu.melt.X86 } {
+    provide { std.Unsafe, mvu.vs.Libc, Pages, mvu.x86.X86 } {
         verify.property(.{ name: "tile", trials: 2000 }) { mut t =>
             let d = Dice { state: t.uint_span(1, 1u64 << 60) }
             defer d.release()
@@ -242,12 +242,12 @@ fn vector_of(f: mvu.flip.Plane, bx: i32, by: i32) -> (i32, i32, i32) needs { std
     (mvu.px.rd<i16>(f.x + at).to_i32(), mvu.px.rd<i16>(f.y + at).to_i32(), mvu.px.rd<u16>(f.sad + at).to_i32())
 }
 /// The search in a room between fences.
-fn Dice.searched(mut d: Dice, a: [mvu.flip.Level], b: [mvu.flip.Level], r: mvu.flip.Rules) -> mvu.flip.Plane needs { std.Unsafe, mvu.vs.Libc, Pages, mvu.flip.X86, mvu.melt.X86 } {
+fn Dice.searched(mut d: Dice, a: [mvu.flip.Level], b: [mvu.flip.Level], r: mvu.flip.Rules) -> mvu.flip.Plane needs { std.Unsafe, mvu.vs.Libc, Pages, mvu.x86.X86 } {
     mvu.flip.run(a, b, r, d.room(mvu.flip.room_for(((a[0].w - 8) / 8).to_u64(), ((a[0].h - 8) / 8).to_u64())))
 }
 
 /// Searches pictures of `nx` x `ny` blocks for vectors of up to `far` pixels, and looks for the best of all of them one by one.
-fn best_of_all(mut t: std.Tape, mut d: Dice, nx: i32, ny: i32, far: i32) -> bool needs { std.Unsafe, mvu.vs.Libc, Pages, mvu.flip.X86, mvu.melt.X86 } {
+fn best_of_all(mut t: std.Tape, mut d: Dice, nx: i32, ny: i32, far: i32) -> bool needs { std.Unsafe, mvu.vs.Libc, Pages, mvu.x86.X86 } {
     let (w, h) = (8 * nx + 8, 8 * ny + 8)
     let how = t.pick(8)
     let a = d.levels(d.painted(w, h, (0, 0), how), w, h)
@@ -289,7 +289,7 @@ fn best_of_all(mut t: std.Tape, mut d: Dice, nx: i32, ny: i32, far: i32) -> bool
 const LONG: u64 = 2047
 
 test "on one level the fast search finds the best of all vectors, and leans to where the costs beside it fall" {
-    provide { std.Unsafe, mvu.vs.Libc, Pages, mvu.flip.X86, mvu.melt.X86 } {
+    provide { std.Unsafe, mvu.vs.Libc, Pages, mvu.x86.X86 } {
         verify.property(.{ name: "level", trials: 250 }) { mut t =>
             let d = Dice { state: t.uint_span(1, 1u64 << 60) }
             defer d.release()
@@ -326,7 +326,7 @@ fn plain_cost(sad: i32, x: i32, y: i32, to: (i32, i32, i32)) -> i32 {
 fn whole_ones(v: i32) -> [i32; 2] { [v - (v & 1), v + (v & 1)] }
 
 test "a fast search over several levels gives true SADs, never costs more than no motion, and stays near the picture" {
-    provide { std.Unsafe, mvu.vs.Libc, Pages, mvu.flip.X86, mvu.melt.X86 } {
+    provide { std.Unsafe, mvu.vs.Libc, Pages, mvu.x86.X86 } {
         verify.property(.{ name: "levels", trials: 150 }) { mut t =>
             let d = Dice { state: t.uint_span(1, 1u64 << 60) }
             defer d.release()
@@ -361,7 +361,7 @@ test "a fast search over several levels gives true SADs, never costs more than n
 }
 
 test "the fast search finds how far a picture has moved" {
-    provide { std.Unsafe, mvu.vs.Libc, Pages, mvu.flip.X86, mvu.melt.X86 } {
+    provide { std.Unsafe, mvu.vs.Libc, Pages, mvu.x86.X86 } {
         verify.property(.{ name: "moved", trials: 100 }) { mut t =>
             let d = Dice { state: t.uint_span(1, 1u64 << 60) }
             defer d.release()
@@ -412,7 +412,7 @@ fn pixel_sad(a: Shown, b: Shown, planes: u64, x: i32, y: i32, vx: i32, vy: i32) 
 }
 
 test "Analyse stores the vectors of the fast search, with SADs of the pixels themselves" {
-    provide { std.Unsafe } { provide { Parts, mvu.flip.X86, mvu.melt.X86 } {
+    provide { std.Unsafe } { provide { Parts, mvu.x86.X86 } {
         verify.property(.{ name: "analyse", trials: 200 }) { mut t =>
             let d = Dice { state: t.uint_span(1, 1u64 << 60) }
             defer d.release()
@@ -641,7 +641,7 @@ fn any_mix(mut t: std.Tape, mut d: Dice, nx: u64, ny: u64, harsh: bool) -> mvu.m
 }
 
 /// Mixes, and looks at every pixel.
-fn mixed_right(mut t: std.Tape, mut d: Dice, s: mvu.melt.Job) -> bool needs { std.Unsafe, mvu.vs.Libc, Pages, mvu.melt.X86 } {
+fn mixed_right(mut t: std.Tape, mut d: Dice, s: mvu.melt.Job) -> bool needs { std.Unsafe, mvu.vs.Libc, Pages, mvu.x86.X86 } {
     mvu.melt.run(s, d.room(mvu.melt.room_for(s.nx)))
     for cy in 0..(s.h + 7) / 8 {
         for cx in 0..(s.w + 7) / 8 {
@@ -666,7 +666,7 @@ fn mixed_right(mut t: std.Tape, mut d: Dice, s: mvu.melt.Job) -> bool needs { st
 }
 
 test "the fast way mixes every pixel as a plain formula does, in all depths" {
-    provide { std.Unsafe, mvu.vs.Libc, Pages, mvu.melt.X86 } {
+    provide { std.Unsafe, mvu.vs.Libc, Pages, mvu.x86.X86 } {
         verify.property(.{ name: "melt", trials: 1500 }) { mut t =>
             let d = Dice { state: t.uint_span(1, 1u64 << 60) }
             defer d.release()

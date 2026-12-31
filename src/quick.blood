@@ -250,7 +250,7 @@ fn two<T: mvu.px.Px + std.Copy>(p: u64, step: u64, bits: i32) -> simd<u8, 32> ne
 /// The SAD of 16 samples in the rows 0 and `apart` of every four, `turns` times, spread over 8 lanes. Half pixels are plain means: `right`
 /// and `down` are the ways to the samples to take them with, 0 for whole ones.
 @inline(always) @overflow(wrap)
-fn differ<T: mvu.px.Px + std.Copy>(s0: u64, sp0: u64, r0: u64, rp0: u64, right0: u64, down0: u64, apart: u64, turns: u64, bits: i32) -> simd<u32, 8> needs { std.Unsafe, mvu.flip.X86 } {
+fn differ<T: mvu.px.Px + std.Copy>(s0: u64, sp0: u64, r0: u64, rp0: u64, right0: u64, down0: u64, apart: u64, turns: u64, bits: i32) -> simd<u32, 8> needs { std.Unsafe, mvu.x86.X86 } {
     // All of it bounded, so that no address needs a check.
     let sp = mvu.px.span(sp0)
     let rp = mvu.px.span(rp0)
@@ -278,11 +278,11 @@ const SCALE: [u32; 3] = [519, 547, 570]
 /// search measured the SADs on means of pixels. Here they are taken once more on the pixels themselves, in 8 bits: 8 of 16 rows of
 /// luma and 2 of 8 of chroma tell enough, as many even as odd ones, which are another moment in interlaced pictures.
 @overflow(wrap)
-pub fn Picture.settle(p: Picture, r: Picture, chroma: bool, f: mvu.flip.Plane, to: u64, pitch: u64) needs { mvu.vs.Sys, mvu.flip.X86 } {
+pub fn Picture.settle(p: Picture, r: Picture, chroma: bool, f: mvu.flip.Plane, to: u64, pitch: u64) needs { mvu.vs.Sys, mvu.x86.X86 } {
     if p.bits == 8 { p.settle_as<u8>(r, chroma, f, to, pitch) } else { p.settle_as<u16>(r, chroma, f, to, pitch) }
 }
 @overflow(wrap)
-fn Picture.settle_as<T: mvu.px.Px + std.Copy>(p: Picture, r: Picture, chroma: bool, f: mvu.flip.Plane, to: u64, pitch: u64) needs { mvu.vs.Sys, mvu.flip.X86 } {
+fn Picture.settle_as<T: mvu.px.Px + std.Copy>(p: Picture, r: Picture, chroma: bool, f: mvu.flip.Plane, to: u64, pitch: u64) needs { mvu.vs.Sys, mvu.x86.X86 } {
     let z = std.mem.size_of<T>()
     // Luma in 8 bits, whatever the clip has.
     let l = p.levels[0]

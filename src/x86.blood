@@ -1,0 +1,46 @@
+/// Three instructions of x86 by the names that LLVM has for them, for the fast way and only where `mvu.px.named` holds.
+///
+/// Builds for ARM Linux must not have these names in them at all, and the compiler leaves a branch out only if a plain number is asked
+/// for the system. So there `0u8` has to be `255u8` in this file.
+namespace mvu.x86
+
+@repr(transparent) @derive(Copy) pub struct Bytes { pub v: simd<u8, 16> }
+@repr(transparent) @derive(Copy) struct Words { v: simd<i16, 8> }
+@repr(transparent) @derive(Copy) struct Sums { v: simd<u64, 2> }
+/// LLVM makes one instruction of 32 bytes of two next to each other.
+pub extern service X86 {
+    @target(os: "linux") fn psad(a: Bytes, b: Bytes) -> Sums = "llvm.x86.sse2.psad.bw";
+    @target(os: "linux") fn madd(a: Bytes, b: Bytes) -> Words = "llvm.x86.ssse3.pmadd.ub.sw.128";
+    @target(os: "linux") fn pack(a: Words, b: Words) -> Bytes = "llvm.x86.sse2.packuswb.128";
+}
+
+/// Four sums of 8 absolute differences: `vpsadbw`.
+@inline(always)
+pub fn sums(a: [u8; 32], b: [u8; 32]) -> [u8; 32] needs { X86 } {
+    let o = [0u8; 32]
+    if std.os.target_os() == 0u8 {
+        std.simd.u64x2.store(X86.psad(Bytes { v: std.simd.u8x16.load(a, 0) }, Bytes { v: std.simd.u8x16.load(b, 0) }).v, mut o, 0)
+        std.simd.u64x2.store(X86.psad(Bytes { v: std.simd.u8x16.load(a, 16) }, Bytes { v: std.simd.u8x16.load(b, 16) }).v, mut o, 16)
+    }
+    o
+}
+/// 32 bytes of `a` times those of `w`, which have a sign, added in pairs: `vpmaddubsw`.
+@inline(always)
+pub fn products(a: [u8; 32], w: Bytes) -> [u8; 32] needs { X86 } {
+    let o = [0u8; 32]
+    if std.os.target_os() == 0u8 {
+        std.simd.i16x8.store(X86.madd(Bytes { v: std.simd.u8x16.load(a, 0) }, w).v, mut o, 0)
+        std.simd.i16x8.store(X86.madd(Bytes { v: std.simd.u8x16.load(a, 16) }, w).v, mut o, 16)
+    }
+    o
+}
+/// Numbers of 16 bits with a sign cut to bytes, 8 of `a` and 8 of `b` in turn: `vpackuswb`.
+@inline(always)
+pub fn packed(a: [u8; 32], b: [u8; 32]) -> [u8; 32] needs { X86 } {
+    let o = [0u8; 32]
+    if std.os.target_os() == 0u8 {
+        std.simd.u8x16.store(X86.pack(Words { v: std.simd.i16x8.load(a, 0) }, Words { v: std.simd.i16x8.load(b, 0) }).v, mut o, 0)
+        std.simd.u8x16.store(X86.pack(Words { v: std.simd.i16x8.load(a, 16) }, Words { v: std.simd.i16x8.load(b, 16) }).v, mut o, 16)
+    }
+    o
+}

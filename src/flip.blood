@@ -17,11 +17,6 @@ pub const PAD: u64 = 40
 /// No tile looks at more vectors than this.
 const MOST: u64 = 255
 
-/// `vpsadbw` by the name that LLVM has for it, see `mvu.px.named`. LLVM makes one instruction of 32 bytes of two next to each other.
-@repr(transparent) @derive(Copy) struct Bytes { v: simd<u8, 16> }
-@repr(transparent) @derive(Copy) struct Sums { v: simd<u64, 2> }
-pub extern service X86 { @target(os: "linux") fn psad(a: Bytes, b: Bytes) -> Sums = "llvm.x86.sse2.psad.bw"; }
-
 /// 32 lanes: eight columns of four blocks each, columns 0 2 4 6 and then 1 3 5 7.
 @derive(Copy) struct Grid { a: simd<u16, 16>, b: simd<u16, 16> }
 
@@ -64,7 +59,7 @@ pub extern service X86 { @target(os: "linux") fn psad(a: Bytes, b: Bytes) -> Sum
 
 /// Four sums of 8 absolute differences: `_mm256_sad_epu8`.
 @inline(always)
-fn sad4(a: [u8; 32], b: [u8; 32]) -> simd<u64, 4> needs { X86 } {
+fn sad4(a: [u8; 32], b: [u8; 32]) -> simd<u64, 4> needs { mvu.x86.X86 } {
     if !mvu.px.named() {
         let p = std.simd.u8x32.load(a, 0)
         let q = std.simd.u8x32.load(b, 0)
@@ -76,17 +71,11 @@ fn sad4(a: [u8; 32], b: [u8; 32]) -> simd<u64, 4> needs { X86 } {
         let e = std.simd.u64x4.load(o, 0)
         return (e + (e >> std.simd.u64x4.splat(32))) & std.simd.u64x4.splat(65535)
     }
-    let o = [0u8; 32]
-    // The compiler wants to see the system itself asked right here.
-    if std.os.target_os() == 0u8 {
-        std.simd.u64x2.store(X86.psad(Bytes { v: std.simd.u8x16.load(a, 0) }, Bytes { v: std.simd.u8x16.load(b, 0) }).v, mut o, 0)
-        std.simd.u64x2.store(X86.psad(Bytes { v: std.simd.u8x16.load(a, 16) }, Bytes { v: std.simd.u8x16.load(b, 16) }).v, mut o, 16)
-    }
-    std.simd.u64x4.load(o, 0)
+    std.simd.u64x4.load(mvu.x86.sums(a, b), 0)
 }
 /// Adds the absolute differences of 32 bytes to `sum`, whose 8 lanes make up the total.
 @inline(always) @overflow(wrap)
-pub fn differ(sum: simd<u32, 8>, a: [u8; 32], b: [u8; 32]) -> simd<u32, 8> needs { X86 } {
+pub fn differ(sum: simd<u32, 8>, a: [u8; 32], b: [u8; 32]) -> simd<u32, 8> needs { mvu.x86.X86 } {
     let o = [0u8; 32]
     if !mvu.px.arm() {
         std.simd.u64x4.store(sad4(a, b), mut o, 0)
@@ -117,14 +106,14 @@ fn woven(p: u64, q: u64) -> ([u8; 32], [u8; 32]) needs { std.Unsafe } {
 }
 /// 16 sums of two pixels side by side.
 @inline(always) @overflow(wrap)
-fn beside(p: u64) -> simd<u16, 16> needs { std.Unsafe, mvu.melt.X86 } {
+fn beside(p: u64) -> simd<u16, 16> needs { std.Unsafe, mvu.x86.X86 } {
     if mvu.px.named() { return std.simd.u16x16.load(mvu.melt.doubled(load(p)), 0) }
     let v = std.simd.u16x16.load(load(p), 0)
     (v & all(255)) + (v >> all(8))
 }
 /// Rows `a` and `b` of 32 bytes each, given as numbers of 16 bits, in the order of `woven`, or on ARM one behind the other.
 @inline(always) @overflow(wrap)
-fn weave(to: u64, a: [simd<u16, 16>; 2], b: [simd<u16, 16>; 2]) needs { std.Unsafe, mvu.melt.X86 } {
+fn weave(to: u64, a: [simd<u16, 16>; 2], b: [simd<u16, 16>; 2]) needs { std.Unsafe, mvu.x86.X86 } {
     if mvu.px.arm() {
         mvu.px.wr<[u8; 32]>(to, narrow(a[0], a[1]))
         mvu.px.wr<[u8; 32]>(to + 32, narrow(b[0], b[1]))
@@ -150,7 +139,7 @@ fn narrow(a: simd<u16, 16>, b: simd<u16, 16>) -> [u8; 32] {
 }
 /// Keeps the tile whose first pixel is at `s0` as its means, 20 rows of 32 bytes in the order of `woven`, in the four ways to lay them.
 @overflow(wrap)
-fn keep(to0: u64, s0: u64, pitch0: u64) needs { std.Unsafe, mvu.melt.X86 } {
+fn keep(to0: u64, s0: u64, pitch0: u64) needs { std.Unsafe, mvu.x86.X86 } {
     let pitch = mvu.px.span(pitch0)
     for i in 0u64..2u64 {
         let to = mvu.px.solid(to0 + i * TILE)
@@ -220,7 +209,7 @@ fn dots(s: u64, r: u64, q: u64) -> Grid needs { std.Unsafe } {
 }
 /// Four times the SADs of the blocks of the tile kept at `s0`, at `r0`. The last column is void.
 @inline(always) @overflow(wrap)
-fn sads(s0: u64, r0: u64, pitch: u64) -> Grid needs { std.Unsafe, X86 } {
+fn sads(s0: u64, r0: u64, pitch: u64) -> Grid needs { std.Unsafe, mvu.x86.X86 } {
     let s = mvu.px.solid(s0)
     let r = mvu.px.solid(r0)
     let q = mvu.px.span(pitch)
@@ -412,7 +401,7 @@ fn Tile.vector(t: Tile, i: u64) -> (i32, i32) needs { std.Unsafe } {
 
 /// Tries vector `x`, `y`, in half pixels but whole ones, on all blocks.
 @inline(always) @overflow(wrap)
-fn Tile.eval(mut t: Tile, x: i32, y: i32) needs { std.Unsafe, X86 } {
+fn Tile.eval(mut t: Tile, x: i32, y: i32) needs { std.Unsafe, mvu.x86.X86 } {
     let i = t.n & 255
     t.n += 1
     mvu.px.wr<u32>(t.room + MARKS + slot(x, y), (t.epoch << 8) | i.to_u32())
@@ -448,7 +437,7 @@ fn Tile.outside(t: Tile, x: i32, y: i32, h: i32) -> simd<bool, 16> {
     (px < lo) | (px > std.simd.i16x16.splat(t.hx.to_i16())) | (py < lo) | (py > std.simd.i16x16.splat(t.hy.to_i16()))
 }
 @inline(always)
-fn Tile.offer(mut t: Tile, x: i32, y: i32) needs { std.Unsafe, X86 } { if t.n < MOST && t.find(x, y) >= MOST { t.eval(x, y) } }
+fn Tile.offer(mut t: Tile, x: i32, y: i32) needs { std.Unsafe, mvu.x86.X86 } { if t.n < MOST && t.find(x, y) >= MOST { t.eval(x, y) } }
 
 /// The blocks whose best vector is number `i`, one bit each.
 @inline(always) @overflow(wrap)
@@ -473,7 +462,7 @@ fn Tile.bests(t: Tile, valid: u32, mut o: [u16; 32]) -> u64 needs { std.Unsafe }
 
 /// Searches a tile. `u` is the field of the coarser level, if there is one; `c` how many rows and columns of blocks there are.
 @overflow(wrap)
-fn Tile.search(mut t: Tile, bx: i32, by: i32, valid: u32, u: Plane, out: Plane, r: Rules, w: i32, h: i32) needs { std.Unsafe, X86 } {
+fn Tile.search(mut t: Tile, bx: i32, by: i32, valid: u32, u: Plane, out: Plane, r: Rules, w: i32, h: i32) needs { std.Unsafe, mvu.x86.X86 } {
     let ones = all(65535)
     Grid { a: ones, b: ones }.put(t.room + COST)
     Grid { a: all(0), b: all(0) }.put(t.room + BEST)
@@ -509,7 +498,7 @@ fn seeds(p: u64, pitch: u64) -> [simd<i16, 16>; 2] needs { std.Unsafe } {
 /// Tries the vectors of the coarser level and all around each: first of the 2 x 4 blocks under the tile, then of those around them.
 /// One that lies so near to an earlier one that it was tried with that is spent.
 @inline(always) @overflow(wrap)
-fn Tile.follow(mut t: Tile, bx: i32, by: i32, u: Plane, groups: i32, w: i32, h: i32) needs { std.Unsafe, X86 } {
+fn Tile.follow(mut t: Tile, bx: i32, by: i32, u: Plane, groups: i32, w: i32, h: i32) needs { std.Unsafe, mvu.x86.X86 } {
     let from = (by / 2 - 1).to_i64().to_u64() * u.pitch + 2 * (bx / 2 - 1).to_i64().to_u64()
     let sx = seeds(u.x + from, u.pitch)
     let sy = seeds(u.y + from, u.pitch)
@@ -657,7 +646,7 @@ pub fn room_for(nx: u64, ny: u64) -> u64 { ROOM + 9 * (2 * (nx + 2 * RIM + 24) +
 fn field(at: u64, size: u64, pitch: u64, l: Level) -> Plane { Plane { nx: ((l.w - 8) / 8).to_u64(), ny: ((l.h - 8) / 8).to_u64(), x: at, y: at + size, sad: at + 2 * size, pitch } }
 /// Finds where the blocks of `a` lie in `b`. The result, in half pixels, stands in `room` then.
 @overflow(wrap)
-pub fn run(a: [Level], b: [Level], r: Rules, room: u64) -> Plane needs { std.Unsafe, mvu.vs.Libc, X86, mvu.melt.X86 } {
+pub fn run(a: [Level], b: [Level], r: Rules, room: u64) -> Plane needs { std.Unsafe, mvu.vs.Libc, mvu.x86.X86 } {
     let base = (room + 63) & ~63u64
     let nx = ((a[0].w - 8) / 8).to_u64()
     let ny = ((a[0].h - 8) / 8).to_u64()
@@ -686,7 +675,7 @@ pub fn run(a: [Level], b: [Level], r: Rules, room: u64) -> Plane needs { std.Uns
 }
 /// Searches a level tile by tile and gives the new `epoch`.
 @overflow(wrap)
-fn Tile.level(t0: Tile, l: Level, ref: Level, pad: i32, up0: Plane, p0: Plane, o0: Plane, r: Rules) -> u32 needs { std.Unsafe, X86, mvu.melt.X86 } {
+fn Tile.level(t0: Tile, l: Level, ref: Level, pad: i32, up0: Plane, p0: Plane, o0: Plane, r: Rules) -> u32 needs { std.Unsafe, mvu.x86.X86 } {
     // A copy of its own: what lies behind a pointer would have to be read again after every write to an address. All addresses are
     // sums of these, visibly not null.
     let t = Tile { room: mvu.px.solid(t0.room), r: Level { pitch: mvu.px.span(ref.pitch), ..ref }, ..t0 }
