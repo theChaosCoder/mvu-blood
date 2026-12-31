@@ -711,3 +711,95 @@ test "the fast Degrain counts the blocks of a scene change" {
         }
     }
 }
+
+/// Five frames of noise, or of its ends alone.
+fn noise_clip(v: mvu.vs.Vs, f: mvu.vs.Format, w: i32, h: i32, how: u64, seed: u64) -> (mvu.vs.Info, Vec<u64>) needs { Stage } {
+    let d = Dice { state: seed }
+    let most = (1u64 << f.bits.to_u64()) - 1
+    let frames: Vec<u64> = []
+    for n in 0..5 {
+        let at = new_frame(v.core, f, w, h, 0, [0; 3])
+        let x = mvu.px.rd<Frame>(at)
+        for p in 0..f.planes { for y in 0..x.height(p) { for i in 0..x.width(p) {
+            put(f.bytes.to_u64(), x.at(p) + y.to_u64() * x.stride(p), i.to_u64(), d.sample(how, most))
+        } } }
+        frames.push(ours(at))
+    }
+    (mvu.vs.Info { format: f, fps_num: 24, fps_den: 1, width: w, height: h, frames: 0 }, frames)
+}
+
+/// A checksum of what the whole fast way makes of noise. With `wild` other than 0 its vectors are replaced by ones that lead far away.
+fn way(v: mvu.vs.Vs, f: mvu.vs.Format, w: i32, h: i32, how: u64, seed: u64, wild: i32) -> u64 needs { Stage, std.r#test.Asserts } {
+    let s = Studio { v, clips: [] }
+    let (info, frames) = noise_clip(v, f, w, h, how, seed)
+    s.add("clip", info, frames)
+    s.develop("super", Job { id: mvu.SUPER, args: [clips("clip", ["clip"]), ints("blksize", [16]), ints("overlap", [8]), ints("fast", [1])] })
+    let names: Vec<str> = []
+    for (name, delta) in [("b1", 1i64), ("f1", -1), ("b2", 2), ("f2", -2)] {
+        s.develop(name, Job { id: mvu.ANALYSE, args: [clips("super", ["super"]), ints("delta", [delta])] })
+        if wild != 0 {
+            // The same vectors, but every number is one that leads far away.
+            let d = Dice { state: seed + 77 }
+            let made = Vec.from_fn(5) { n =>
+                let old = mvu.px.rd<Frame>(frame_of(s.clip(name), n.to_i32()))
+                let new = ours(new_frame(v.core, old.format, old.w, old.h, 0, old.sheets))
+                let props = mvu.px.rd<Frame>(new).props
+                copy(old.props, props)
+                let k = mvu.filter.c_text("MVUtensilsAnalysisField").into_raw()
+                let at = entry_of(props, k)
+                mvu.vs.Libc.free(k)
+                if at != 0 {
+                    let was = mvu.px.rd<Frame>(mvu.px.rd<u64>(mvu.px.rd<Entry>(at).values))
+                    let field = new_frame(v.core, was.format, was.w, was.h, 0, [0; 3])
+                    let x = mvu.px.rd<Frame>(field)
+                    for y in 0..x.h { for i in 0..x.w {
+                        let sads = y >= x.h / 3 * 2
+                        let z = match if sads { 9 } else { wild } { 1 => 32767u64, 2 => 32768, 3 => if d.below(2) == 0 { 32767 } else { 32768 }, 4 => d.below(65536), _ => 0 }
+                        put(2, x.at(0) + y.to_u64() * x.stride(0), i.to_u64(), z)
+                    } }
+                    set(props, "MVUtensilsAnalysisField", FRAME, [ours(field)], false)
+                }
+                new
+            }
+            let wildly = "$name wild"
+            s.add(wildly, info, made)
+            names.push(wildly)
+        } else { names.push(name.clone()) }
+    }
+    s.develop("out", Job { id: mvu.DEGRAIN + 2, args: [clips("clip", ["clip"]), clips("super", ["super"]), clips("vectors", names), ints("thsad", [30000]), ints("thscd1", [16320]), reals("thscd2", [100.0])] })
+    let sum = 0u64
+    for n in 0i32..5i32 { sum = seen(sum, frame_of(s.clip("out"), n)) }
+    for c in s.clips { let_go(c.1, CLIP) }
+    sum
+}
+@overflow(wrap)
+fn seen(sum0: u64, f: u64) -> u64 needs { Stage } {
+    // An error instead of a picture, as for damaged vectors.
+    if f == 0 { return mixed(sum0, 0) }
+    let sum = sum0
+    let x = mvu.px.rd<Frame>(f)
+    for p in 0..x.format.planes { for y in 0..x.height(p) { for i in 0..(x.width(p) * x.format.bytes).to_u64() { sum = mixed(sum, mvu.px.rd<u8>(x.at(p) + y.to_u64() * x.stride(p) + i).to_u64()) } } }
+    sum
+}
+
+// With planes that end where the memory of the process does, whatever is read or written beside them ends the test.
+test "the fast way stays in its planes" {
+    provide { std.Unsafe } { provide { Parts } {
+        let sizes: Vec<(i32, i32)> = [(16, 16), (18, 16), (16, 18), (22, 30), (26, 40), (48, 16), (16, 48), (72, 72), (78, 80), (82, 90), (120, 122), (162, 170), (900, 18),
+            (18, 900), (322, 326)]
+        for f in [format_of(mvu.vs.YUV, 0, 8, 1, 1), format_of(mvu.vs.YUV, 0, 16, 1, 1), format_of(mvu.vs.GRAY, 0, 10, 0, 0)] {
+            for (w, h) in sizes {
+                for wild in 0i32..5 {
+                    let sums = [0u64; 2]
+                    for turn in 0u64..2 {
+                        let v = open()
+                        if turn == 1 { mvu.px.wr<i64>(v.core + SHEETS, 1) }
+                        sums[turn] = way(v, f, w, h, 0, 1, wild)
+                        close(v)
+                    }
+                    std.r#test.assert_eq("${w}x$h ${f.bits} bits wild $wild", sums[0], sums[1])
+                }
+            }
+        }
+    } }
+}
