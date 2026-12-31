@@ -352,9 +352,10 @@ pub fn mean_row<T: Px + std.Copy>(d: u64, a: u64, b: u64, n: u64) needs { std.Un
 }
 
 @inline(always) @overflow(wrap)
-pub fn fill<T: std.Copy>(d: u64, n: u64, v: T) needs { std.Unsafe } {
+pub fn fill<T: std.Copy>(d0: u64, n: u64, v: T) needs { std.Unsafe } {
+    let d = solid(d0)
     let z = std.mem.size_of<T>()
-    for i in 0..n { wr<T>(d + i * z, v.clone()) }
+    for i in 0..span(n) { wr<T>(d + i * z, v.clone()) }
 }
 
 /// Copies `h` rows of `bytes` bytes. With a pitch `sp` of 0 it is the same one again and again.

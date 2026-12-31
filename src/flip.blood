@@ -298,7 +298,7 @@ pub fn Level.lie(from: u64, fp: u64, w: i32, h: i32, room: u64, pitch: u64) -> L
 @overflow(wrap)
 pub fn Level.fill(l: Level, first: u64, last: u64) needs { std.Unsafe } {
     let fp = mvu.px.span(l.fp)
-    let n = (l.w / 2).to_u64()
+    let n = mvu.px.span((l.w / 2).to_u64())
     for y in first..last {
         let from = mvu.px.solid(l.from + 2 * y * fp)
         let to = mvu.px.solid(l.at + y * l.pitch)
@@ -336,6 +336,9 @@ fn quarter(p: u64, q: u64) -> [u8; 32] needs { std.Unsafe } {
 /// Vectors in half pixels of their level and four times their SADs, one plane of 16-bit numbers each.
 @derive(Copy)
 pub struct Plane { pub nx: u64 = 0, pub ny: u64 = 0, pub x: u64 = 0, pub y: u64 = 0, pub sad: u64 = 0, pub pitch: u64 = 0 }
+/// The same plane with `mvu.px.solid` addresses.
+@inline(always)
+fn Plane.solid(p: Plane) -> Plane { Plane { x: mvu.px.solid(p.x), y: mvu.px.solid(p.y), sad: mvu.px.solid(p.sad), pitch: mvu.px.span(p.pitch), ..p } }
 
 @derive(Copy)
 pub struct Rules {
@@ -410,7 +413,7 @@ fn Tile.vector(t: Tile, i: u64) -> (i32, i32) needs { std.Unsafe } {
 /// Tries vector `x`, `y`, in half pixels but whole ones, on all blocks.
 @inline(always) @overflow(wrap)
 fn Tile.eval(mut t: Tile, x: i32, y: i32) needs { std.Unsafe, X86 } {
-    let i = t.n
+    let i = t.n & 255
     t.n += 1
     mvu.px.wr<u32>(t.room + MARKS + slot(x, y), (t.epoch << 8) | i.to_u32())
     mvu.px.wr<u32>(t.room + VECS + 4 * i, both(x, y))
@@ -488,7 +491,7 @@ fn Tile.search(mut t: Tile, bx: i32, by: i32, valid: u32, u: Plane, out: Plane, 
             t.offer(x, y + 2)
         }
     }
-    t.settle(valid, r, out, (by.to_u64() * out.pitch) + 2 * bx.to_u64())
+    t.settle(valid, r, out, mvu.px.span(by.to_u64() * out.pitch + 2 * bx.to_u64()))
 }
 
 /// Four rows of eight coarser vectors in the units of this level: rows 1 and 2, then 0 and 3.
@@ -673,7 +676,7 @@ pub fn run(a: [Level], b: [Level], r: Rules, room: u64) -> Plane needs { std.Uns
         if up.nx != 0 { predict(up, p, k.to_i32(), r) } else {
             for z in [p.x, p.y, p.sad] { let _ = mvu.vs.Libc.memset(z, 0, (o.ny + 3) * pitch) }
         }
-        t.level(l, b[k], r.pad >> std.num.min(k.to_i32(), 3), up, p, o, r)
+        t.epoch = t.level(l, b[k], r.pad >> std.num.min(k.to_i32(), 3), up, p, o, r)
         rim(o.x, o)
         rim(o.y, o)
         rim(o.sad, o)
@@ -681,9 +684,15 @@ pub fn run(a: [Level], b: [Level], r: Rules, room: u64) -> Plane needs { std.Uns
     }
     up
 }
+/// Searches a level tile by tile and gives the new `epoch`.
 @overflow(wrap)
-fn Tile.level(mut t: Tile, l: Level, ref: Level, pad: i32, up: Plane, p: Plane, o: Plane, r: Rules) needs { std.Unsafe, X86, mvu.melt.X86 } {
-    t.r = ref
+fn Tile.level(t0: Tile, l: Level, ref: Level, pad: i32, up0: Plane, p0: Plane, o0: Plane, r: Rules) -> u32 needs { std.Unsafe, X86, mvu.melt.X86 } {
+    // A copy of its own: what lies behind a pointer would have to be read again after every write to an address. All addresses are
+    // sums of these, visibly not null.
+    let t = Tile { room: mvu.px.solid(t0.room), r: Level { pitch: mvu.px.span(ref.pitch), ..ref }, ..t0 }
+    let up = up0.solid()
+    let p = p0.solid()
+    let o = o0.solid()
     t.lo = -2 * pad
     t.hx = (l.w - 16 + pad) * 2 - 1
     t.hy = (l.h - 16 + pad) * 2 - 1
@@ -703,7 +712,7 @@ fn Tile.level(mut t: Tile, l: Level, ref: Level, pad: i32, up: Plane, p: Plane, 
             t.y1 = t.hy - t.py - 16 * (TY - 1)
             keep(t.room + PIXELS, l.from + (8 * by).to_u64() * l.fp + (8 * bx).to_u64(), l.fp)
             t.from = ref.at + (4 * by).to_u64() * ref.pitch + (4 * bx).to_u64()
-            let at = by.to_u64() * p.pitch + 2 * bx.to_u64()
+            let at = mvu.px.span(by.to_u64() * p.pitch + 2 * bx.to_u64())
             turned(p.x + at, p.pitch).put(t.room + PREDX)
             turned(p.y + at, p.pitch).put(t.room + PREDY)
             turned(p.sad + at, p.pitch).put(t.room + LAMBDA)
@@ -713,4 +722,5 @@ fn Tile.level(mut t: Tile, l: Level, ref: Level, pad: i32, up: Plane, p: Plane, 
         }
         by += TY
     }
+    t.epoch
 }

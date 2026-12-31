@@ -104,10 +104,9 @@ pub fn pressed(a: [u8; 32], b: [u8; 32]) -> [u8; 32] needs { X86 } {
 /// 16 bytes from anywhere; 32 may be read.
 @inline(always)
 fn row(p: u64) -> simd<u8, 16> needs { std.Unsafe } {
-    // An array comes in halves of 64 bits, which hide the means from LLVM on ARM. A vector of 16 bytes would have to lie at a multiple
-    // of its size, one of 32 need not.
-    if mvu.px.arm() { return std.simd.u8x16.load(mvu.flip.load(p), 0) }
-    std.simd.u8x16.from_array(mvu.px.rd<[u8; 16]>(p))
+    // An array comes in halves of 64 bits, which hide the means from LLVM on ARM and the order of the bytes on x86. A vector of 16 bytes
+    // would have to lie at a multiple of its size, one of 32 need not.
+    std.simd.u8x16.load(mvu.flip.load(p), 0)
 }
 /// Two rows of 16 bytes from anywhere.
 @inline(always) @overflow(wrap)
@@ -122,15 +121,23 @@ pub fn mean(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> { (a | b) - ((a ^ 
 /// The first or the last 8 bytes of every 16, those of `a` and `b` in turn.
 @inline(always)
 fn mingled(a0: simd<u8, 32>, b0: simd<u8, 32>, from: u64) -> [u8; 32] {
-    let a = std.simd.u8x32.to_array(a0)
-    let b = std.simd.u8x32.to_array(b0)
+    let a = first(a0, from)
+    let b = first(b0, from)
     let o = [0u8; 32]
     for h in 0u64..2u64 {
         for i in 0u64..8u64 {
-            o[16 * h + 2 * i] = a[16 * h + from + i]
-            o[16 * h + 2 * i + 1] = b[16 * h + from + i]
+            o[16 * h + 2 * i] = a[16 * h + i]
+            o[16 * h + 2 * i + 1] = b[16 * h + i]
         }
     }
+    o
+}
+/// The first or the last 8 bytes of every 16, each at the start of its 16. Taken as one number, they stay together in LLVM.
+@inline(always)
+fn first(a0: simd<u8, 32>, from: u64) -> [u8; 32] {
+    let a = std.simd.u64x4.to_array(std.simd.u64x4.load(std.simd.u8x32.to_array(a0), 0))
+    let o = [0u8; 32]
+    std.simd.u64x4.store(std.simd.u64x4.from_array([a[from / 8], 0, a[2 + from / 8], 0]), mut o, 0)
     o
 }
 /// Two weights for bytes in turn, over and over.
