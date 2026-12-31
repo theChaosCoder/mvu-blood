@@ -12,12 +12,14 @@ pub const REACH: i32 = 16
 /// Levels at most.
 pub const MOST: u64 = 8
 
+/// The only blocks that go this way.
+const BLOCKS: mvu.pyramid.Grid = mvu.pyramid.Grid { bx: 16, by: 16, ox: 8, oy: 8 }
 /// Pixels across or down at most. From one end of such a picture to the other it is as many half pixels as 16 bits can tell apart.
 const LONGEST: i32 = 16384
 /// Whether a clip and its blocks can go this way.
 pub fn suits(vi: mvu.vs.Info, g: mvu.pyramid.Grid, pel: i32) -> bool {
     let f = vi.format
-    f.sample == 0 && f.bits <= 16 && (f.planes == 1 || (f.ssw == 1 && f.ssh == 1)) && pel == 2 && g == mvu.pyramid.Grid { bx: 16, by: 16, ox: 8, oy: 8 } && std.num.max(vi.width, vi.height) <= LONGEST
+    f.sample == 0 && f.bits <= 16 && (f.planes == 1 || (f.ssw == 1 && f.ssh == 1)) && pel == 2 && g == BLOCKS && std.num.max(vi.width, vi.height) <= LONGEST
 }
 pub const LIMITS: str = "fast needs a clip of 8 to 16 bits, GRAY or YUV420, up to 16384 pixels wide and high, pel=2, blksize=16 and overlap=8"
 
@@ -204,6 +206,8 @@ fn plane(v: mvu.vs.Vs, frame: mvu.vs.Frame, keys: mvu.vs.Keys, key: str, i: i32,
 @overflow(wrap)
 pub fn load(v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str, g: mvu.pyramid.Geometry) -> Picture from { frame } needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let keys = v.props(frame).under("${prefix}Super")
+    // The search goes by the size of the planes, and the room for its results by the blocks that cover the picture. `Super` makes both fit.
+    mvu.filter.check(g.w == mvu.pyramid.block_span(g.real_w, BLOCKS.bx, BLOCKS.ox) && g.h == mvu.pyramid.block_span(g.real_h, BLOCKS.by, BLOCKS.oy), DAMAGED)?
     let z = if g.bits == 8 { 1u64 } else { 2 }
     let (y, yp) = plane(v, frame, keys, "Whole", 0, z, across(g), down(g, false))?
     let (c, cp) = if g.chroma != 0 { plane(v, frame, keys, "Whole", 1, z, across(g), down(g, true))? } else { (0u64, 0u64) }
