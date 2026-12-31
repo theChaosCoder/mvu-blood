@@ -239,6 +239,29 @@ The same video with grain added, `Degrain` with radius 3, run by `vspipe` and wi
 | 16 bits | 21.6 / 34.7 (161 %) | 122 / 182 (149 %) |
 | float | 13.4 / 23.4 (175 %) | 70.4 / 104 (148 %) |
 
+On ARM Linux, a server with four Neoverse-N1 cores, one thread unless stated, version 12, original / port:
+
+| Filter | 8 bits | 10 bits | 16 bits | float | 8 bits, 4 threads |
+|---|---|---|---|---|---|
+| `Super`, pel 2 | 132 / 141 (107 %) | 85.5 / 135 (158 %) | 85.8 / 101 (118 %) | 92.8 / 88.0 (95 %) | 435 / 420 (96 %) |
+| `Super`, pel 1, one level | 851 / 769 (90 %) | 673 / 464 (69 %) | 666 / 578 (87 %) | 489 / 443 (91 %) | 1552 / 1371 (88 %) |
+| `Analyse` | 8.7 / 62.0 (710 %) | 8.2 / 43.3 (530 %) | 8.2 / 43.0 (526 %) | 16.9 / 27.3 (162 %) | 28.9 / 193 (669 %) |
+| `Analyse`, 8/4, SATD | 4.0 / 14.0 (352 %) | 3.7 / 5.5 (147 %) | 3.7 / 5.5 (147 %) | 4.2 / 6.2 (148 %) | 13.2 / 45.9 (347 %) |
+| `Recalculate`, 8/4 | 13.7 / 48.4 (353 %) | 12.3 / 35.9 (293 %) | 12.3 / 36.0 (293 %) | 16.0 / 24.0 (150 %) | 45.2 / 154 (341 %) |
+| `Degrain1` | 70.5 / 88.6 (126 %) | 53.2 / 54.1 (102 %) | 52.9 / 63.6 (120 %) | 42.9 / 53.2 (124 %) | 257 / 321 (125 %) |
+| `Degrain2` | 48.0 / 62.5 (130 %) | 33.2 / 36.7 (111 %) | 32.7 / 28.1 (86 %) | 27.9 / 35.3 (127 %) | 175 / 232 (133 %) |
+| `Compensate` | 145 / 186 (128 %) | 106 / 170 (161 %) | 107 / 171 (160 %) | 87.1 / 136 (156 %) | 420 / 536 (128 %) |
+| `Flow` | 46.4 / 141 (303 %) | 67.2 / 138 (205 %) | 67.1 / 136 (203 %) | 68.3 / 130 (190 %) | 147 / 418 (285 %) |
+| `FlowBlur` | 13.5 / 61.0 (453 %) | 13.8 / 58.0 (419 %) | 13.8 / 58.2 (420 %) | 14.4 / 62.0 (429 %) | 35.8 / 157 (439 %) |
+| `FlowInter` | 17.1 / 31.6 (184 %) | 17.2 / 29.4 (171 %) | 17.2 / 29.3 (171 %) | 17.9 / 26.0 (145 %) | 50.2 / 86.9 (173 %) |
+| `FlowFPS` | 21.6 / 40.1 (185 %) | 21.6 / 37.2 (172 %) | 21.6 / 37.1 (172 %) | 22.4 / 32.8 (147 %) | 69.4 / 128 (185 %) |
+| `SADMask` | 369 / 511 (138 %) | 365 / 475 (130 %) | 407 / 468 (115 %) | 365 / 511 (140 %) | 968 / 1215 (125 %) |
+| `SCDetection` | 1033 / 1110 (107 %) | 1028 / 1081 (105 %) | 1034 / 1072 (104 %) | 1041 / 1087 (104 %) | 1936 / 2023 (105 %) |
+| `Super` + `AnalyseMany` + `Degrain2` | 2.3 / 13.5 (583 %) | 2.1 / 8.9 (420 %) | 2.1 / 8.1 (386 %) | 3.9 / 6.1 (157 %) | 7.6 / 43.7 (572 %) |
+
+The original is the file that its own workflow makes for ARM Linux, with GCC 14; its search is slow there. On the M4 above, built with
+Clang, it is much closer to the port.
+
 On Intel processors: GitHub's Xeons 8370C and 8573C gave much the same picture as AMD's. On its Mac with a Core i7-8700B of 2018
 the last row of the first table ran at 129 to 145 % of the original's speed, but `Compensate` with 8 bits at half of it.
 
