@@ -113,11 +113,12 @@ Speed of the three filters together, six clips of 1080p in 8 bits, radius 2. Eac
 
 | | Threads | original | usual way | fast way | against the original | against the usual way |
 |---|---:|---:|---:|---:|---:|---:|
-| EPYC 7543 | 1 | 4.5 | 5.9 | 21 | 4.3 to 5.2 times | 3.4 to 4.1 times |
-| Apple M4 | 1 | 18 | 33 | 97 | 4.7 to 6.4 times | 2.7 to 3.4 times |
-| Apple M4 | 10 | 95 | 177 | 504 | 4.7 to 6.1 times | 2.6 to 3.3 times |
+| EPYC 7543 | 1 | 5.0 | 6.4 | 24 | 3.9 to 5.4 times | 3.3 to 4.0 times |
+| EPYC 7543, 4 cores | 4 | 17 | 23 | 86 | 4.0 to 6.2 times | 3.1 to 4.8 times |
+| Apple M4 | 1 | 19 | 35 | 109 | 4.9 to 6.8 times | 2.8 to 3.6 times |
+| Apple M4 | 10 | 96 | 179 | 535 | 4.8 to 6.3 times | 2.7 to 3.4 times |
 
-16 bits take about a quarter more time than 8 on the M4, and a super clip has 5 MB a frame instead of 14, or 11 instead of 28 in 16 bits.
+10 and 16 bits take about 30 % more time than 8 on the M4, and a super clip has 5 MB a frame instead of 14, or 11 instead of 28 in 16 bits.
 
 Closeness to the clean picture, PSNR of luma in dB. Noise with a deviation of 3 was added to the clips, and each side had the `thsad` that
 suits it best, out of nine from 200 to 680:
@@ -147,6 +148,9 @@ What is different:
 - `Degrain` goes by cells of 8x8 pixels, in which four blocks lie on each other. Each cell is the plain mean of what they predict,
   without a window. Where they have the same vector, which is most often the case, the pixels are read once. Half pixels are made on
   the way.
+
+In flat areas, black bars for instance, all vectors are as good, and the fast way often takes one of a neighbour. `Degrain` gives the same
+picture with each, but `VectorLengthMask` shows them.
 
 Some arguments have nothing to act on there:
 
