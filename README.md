@@ -25,6 +25,8 @@ vectors = core.mvub.AnalyseMany(sup, radius=2)
 clean = core.mvub.Degrain(clip, sup, vectors, thsad=300)
 ```
 
+With `fast=1` in `Super` this takes about a third of the time, with other vectors: see [The fast way](#the-fast-way).
+
 ## Download
 
 The [releases](https://github.com/theChaosCoder/mvu-blood/releases) have the finished plugin for 64-bit systems. Those named `-fast` are made from the
@@ -89,6 +91,71 @@ The port gives the same bits on every system, floats included.
 Oddities of the original are kept. [UPSTREAM-FINDINGS.md](UPSTREAM-FINDINGS.md) lists them, with programs that show them, and
 what version 12 has fixed of what turned up in version 11.
 
+## The fast way
+
+`Super` has one more argument, `fast`. With `fast=1` the usual chain for denoising takes about a third of the time:
+
+```py
+sup = core.mvub.Super(clip, blksize=16, overlap=8, fast=1)
+vectors = core.mvub.AnalyseMany(sup, radius=2)
+clean = core.mvub.Degrain(clip, sup, vectors, thsad=400)
+```
+
+`Analyse`, `AnalyseMany` and `Degrain` see by the super clip that it was made that way. **The results are not those of the original.**
+Vectors, SADs and pictures are others. The pictures are about as close to clean ones or closer, see below. Without `fast` nothing
+changes.
+
+It takes GRAY and YUV420 of 8 to 16 bits and up to 16384 pixels either way, with `pel=2`, `blksize=16` and `overlap=8`, and a radius
+of 4 at most. Everything else ends with an error that says so. The other filters refuse such a super clip, but its vectors work
+everywhere.
+
+Speed of the three filters together, six clips of 1080p in 8 bits, radius 2. Each figure is the mean of the clips, in frames per second:
+
+| | Threads | original | usual way | fast way | against the original | against the usual way |
+|---|---:|---:|---:|---:|---:|---:|
+| EPYC 7543 | 1 | 4.5 | 5.9 | 21 | 4.3 to 5.2 times | 3.4 to 4.1 times |
+| Apple M4 | 1 | 18 | 33 | 97 | 4.7 to 6.4 times | 2.7 to 3.4 times |
+| Apple M4 | 10 | 95 | 177 | 504 | 4.7 to 6.1 times | 2.6 to 3.3 times |
+
+16 bits take about a quarter more time than 8 on the M4, and a super clip has 5 MB a frame instead of 14, or 11 instead of 28 in 16 bits.
+
+Closeness to the clean picture, PSNR of luma in dB. Noise with a deviation of 3 was added to the clips, and each side had the `thsad` that
+suits it best, out of nine from 200 to 680:
+
+| | original | fast way | |
+|---|---:|---:|---:|
+| `crowd_run` | 39.85 | 40.00 | +0.15 |
+| `ducks_take_off` | 39.31 | 39.53 | +0.22 |
+| `old_town_cross` | 40.06 | 40.21 | +0.16 |
+| `park_joy` | 40.70 | 41.04 | +0.35 |
+| `blue_sky` | 43.17 | 43.86 | +0.69 |
+| `pedestrian_area` | 41.89 | 42.60 | +0.71 |
+
+At the same `thsad`, PSNR was no lower at any of the nine on these clips, nor SSIM at the four that were tried. Chroma gains more than
+luma. On another clip, houses full of fine regular lines with more noise and radius 3, luma was between 0.26 dB worse and 0.26 dB
+better, depending on `thsad`. Repeating patterns are the hard case, because the search does not see the finest detail.
+
+What is different:
+
+- The search is turned inside out. Instead of trying many vectors for a block, it takes a vector and tries it for a tile of 7x4 blocks
+  at once, so that blocks that overlap share their SADs. It works on means of 2x2 pixels of luma. For odd vectors it moves the tile
+  by a pixel, not the reference, so one plane is enough.
+- Half pixels are not tried. They come out of the SADs on both sides of the best whole pixel.
+- The SADs, on which `thsad` depends, are then taken on the pixels themselves, from half the rows of luma and a quarter of those of
+  chroma, and brought to the scale of the others.
+- `Super` stores whole pixels only, U and V in turn, and small pictures of plain means.
+- `Degrain` goes by cells of 8x8 pixels, in which four blocks lie on each other. Each cell is the plain mean of what they predict,
+  without a window. Where they have the same vector, which is most often the case, the pixels are read once. Half pixels are made on
+  the way.
+
+Some arguments have nothing to act on there:
+
+- `Super`: `onelevel`, `sharp` and `rfilter` do nothing, and a `pad` above 16 changes nothing.
+- `Analyse` and `AnalyseMany`: `search`, `searchparam`, `pelsearch`, `plevel`, `globalmv`, `pnew`, `pzero`, `pglobal`, `badsad`,
+  `badrange`, `meander` and `trymany` do nothing, and `chroma` only decides whether the SADs count it. `levels` may be 0 or 1, `satd=1` is
+  refused. `mvlambda` and `lsad` count up to 20000 and 16000.
+- `Degrain`: a `limit` is refused.
+
 ## Tests
 
 ```sh
@@ -132,7 +199,8 @@ By `blood test`, which does not know the original:
   check by eye: random small pictures, grids and arguments, whose vectors and SADs must be the same. `tests/super_tests.blood`
   does so with every pixel of a super clip and the formulas. Without `--release` this takes too long.
 - `tests/quick_tests.blood` checks the fast way: the planes of its super clip, its SADs and every pixel that its `Degrain` mixes against
-  plain formulas, in all depths, and its search on small pictures against one that tries every vector.
+  plain formulas, in all depths, and its search on small pictures against one that tries every vector. It runs the whole fast way in
+  planes that end where the memory of the process does, with vectors that lead far away, too.
 - The vector kernels are checked against plain formulas on random blocks. The weights of overlapping blocks must add up at every
   pixel, those of `Degrain` to 256, and no vector that passes the validation may lead out of the padded planes. Whatever is read
   or written there lies between two pages of memory that nobody may touch.
