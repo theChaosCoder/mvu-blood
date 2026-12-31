@@ -267,7 +267,7 @@ fn quick(c: mvu.filter.Call<mvu.filter.Second>, s: Spec) -> mvu.vs.Frame needs {
     let cur = mvu.quick.load(v, cf, c.prefix(), s.geo)?
     let ny = s.layout.ny.to_u64()
     let own = mvu.melt.Source { y: cur.y, yp: cur.yp, c: cur.c, cp: cur.cp }
-    let job = mvu.melt.Job { nx: s.layout.nx.to_u64(), ny, w: s.vi.width.to_u64(), h: s.vi.height.to_u64(), own, refs: [own; 8], n: 0, to: [0; 3], pitch: [0; 3], pad: std.num.min(mvu.quick.REACH, std.num.min(s.geo.hpad, s.geo.vpad)) }
+    let job = mvu.melt.Job { nx: s.layout.nx.to_u64(), ny, w: s.vi.width.to_u64(), h: s.vi.height.to_u64(), own, refs: [own; 8], n: 0, to: [0; 3], pitch: [0; 3], z: s.vi.format.bytes.to_u64(), top: (1i32 << s.vi.format.bits) - 1, pad: std.num.min(mvu.quick.REACH, std.num.min(s.geo.hpad, s.geo.vpad)) }
     // Which reference each one is. All count into the sum with their share, also those that cannot be used.
     let which = [0u64; 8]
     let scale = s.layout.eight_bit_scale()

@@ -1,0 +1,224 @@
+/// The pixels of `mvu.melt` for samples of 9 to 16 bits. Its lists of entries are the same. A row of a unit is one vector here, whose
+/// left half belongs to the left cell, and sums take 32 bits.
+namespace mvu.deep
+
+/// The sums for a row of 16 samples. On x86 `a` has the first four of either half and `b` the last four, as its instructions like
+/// it, on ARM `a` the left half and `b` the right one.
+@derive(Copy) struct Sums { a: simd<i32, 8>, b: simd<i32, 8> }
+/// Two weights for the left and for the right cell: x86 wants pairs of them.
+@derive(Copy) struct Pair { x: simd<i16, 16>, l: [i32; 2], r: [i32; 2] }
+
+@inline(always) fn all(x: i32) -> simd<u16, 16> { std.simd.u16x16.splat(x.to_u16()) }
+@inline(always) fn each(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
+@inline(always) fn row(p: u64) -> simd<u16, 16> needs { std.Unsafe } { std.simd.u16x16.load(mvu.flip.load(p), 0) }
+@inline(always) @overflow(wrap)
+fn mean(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { (a | b) - ((a ^ b) >> all(1)) }
+
+/// The weights `p` and `q` of two entries, each with that of the right cell in its upper half; `sign` is that of `q`.
+@inline(always) @overflow(wrap)
+fn pair(p: u32, q: u32, sign: i32) -> Pair {
+    let l = [(p & 0xFFFF).to_i32(), sign * (q & 0xFFFF).to_i32()]
+    let r = [(p >> 16).to_i32(), sign * (q >> 16).to_i32()]
+    let x = (l[0] & 0xFFFF) | (l[1] << 16)
+    let y = (r[0] & 0xFFFF) | (r[1] << 16)
+    let o = [0u8; 32]
+    std.simd.i32x8.store(std.simd.i32x8.from_array([x, x, x, x, y, y, y, y]), mut o, 0)
+    Pair { x: std.simd.i16x16.load(o, 0), l, r }
+}
+/// Samples as signed numbers, which is what `vpmaddwd` takes: all are 32768 too low then.
+@inline(always)
+fn lowered(v: simd<u16, 16>) -> simd<i16, 16> {
+    let o = [0u8; 32]
+    std.simd.u16x16.store(v ^ all(32768), mut o, 0)
+    std.simd.i16x16.load(o, 0)
+}
+const LOW: i32 = 32768 * 128
+/// Eight samples from `from` on times a weight.
+@inline(always) @overflow(wrap)
+fn times(v: simd<u16, 16>, from: u64, w: i32) -> simd<i32, 8> {
+    let x = std.simd.u16x16.to_array(v)
+    let o = [0i32; 8]
+    for i in 0u64..8u64 { o[i] = x[from + i].to_i32() }
+    std.simd.i32x8.from_array(o) * each(w & 0xFFFF)
+}
+/// Adds a row of two entries. `off` says that the second is to be taken off.
+@inline(always) @overflow(wrap)
+fn Sums.add(mut s: Sums, p: simd<u16, 16>, q: simd<u16, 16>, w: Pair, off: bool) {
+    if mvu.px.arm() {
+        s.a = s.a + times(p, 0, w.l[0])
+        s.b = s.b + times(p, 8, w.r[0])
+        if off {
+            s.a = s.a - times(q, 0, 0 - w.l[1])
+            s.b = s.b - times(q, 8, 0 - w.r[1])
+        } else {
+            s.a = s.a + times(q, 0, w.l[1])
+            s.b = s.b + times(q, 8, w.r[1])
+        }
+        return
+    }
+    let x = lowered(p)
+    let y = lowered(q)
+    s.a = s.a + std.simd.i16x16.madd(mvu.px.zipped(x, y, 0), w.x)
+    s.b = s.b + std.simd.i16x16.madd(mvu.px.zipped(x, y, 4), w.x)
+}
+/// Sums that hold only what they are to be rounded by, less what the means round up.
+@inline(always) @overflow(wrap)
+fn start(lift: u32) -> Sums {
+    let l = 64 - (lift & 0xFFFF).to_i32()
+    let r = 64 - (lift >> 16).to_i32()
+    if mvu.px.arm() { return Sums { a: each(l), b: each(r) } }
+    let v = std.simd.i32x8.from_array([l, l, l, l, r, r, r, r]) + each(LOW)
+    Sums { a: v, b: v }
+}
+/// The samples out of their sums, none above `top`.
+@inline(always) @overflow(wrap)
+fn Sums.done(s: Sums, top: i32) -> [u16; 16] {
+    let a = std.simd.i32x8.to_array(std.simd.i32x8.min(std.simd.i32x8.max(s.a >> each(7), each(0)), each(top)))
+    let b = std.simd.i32x8.to_array(std.simd.i32x8.min(std.simd.i32x8.max(s.b >> each(7), each(0)), each(top)))
+    let o = [0u16; 16]
+    if mvu.px.arm() {
+        for i in 0u64..8u64 {
+            o[i] = (a[i] & 0xFFFF).to_u16()
+            o[8 + i] = (b[i] & 0xFFFF).to_u16()
+        }
+    } else {
+        for h in 0u64..2u64 {
+            for i in 0u64..4u64 {
+                o[8 * h + i] = (a[4 * h + i] & 0xFFFF).to_u16()
+                o[8 * h + 4 + i] = (b[4 * h + i] & 0xFFFF).to_u16()
+            }
+        }
+    }
+    o
+}
+/// The weights of an entry between pixels, for the means of the inner two and of the outer two.
+@inline(always) @overflow(wrap)
+fn sharp(w: u32) -> Pair {
+    let quarter = ((w + 0x00020002) >> 2) & 0x00FF00FF
+    pair(w + quarter, quarter, -1)
+}
+
+/// The 16 x 8 pixels of unit `u` of eight, `x` bytes from the left, written to `to`.
+@inline(always) @overflow(wrap)
+pub fn luma(room0: u64, u0: u64, x: u64, pitch0: u64, to0: u64, tp0: u64, top: i32) needs { std.Unsafe } {
+    let room = mvu.px.solid(room0)
+    let u = u0 & 7
+    let pitch = mvu.px.span(pitch0)
+    let tp = mvu.px.span(tp0)
+    let (every, across, along, big) = mvu.melt.listed(room, u)
+    // Four rows at a time, for which there are registers.
+    for h in 0u64..2u64 {
+        let s0 = start(mvu.px.rd<u32>(room + mvu.melt.LIFTY + 4 * u))
+        let s1 = s0
+        let s2 = s0
+        let s3 = s0
+        let skip = 4 * h * pitch
+        let m = across & ~along
+        while m != 0 {
+            let slot = m.trailing_zeros() & 63
+            m = m & (m - 1)
+            let w = sharp(mvu.px.rd<u32>(room + mvu.melt.WEIGHT + 32 * slot + 4 * u))
+            let p = mvu.px.solid(mvu.melt.place(room, mvu.melt.LUMA, slot, u, x) + skip)
+            s0.add(mean(row(p), row(p + 2)), mean(row(p - 2), row(p + 4)), w, true)
+            let p1 = p + pitch
+            s1.add(mean(row(p1), row(p1 + 2)), mean(row(p1 - 2), row(p1 + 4)), w, true)
+            let p2 = p + 2 * pitch
+            s2.add(mean(row(p2), row(p2 + 2)), mean(row(p2 - 2), row(p2 + 4)), w, true)
+            let p3 = p + 3 * pitch
+            s3.add(mean(row(p3), row(p3 + 2)), mean(row(p3 - 2), row(p3 + 4)), w, true)
+        }
+        m = along & ~across
+        while m != 0 {
+            let slot = m.trailing_zeros() & 63
+            m = m & (m - 1)
+            let w = sharp(mvu.px.rd<u32>(room + mvu.melt.WEIGHT + 32 * slot + 4 * u))
+            let p = mvu.px.solid(mvu.melt.place(room, mvu.melt.LUMA, slot, u, x) + skip - pitch)
+            // Every row is read just once.
+            let r1 = row(p + pitch)
+            let r2 = row(p + 2 * pitch)
+            let r3 = row(p + 3 * pitch)
+            s0.add(mean(r1, r2), mean(row(p), r3), w, true)
+            let r4 = row(p + 4 * pitch)
+            s1.add(mean(r2, r3), mean(r1, r4), w, true)
+            let r5 = row(p + 5 * pitch)
+            s2.add(mean(r3, r4), mean(r2, r5), w, true)
+            s3.add(mean(r4, r5), mean(r3, row(p + 6 * pitch)), w, true)
+        }
+        m = across & along
+        while m != 0 {
+            let slot = m.trailing_zeros() & 63
+            m = m & (m - 1)
+            let v = mvu.px.rd<u32>(room + mvu.melt.WEIGHT + 32 * slot + 4 * u)
+            let lesser = (v >> 1) & 0x007F007F
+            let w = pair(lesser, v - lesser, 1)
+            let p = mvu.px.solid(mvu.melt.place(room, mvu.melt.LUMA, slot, u, x) + skip)
+            let r0 = mean(row(p), row(p + 2))
+            let r1 = mean(row(p + pitch), row(p + pitch + 2))
+            let r2 = mean(row(p + 2 * pitch), row(p + 2 * pitch + 2))
+            let r3 = mean(row(p + 3 * pitch), row(p + 3 * pitch + 2))
+            let r4 = mean(row(p + 4 * pitch), row(p + 4 * pitch + 2))
+            s0.add(r0, r1, w, false)
+            s1.add(r1, r2, w, false)
+            s2.add(r2, r3, w, false)
+            s3.add(r3, r4, w, false)
+        }
+        m = mvu.melt.own(every & ~(across | along), big)
+        while m != 0 {
+            let s = m.trailing_zeros() & 63
+            m = m & (m - 1)
+            let t = m.trailing_zeros() & 63
+            m = m & (m - 1)
+            let w = pair(mvu.px.rd<u32>(room + mvu.melt.WEIGHT + 32 * s + 4 * u), mvu.px.rd<u32>(room + mvu.melt.WEIGHT + 32 * t + 4 * u), 1)
+            let p = mvu.px.solid(mvu.melt.place(room, mvu.melt.LUMA, s, u, x) + skip)
+            let q = mvu.px.solid(mvu.melt.place(room, mvu.melt.LUMA, t, u, x) + skip)
+            s0.add(row(p), row(q), w, false)
+            s1.add(row(p + pitch), row(q + pitch), w, false)
+            s2.add(row(p + 2 * pitch), row(q + 2 * pitch), w, false)
+            s3.add(row(p + 3 * pitch), row(q + 3 * pitch), w, false)
+        }
+        let to = mvu.px.solid(to0 + 4 * h * tp)
+        mvu.px.wr<[u16; 16]>(to, s0.done(top))
+        mvu.px.wr<[u16; 16]>(to + tp, s1.done(top))
+        mvu.px.wr<[u16; 16]>(to + 2 * tp, s2.done(top))
+        mvu.px.wr<[u16; 16]>(to + 3 * tp, s3.done(top))
+    }
+}
+/// Writes 8 samples of U and of V, which stand in turn.
+@inline(always)
+fn part(to_u: u64, to_v: u64, v: [u16; 16]) needs { std.Unsafe } {
+    mvu.px.wr<[u16; 8]>(to_u, [v[0], v[2], v[4], v[6], v[8], v[10], v[12], v[14]])
+    mvu.px.wr<[u16; 8]>(to_v, [v[1], v[3], v[5], v[7], v[9], v[11], v[13], v[15]])
+}
+/// The same for the 8 x 4 pixels of U and of V.
+@inline(always) @overflow(wrap)
+pub fn chroma(room0: u64, u0: u64, x: u64, pitch0: u64, to_u0: u64, to_v0: u64, tp0: u64, top: i32) needs { std.Unsafe } {
+    let room = mvu.px.solid(room0)
+    let u = u0 & 7
+    let pitch = mvu.px.span(pitch0)
+    let (every, _, _, big) = mvu.melt.listed(room, u)
+    let s0 = start(mvu.px.rd<u32>(room + mvu.melt.LIFTC + 4 * u))
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    let m = mvu.melt.own(every, big)
+    while m != 0 {
+        let s = m.trailing_zeros() & 63
+        m = m & (m - 1)
+        let t = m.trailing_zeros() & 63
+        m = m & (m - 1)
+        let w = pair(mvu.px.rd<u32>(room + mvu.melt.WEIGHT + 32 * s + 4 * u), mvu.px.rd<u32>(room + mvu.melt.WEIGHT + 32 * t + 4 * u), 1)
+        let (p, e) = mvu.melt.tint(room, s, u, x)
+        let (q, f) = mvu.melt.tint(room, t, u, x)
+        s0.add(mean(row(p), row(e)), mean(row(q), row(f)), w, false)
+        s1.add(mean(row(p + pitch), row(e + pitch)), mean(row(q + pitch), row(f + pitch)), w, false)
+        s2.add(mean(row(p + 2 * pitch), row(e + 2 * pitch)), mean(row(q + 2 * pitch), row(f + 2 * pitch)), w, false)
+        s3.add(mean(row(p + 3 * pitch), row(e + 3 * pitch)), mean(row(q + 3 * pitch), row(f + 3 * pitch)), w, false)
+    }
+    let tp = mvu.px.span(tp0)
+    let to_u = mvu.px.solid(to_u0)
+    let to_v = mvu.px.solid(to_v0)
+    part(to_u, to_v, s0.done(top))
+    part(to_u + tp, to_v + tp, s1.done(top))
+    part(to_u + 2 * tp, to_v + 2 * tp, s2.done(top))
+    part(to_u + 3 * tp, to_v + 3 * tp, s3.done(top))
+}
