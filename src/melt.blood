@@ -172,14 +172,15 @@ const PAIR: u64 = 1664          // the same for the two means that half pixels a
 const LUMA: u64 = 3328          // how far on an entry lies in its plane
 const CHROMA: u64 = 4992
 const WAY: u64 = 6656           // its vector
-const USED: u64 = 8320          // which slots have a weight, two times 24 bits
-const HALF: u64 = 8384          // which of them lie between pixels
-const LIFTY: u64 = 8448         // what the means round up in all
-const LIFTC: u64 = 8480
-const BASES: u64 = 8512         // where the planes of a slot's source begin for this row of cells, luma and then chroma
-const STEPS: u64 = 9344         // from the first pixel to those that are taken into the mean with it, by the way of a vector
-const TINTS: u64 = 9472         // the same for chroma, of even and odd references
-const SPARE: u64 = 9600         // units that go past the edges of the picture
+const USED: u64 = 8320          // which slots have a weight, two times 24 bits,
+const ACROSS: u64 = 8384        // which of them lie between two columns
+const ALONG: u64 = 8448         // and between two rows
+const WHOLE: u64 = 8512         // whether the frame itself makes up all of a cell
+const LIFTY: u64 = 8544         // what the means round up in all
+const LIFTC: u64 = 8576
+const BASES: u64 = 8608         // where the planes of a slot's source begin for this row of cells, luma and then chroma
+const TINTS: u64 = 9440         // the way to the second pixel of a mean in chroma, for even and odd references
+const SPARE: u64 = 9568         // units that go past the edges of the picture
 const ROWS: u64 = 9856          // rows of blocks: x, y and weights of every reference
 /// Rows of cells that are made before the next eight units, and rows of blocks to keep for them.
 const TALL: u64 = 8
@@ -255,6 +256,24 @@ fn prepare(s: Job, j: u64, at: u64) needs { std.Unsafe } {
     std.simd.u32x8.load(o, 0)
 }
 @inline(always) fn down(v: simd<i32, 8>, by: i32) -> simd<i32, 8> { v >> std.simd.i32x8.splat(by) }
+/// The weights of two entries for blocks over both cells, above and below, each with its vector.
+@derive(Copy)
+struct Middle { a: simd<u32, 8>, b: simd<u32, 8>, wa: simd<u32, 8>, wb: simd<u32, 8> }
+/// Gives the weights `w` to the entry in the middle that has the same vector `v`, and returns what no one took. Two blocks at a side
+/// that agree become one.
+@inline(always) @overflow(wrap)
+fn Middle.join(mut m: Middle, v: [simd<u32, 8>; 2], w: [simd<u32, 8>; 2]) -> [simd<u32, 8>; 2] {
+    let left = w
+    for i in 0u64..2u64 {
+        let e = v[i] == m.a
+        let f = (v[i] == m.b) & !e
+        m.wa = m.wa + if_so(e, w[i])
+        m.wb = m.wb + if_so(f, w[i])
+        left[i] = if_so(!(e | f), w[i])
+    }
+    let same = v[0] == v[1]
+    [left[0] + if_so(same, left[1]), if_so(!same, left[1])]
+}
 /// Lists the entries of eight units from column `k` of blocks on, between the rows of blocks at `above` and `below`.
 @overflow(wrap)
 fn gather(s: Job, room0: u64, above0: u64, below0: u64, k: u64) needs { std.Unsafe } {
@@ -271,67 +290,60 @@ fn gather(s: Job, room0: u64, above0: u64, below0: u64, k: u64) needs { std.Unsa
     let liftC = zero
     let over = zero
     let used = [zero; 2]
-    let half = [zero; 2]
+    let across = used
+    let along = used
     let at = 2 * (RIM + k)
     let yp = each(s.own.yp.to_u32())
     let cp = each(s.own.cp.to_u32())
     for r in 0..s.n & 15 {
-        let v = [zero; 6]
-        let w = [zero; 6]
-        // The block over both cells, above and below, and those over the left and over the right one only.
+        let v = [[zero; 2]; 3]
+        let w = [[zero; 2]; 3]
         for h in 0u64..2u64 {
             let p = (if h == 0 { above } else { below }) + r * 3 * size + at
             let x = get(p)
             let y = get(p + size)
-            let xl = get(p - 2)
-            let yl = get(p + size - 2)
             let q = get(p + 2 * size)
-            v[h] = (x & low) | (y << by)
-            v[2 + h] = (xl & low) | (yl << by)
-            v[4 + h] = (x >> by) | (y & high)
-            w[h] = (q & low) | (q << by)
-            w[2 + h] = get(p + 2 * size - 2) & low
-            w[4 + h] = q & high
+            v[0][h] = (x & low) | (y << by)
+            v[1][h] = (get(p - 2) & low) | (get(p + size - 2) << by)
+            v[2][h] = (x >> by) | (y & high)
+            w[0][h] = (q & low) | (q << by)
+            w[1][h] = get(p + 2 * size - 2) & low
+            w[2][h] = q & high
         }
-        // Those at the sides join one in the middle, or one another.
-        for i in 2u64..6u64 {
-            let e = v[i] == v[0]
-            let g = v[i] == v[1]
-            w[0] = w[0] + if_so(e, w[i])
-            w[1] = w[1] + if_so(g & !e, w[i])
-            w[i] = if_so(!(e | g), w[i])
-        }
-        for i in 0u64..3u64 {
-            let e = v[2 * i] == v[2 * i + 1]
-            w[2 * i] = w[2 * i] + if_so(e, w[2 * i + 1])
-            w[2 * i + 1] = if_so(!e, w[2 * i + 1])
-        }
+        let m = Middle { a: v[0][0], b: v[0][1], wa: w[0][0], wb: w[0][1] }
+        let l = m.join(v[1], w[1])
+        let n = m.join(v[2], w[2])
+        let same = m.a == m.b
+        let ways = [m.a, m.b, v[1][0], v[1][1], v[2][0], v[2][1]]
+        let loads = [m.wa + if_so(same, m.wb), if_so(!same, m.wb), l[0], l[1], n[0], n[1]]
         for i in 0u64..6u64 {
             let slot = r * SLOTS + i
             let to = room + 32 * slot
-            let x = ((w[i] + each(0x00700070)) >> each(8)) & each(0x00FF00FF)
+            let way = ways[i]
+            let x = ((loads[i] + each(0x00700070)) >> each(8)) & each(0x00FF00FF)
             put(to + WEIGHT, x)
             sum = sum + x
-            let here = x != zero
-            let bit = each(1u32 << (slot % 24).to_u32())
-            let part = v[i] & each(0x00010001)
+            let here = if_so(x != zero, each(1u32 << (slot % 24).to_u32()))
+            let part = way & each(0x00010001)
             let between = part != zero
             let both = part == each(0x00010001)
-            used[slot / 24 & 1] = used[slot / 24 & 1] | if_so(here, bit)
-            half[slot / 24 & 1] = half[slot / 24 & 1] | if_so(here & between, bit)
+            let word = slot / 24 & 1
+            used[word] = used[word] | here
+            across[word] = across[word] | if_so((part & low) != zero, here)
+            along[word] = along[word] | if_so((part & high) != zero, here)
             liftY = liftY + if_so(between, x)
-            liftC = liftC + if_so((v[i] & each(0x00020002)) != zero, x)
+            liftC = liftC + if_so((way & each(0x00020002)) != zero, x)
             let quarter = ((x + each(0x00020002)) >> each(2)) & each(0x00FF00FF)
             let lesser = (x >> each(1)) & each(0x007F007F)
             let one = std.simd.u32x8.select(both, lesser, x + quarter)
             // Where weights have no sign, what is to be taken off is added upside down, 255 times the weight too much.
             let less = if mvu.px.named() { (each(0x01000100) - quarter) & each(0x00FF00FF) } else { quarter }
             let other = std.simd.u32x8.select(both, x - lesser, less)
-            over = over + if_so(here & between & !both, quarter)
+            over = over + if_so(between & !both, quarter)
             put(to + PAIR, one | (other << each(8)))
-            put(to + WAY, v[i])
-            let px = unsigned(down(signed(v[i] << by), 17))
-            let py = down(signed(v[i]), 17)
+            put(to + WAY, way)
+            let px = unsigned(down(signed(way << by), 17))
+            let py = down(signed(way), 17)
             put(to + LUMA, px + unsigned(py) * yp)
             put(to + CHROMA, (px & each(0xFFFFFFFE)) + unsigned(down(py, 1)) * cp)
         }
@@ -344,23 +356,25 @@ fn gather(s: Job, room0: u64, above0: u64, below0: u64, k: u64) needs { std.Unsa
     put(to + 64, own)
     put(to + 96, zero)
     for i in 0u64..2u64 {
-        put(room + USED + 32 * i, if i == 0 { used[0] | if_so((own & each(0x00800080)) != zero, each(1u32 << 31)) } else { used[1] })
-        put(room + HALF + 32 * i, half[i])
+        put(room + USED + 32 * i, used[i])
+        put(room + ACROSS + 32 * i, across[i])
+        put(room + ALONG + 32 * i, along[i])
     }
+    put(room + WHOLE, own & each(0x00800080))
     let round = (liftY >> each(2)) & each(0x00FF00FF)
     put(room + LIFTY, if mvu.px.named() { round } else { round + (over << each(8)) - over })
     put(room + LIFTC, (liftC >> each(2)) & each(0x00FF00FF))
 }
 
-/// The entries of one of eight units, one bit each: all, those between pixels, and whether the frame itself makes up all of a cell.
+/// The entries of one of eight units, one bit each: all, those between columns and between rows, and whether the frame itself makes up
+/// all of a cell.
 @inline(always) @overflow(wrap)
-fn listed(room: u64, u: u64) -> (u64, u64, bool) needs { std.Unsafe } {
-    let a = mvu.px.rd<u32>(room + USED + 4 * u)
-    let b = mvu.px.rd<u32>(room + USED + 32 + 4 * u)
-    let c = mvu.px.rd<u32>(room + HALF + 4 * u)
-    let d = mvu.px.rd<u32>(room + HALF + 32 + 4 * u)
-    ((a & 0xFFFFFF).to_u64() | (b.to_u64() << 24), c.to_u64() | (d.to_u64() << 24), a >> 31 != 0)
+fn listed(room: u64, u: u64) -> (u64, u64, u64, bool) needs { std.Unsafe } {
+    let at = room + 4 * u
+    (bits(at + USED), bits(at + ACROSS), bits(at + ALONG), mvu.px.rd<u32>(at + WHOLE) != 0)
 }
+@inline(always) @overflow(wrap)
+fn bits(at: u64) -> u64 needs { std.Unsafe } { mvu.px.rd<u32>(at).to_u64() | (mvu.px.rd<u32>(at + 32).to_u64() << 24) }
 /// The slots of the frame itself that fill up a list to pairs.
 @inline(always)
 fn own(m: u64, big: bool) -> u64 { m | if m.popcount() & 1 == 0 { 3u64 << OWN } else { if big { 11u64 << OWN } else { 4u64 << OWN } } }
@@ -372,22 +386,39 @@ fn place(room: u64, plane: u64, slot: u64, u: u64, x: u64) -> u64 needs { std.Un
     mvu.px.solid(base + x + mvu.px.rd<i32>(room + plane + 32 * slot + 4 * u).to_i64().to_u64())
 }
 
-/// Two rows of an entry between pixels: means of `p` and `q` and of `e` and `f`.
+/// Rows 1 and 2 of 0 to 3.
+@inline(always)
+fn next(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    let x = std.simd.u8x32.to_array(a)
+    let y = std.simd.u8x32.to_array(b)
+    let o = [0u8; 32]
+    for i in 0u64..16u64 {
+        o[i] = x[16 + i]
+        o[16 + i] = y[i]
+    }
+    std.simd.u8x32.from_array(o)
+}
+/// Adds two rows half a pixel on: `inner` are the means of the two pixels beside them, `outer` those of the next two.
 @inline(always) @overflow(wrap)
-fn halves(mut a: simd<u16, 16>, mut b: simd<u16, 16>, p: u64, q: u64, e: u64, f: u64, pitch: u64, wl: Bytes, wr: Bytes, turn: simd<u8, 32>) needs { std.Unsafe, X86 } {
-    let c = mean(rows(p, pitch), rows(q, pitch))
-    let g = mean(rows(e, pitch), rows(f, pitch))
-    if !mvu.px.named() { g = g ^ turn }
+fn sharp(mut a: simd<u16, 16>, mut b: simd<u16, 16>, inner: simd<u8, 32>, outer0: simd<u8, 32>, wl: Bytes, wr: Bytes) needs { X86 } {
+    let outer = if mvu.px.named() { outer0 } else { outer0 ^ std.simd.u8x32.splat(255) }
+    a = plus(a, inner, outer, 0, wl)
+    b = plus(b, inner, outer, 8, wr)
+}
+@inline(always) @overflow(wrap)
+fn aside(mut a: simd<u16, 16>, mut b: simd<u16, 16>, p: u64, pitch: u64, wl: Bytes, wr: Bytes) needs { std.Unsafe, X86 } {
+    sharp(mut a, mut b, mean(rows(p, pitch), rows(p + 1, pitch)), mean(rows(p - 1, pitch), rows(p + 2, pitch)), wl, wr)
+}
+/// Adds two rows of two entries.
+@inline(always) @overflow(wrap)
+fn both(mut a: simd<u16, 16>, mut b: simd<u16, 16>, c: simd<u8, 32>, g: simd<u8, 32>, wl: Bytes, wr: Bytes) needs { X86 } {
     a = plus(a, c, g, 0, wl)
     b = plus(b, c, g, 8, wr)
 }
 /// Two rows of two entries on whole pixels.
 @inline(always) @overflow(wrap)
 fn wholes(mut a: simd<u16, 16>, mut b: simd<u16, 16>, p: u64, q: u64, pitch: u64, wl: Bytes, wr: Bytes) needs { std.Unsafe, X86 } {
-    let c = rows(p, pitch)
-    let g = rows(q, pitch)
-    a = plus(a, c, g, 0, wl)
-    b = plus(b, c, g, 8, wr)
+    both(mut a, mut b, rows(p, pitch), rows(q, pitch), wl, wr)
 }
 /// Writes two rows of 16 pixels.
 @inline(always) @overflow(wrap)
@@ -402,7 +433,7 @@ fn luma(room0: u64, u0: u64, x: u64, pitch0: u64, to0: u64, tp0: u64) needs { st
     let room = mvu.px.solid(room0)
     let u = u0 & 7
     let pitch = mvu.px.span(pitch0)
-    let (every, between, big) = listed(room, u)
+    let (every, across, along, big) = listed(room, u)
     let (l, r) = start(mvu.px.rd<u32>(room + LIFTY + 4 * u))
     let a0 = l
     let a1 = l
@@ -412,26 +443,61 @@ fn luma(room0: u64, u0: u64, x: u64, pitch0: u64, to0: u64, tp0: u64) needs { st
     let b1 = r
     let b2 = r
     let b3 = r
-    let m = between
+    let m = across & ~along
     while m != 0 {
         let slot = m.trailing_zeros() & 63
         m = m & (m - 1)
         let w = mvu.px.rd<u32>(room + PAIR + 32 * slot + 4 * u)
         let wl = spread(w)
         let wr = spread(w >> 16)
-        let v = mvu.px.rd<u32>(room + WAY + 32 * slot + 4 * u)
-        let steps = room + STEPS + 32 * ((v & 1) | ((v >> 15) & 2)).to_u64()
         let p = place(room, LUMA, slot, u, x)
-        let q = mvu.px.solid(p + mvu.px.rd<u64>(steps))
-        let e = mvu.px.solid(p + mvu.px.rd<u64>(steps + 8))
-        let f = mvu.px.solid(p + mvu.px.rd<u64>(steps + 16))
-        let turn = std.simd.u8x32.splat(if (v & 1) + ((v >> 16) & 1) == 2 { 0 } else { 255 })
-        halves(mut a0, mut b0, p, q, e, f, pitch, wl, wr, turn)
-        halves(mut a1, mut b1, p + 2 * pitch, q + 2 * pitch, e + 2 * pitch, f + 2 * pitch, pitch, wl, wr, turn)
-        halves(mut a2, mut b2, p + 4 * pitch, q + 4 * pitch, e + 4 * pitch, f + 4 * pitch, pitch, wl, wr, turn)
-        halves(mut a3, mut b3, p + 6 * pitch, q + 6 * pitch, e + 6 * pitch, f + 6 * pitch, pitch, wl, wr, turn)
+        aside(mut a0, mut b0, p, pitch, wl, wr)
+        aside(mut a1, mut b1, p + 2 * pitch, pitch, wl, wr)
+        aside(mut a2, mut b2, p + 4 * pitch, pitch, wl, wr)
+        aside(mut a3, mut b3, p + 6 * pitch, pitch, wl, wr)
     }
-    m = own(every & ~between, big)
+    m = along & ~across
+    while m != 0 {
+        let slot = m.trailing_zeros() & 63
+        m = m & (m - 1)
+        let w = mvu.px.rd<u32>(room + PAIR + 32 * slot + 4 * u)
+        let wl = spread(w)
+        let wr = spread(w >> 16)
+        let p = mvu.px.solid(place(room, LUMA, slot, u, x) - pitch)
+        // Every row is read just once.
+        let r0 = rows(p, pitch)
+        let r2 = rows(p + 2 * pitch, pitch)
+        let r4 = rows(p + 4 * pitch, pitch)
+        let r6 = rows(p + 6 * pitch, pitch)
+        let r8 = rows(p + 8 * pitch, pitch)
+        let r10 = rows(p + 10 * pitch, pitch)
+        let r3 = next(r2, r4)
+        let r5 = next(r4, r6)
+        let r7 = next(r6, r8)
+        sharp(mut a0, mut b0, mean(next(r0, r2), r2), mean(r0, r3), wl, wr)
+        sharp(mut a1, mut b1, mean(r3, r4), mean(r2, r5), wl, wr)
+        sharp(mut a2, mut b2, mean(r5, r6), mean(r4, r7), wl, wr)
+        sharp(mut a3, mut b3, mean(r7, r8), mean(r6, next(r8, r10)), wl, wr)
+    }
+    m = across & along
+    while m != 0 {
+        let slot = m.trailing_zeros() & 63
+        m = m & (m - 1)
+        let w = mvu.px.rd<u32>(room + PAIR + 32 * slot + 4 * u)
+        let wl = spread(w)
+        let wr = spread(w >> 16)
+        let p = place(room, LUMA, slot, u, x)
+        let r0 = mean(rows(p, pitch), rows(p + 1, pitch))
+        let r2 = mean(rows(p + 2 * pitch, pitch), rows(p + 2 * pitch + 1, pitch))
+        let r4 = mean(rows(p + 4 * pitch, pitch), rows(p + 4 * pitch + 1, pitch))
+        let r6 = mean(rows(p + 6 * pitch, pitch), rows(p + 6 * pitch + 1, pitch))
+        let r8 = mean(rows(p + 8 * pitch, pitch), rows(p + 8 * pitch + 1, pitch))
+        both(mut a0, mut b0, r0, next(r0, r2), wl, wr)
+        both(mut a1, mut b1, r2, next(r2, r4), wl, wr)
+        both(mut a2, mut b2, r4, next(r4, r6), wl, wr)
+        both(mut a3, mut b3, r6, next(r6, r8), wl, wr)
+    }
+    m = own(every & ~(across | along), big)
     while m != 0 {
         let s = m.trailing_zeros() & 63
         m = m & (m - 1)
@@ -457,10 +523,7 @@ fn luma(room0: u64, u0: u64, x: u64, pitch0: u64, to0: u64, tp0: u64) needs { st
 /// Two rows of two entries of chroma, each a mean of two.
 @inline(always) @overflow(wrap)
 fn tinted(mut a: simd<u16, 16>, mut b: simd<u16, 16>, p: [u64; 2], q: [u64; 2], pitch: u64, wl: Bytes, wr: Bytes) needs { std.Unsafe, X86 } {
-    let c = mean(rows(p[0], pitch), rows(q[0], pitch))
-    let g = mean(rows(p[1], pitch), rows(q[1], pitch))
-    a = plus(a, c, g, 0, wl)
-    b = plus(b, c, g, 8, wr)
+    both(mut a, mut b, mean(rows(p[0], pitch), rows(q[0], pitch)), mean(rows(p[1], pitch), rows(q[1], pitch)), wl, wr)
 }
 /// Writes two rows of 8 pixels of U and of V, which stand in turn.
 @inline(always) @overflow(wrap)
@@ -479,7 +542,7 @@ fn chroma(room0: u64, u0: u64, x: u64, pitch0: u64, to_u0: u64, to_v0: u64, tp0:
     let room = mvu.px.solid(room0)
     let u = u0 & 7
     let pitch = mvu.px.span(pitch0)
-    let (every, _, big) = listed(room, u)
+    let (every, _, _, big) = listed(room, u)
     let (l, r) = start(mvu.px.rd<u32>(room + LIFTC + 4 * u))
     let a0 = l
     let a1 = l
@@ -519,8 +582,6 @@ pub fn run(s: Job, room0: u64) needs { std.Unsafe, mvu.vs.Libc, X86 }
     let yp = s.own.yp
     let cp = s.own.cp
     for slot in OWN..ALL { for part in [LUMA, CHROMA, WAY] { put(room + part + 32 * slot, each(0)) } }
-    let steps = [[0u64; 3], [1, 0 - 1, 2], [yp, 0 - yp, 2 * yp], [yp + 1, 1, yp]]
-    for i in 0u64..4u64 { for k in 0u64..3u64 { mvu.px.wr<u64>(room + STEPS + 32 * i + 8 * k, steps[i][k]) } }
     // Of the four samples around a place between both ways two will do, by turns the one pair and the other.
     let tints = [[0u64, 0], [0, 2], [0, cp], [0, cp + 2], [0, 0], [0, 2], [0, cp], [2, cp]]
     for i in 0u64..8u64 { for k in 0u64..2u64 { mvu.px.wr<u64>(room + TINTS + 16 * i + 8 * k, tints[i][k]) } }
