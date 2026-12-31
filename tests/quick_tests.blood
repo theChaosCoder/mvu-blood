@@ -1,0 +1,743 @@
+/// The fast way against formulas as one would write them down, one pixel at a time: the planes of its super clips, its search and its
+/// mixing.
+namespace mvu.tests
+
+/// A pixel in a plane of samples of `z` bytes. The next one is `step` samples away, the next row `pitch` bytes.
+@derive(Copy)
+struct Spot { z: u64, at: u64, step: i32, pitch: u64 }
+/// The value `x` pixels to the right and `y` rows below.
+fn Spot.see(s: Spot, x: i32, y: i32) -> i32 needs { std.Unsafe } {
+    let at = mvu.px.off(s.at, y.to_i64() * s.pitch.to_i64() + (x * s.step * s.z.to_i32()).to_i64())
+    if s.z == 1 { mvu.px.rd<u8>(at).to_i32() } else { mvu.px.rd<u16>(at).to_i32() }
+}
+
+/// Plane `p` of a frame in the stand-in, from the pixel on that has `left` columns before it and `above` rows. A sample has `step` others
+/// of the same kind behind it.
+fn Frame.spot(f: Frame, p: i32, left: i32, above: i32, step: i32) -> Spot needs { Stage } {
+    let z = f.format.bytes.to_u64()
+    Spot { z, at: f.at(p) + above.to_u64() * f.stride(p) + (left * step).to_u64() * z, step, pitch: f.stride(p) }
+}
+/// The frames that a property holds.
+fn children(f: u64, key: str) -> Vec<Frame> needs { Stage } {
+    let k = mvu.filter.c_text(key).into_raw()
+    let at = entry_of(mvu.px.rd<Frame>(f).props, k)
+    mvu.vs.Libc.free(k)
+    if at == 0 { return [] }
+    let e = mvu.px.rd<Entry>(at)
+    Vec.from_fn(e.count.to_u64()) { i => mvu.px.rd<Frame>(mvu.px.rd<u64>(e.values + 8 * i)) }
+}
+/// The mean of the four pixels that begin at `x`, `y`, rounded to the nearest.
+fn Spot.square(s: Spot, x: i32, y: i32) -> i32 needs { std.Unsafe } { (s.see(x, y) + s.see(x + 1, y) + s.see(x, y + 1) + s.see(x + 1, y + 1) + 2) / 4 }
+
+/// How far the planes of a super clip go on beyond the picture: columns, and rows of luma. Around means there are as many everywhere.
+const BESIDE: i32 = 64
+const ABOVE: i32 = 28
+const AROUND: i32 = 40
+
+/// How a plane is made of another.
+@derive(Copy)
+enum Made { Same, Eighth, Mean }
+/// Whether a plane of `w` x `h` samples and `beside` columns and `above` rows around it is made of `from`, whose first `real` columns and
+/// rows count. All others repeat the nearest.
+fn made_right(mut t: std.Tape, what: str, got: Spot, size: (i32, i32), around: (i32, i32), from: Spot, real: (i32, i32), how: Made, bits: i32) -> bool needs { std.Unsafe } {
+    for y in -around.1..size.1 + around.1 {
+        for x in -around.0..size.0 + around.0 {
+            let (i, j) = (std.num.clamp(x, 0, real.0 - 1), std.num.clamp(y, 0, real.1 - 1))
+            let want = match how {
+                .Same => from.see(i, j)
+                .Eighth => std.num.min((from.see(i, j) + (1i32 << (bits - 8) >> 1)) >> (bits - 8), 255)
+                .Mean => from.square(2 * i, 2 * j)
+            }
+            if got.see(x, y) == want { continue }
+            t.show(what, "$x $y of ${size.0} x ${size.1}, $bits bits: ${got.see(x, y)}, should be $want")
+            return false
+        }
+    }
+    true
+}
+/// 8 bits as often as all other depths.
+fn any_depth(mut t: std.Tape) -> i32 { if t.pick(2) == 0 { 8 } else { 9 + t.pick(8).to_i32() } }
+/// A texture of large and small spots without an end, from 0 to 237.
+fn spots(x: i32, y: i32) -> u64 {
+    let (i, j) = ((x + 1024).to_i64(), (y + 1024).to_i64())
+    hash(i >> 4, j >> 4) % 100 + hash(i >> 2, j >> 2) % 80 + hash(i, j) % 60
+}
+/// A clip of `n` pictures that the fast way takes: random samples, or spots that move, with a little noise.
+fn any_clip(mut t: std.Tape, mut d: Dice, w: i32, h: i32, n: i32) -> Studio needs { Stage } {
+    let bits = any_depth(mut t)
+    let how = t.pick(4)
+    let f = format_of(if t.pick(4) == 0 { mvu.vs.GRAY } else { mvu.vs.YUV }, 0, bits, 1, 1)
+    if f.planes == 1 { f = format_of(mvu.vs.GRAY, 0, bits, 0, 0) }
+    let v = open()
+    let frames: Vec<u64> = []
+    let one = 1u64 << (bits - 8).to_u64()
+    for k in 0..n {
+        let at = new_frame(v.core, f, w, h, 0, [0; 3])
+        let pic = mvu.px.rd<Frame>(at)
+        for p in 0..f.planes {
+            for y in 0..pic.height(p) {
+                for x in 0..pic.width(p) {
+                    let light = if how == 3 { spots(x - 3 * k, y + 2 * k) * one + d.below(8 * one) } else { d.sample(how, 256 * one - 1) }
+                    put(f.bytes.to_u64(), pic.at(p) + y.to_u64() * pic.stride(p), x.to_u64(), light)
+                }
+            }
+        }
+        frames.push(ours(at))
+    }
+    let s = Studio { v, clips: [] }
+    s.add("clip", mvu.vs.Info { format: f, fps_num: 24, fps_den: 1, width: w, height: h, frames: 0 }, frames)
+    s
+}
+/// The arguments that ask for the fast way.
+fn fast_super(pad: i64) -> Job { Job { id: mvu.SUPER, args: [clips("clip", ["clip"]), ints("blksize", [16]), ints("overlap", [8]), ints("pad", [pad]), ints("fast", [1])] } }
+/// What a clip's `size` pixels are grown to: whole blocks of 16 with 8 of them shared.
+fn grown(size: i32) -> i32 { std.num.max((size + 7) / 8 * 8, 16) }
+
+/// What a frame of a fast super clip shows: Y, U and V, and luma in 8 bits, which is all that the search sees.
+struct Shown { planes: Vec<Spot>, eight: Spot, bits: i32 }
+fn shown(f: u64) -> Shown needs { Stage } {
+    let bits = mvu.px.rd<Frame>(f).format.bits
+    let whole = children(f, "MVUtensilsSuperWhole")
+    let planes: Vec<Spot> = [whole[0].spot(0, BESIDE, ABOVE, 1)]
+    if whole.len() == 2 {
+        let u = whole[1].spot(0, BESIDE / 2, ABOVE / 2, 2)
+        planes.push(u)
+        planes.push(Spot { at: u.at + u.z, ..u })
+    }
+    Shown { planes, eight: if bits == 8 { planes[0] } else { children(f, "MVUtensilsSuperEight")[0].spot(0, BESIDE, ABOVE, 1) }, bits }
+}
+test "the planes of a fast super clip are what plain formulas make of the picture" {
+    provide { std.Unsafe } { provide { Parts } {
+        verify.property(.{ name: "planes", trials: 200 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            // Of any size: the blocks go on beyond it.
+            let (w, h) = (2 * t.int_span(5, 120).to_i32(), 2 * t.int_span(5, 90).to_i32())
+            let s = any_clip(mut t, mut d, w, h, 1)
+            defer s.close()
+            s.develop("super", fast_super(16))
+            let src = mvu.px.rd<Frame>(frame_of(s.clip("clip"), 0))
+            let made = frame_of(s.clip("super"), 0)
+            let bits = src.format.bits
+            let full = (grown(w), grown(h))
+            let f = shown(made)
+            assert f.planes.len().to_i32() == src.format.planes
+            let good = made_right(mut t, "luma", f.planes[0], full, (BESIDE, ABOVE), src.spot(0, 0, 0, 1), (w, h), .Same, bits)
+            for p in 1..src.format.planes {
+                good = good && made_right(mut t, "chroma $p", f.planes[p.to_u64()], (full.0 / 2, full.1 / 2), (BESIDE / 2, ABOVE / 2), src.spot(p, 0, 0, 1), (w / 2, h / 2), .Same, bits)
+            }
+            let below = f.eight
+            if bits > 8 { good = good && made_right(mut t, "in 8 bits", below, full, (BESIDE, ABOVE), f.planes[0], full, .Eighth, bits) }
+            // Every level has half of the pixels of the one before, in even numbers, and 40 at least.
+            let k = 0i32
+            for m in children(made, "MVUtensilsSuperMeans") {
+                let half = ((full.0 >> k) / 2, (full.1 >> k) / 2)
+                assert k == 0 || std.num.min(full.0, full.1) >> k >= 40
+                let here = m.spot(0, AROUND, AROUND, 1)
+                good = good && made_right(mut t, "means of level $k", here, half, (AROUND, AROUND), below, half, .Mean, bits)
+                below = here
+                k += 1
+            }
+            good && (k == 8 || std.num.min(full.0, full.1) >> k < 40)
+        }
+    } }
+}
+
+test "the SADs of a tile are sums over plain means of 2 x 2 pixels, whichever way those are laid" {
+    provide { std.Unsafe, mvu.vs.Libc, Pages, mvu.flip.X86, mvu.melt.X86 } {
+        verify.property(.{ name: "tile", trials: 2000 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            defer d.release()
+            let (how, other) = (t.pick(3), t.pick(3))
+            // What a tile of 7 x 4 blocks is made of, one pixel further on both ways included, and its means in the reference.
+            let pitch = 65 + d.below(40)
+            let s = Spot { z: 1, at: d.block(1, pitch, 65, 41, how), step: 1, pitch }
+            let r = Spot { z: 1, at: d.block(1, pitch, 32, 20, other), step: 1, pitch }
+            if how == 2 && other == 2 { for i in 0..19 * pitch + 32 { put(1, r.at, i, 0) } }
+            let tile = d.room(4 * mvu.flip.TILE)
+            mvu.flip.keep(tile, s.at, pitch)
+            let got = d.room(4 * 16)
+            for way in 0i32..4i32 {
+                mvu.flip.sads(tile + way.to_u64() * mvu.flip.TILE, r.at, pitch).back(got, 16)
+                for by in 0i32..4i32 {
+                    for bx in 0i32..7i32 {
+                        let sum = 0i32
+                        for j in 0i32..8i32 { for i in 0i32..8i32 { sum += distance_of(s.square(8 * bx + 2 * i + (way & 1), 8 * by + 2 * j + (way >> 1)), r.see(4 * bx + i, 4 * by + j)) } }
+                        let sad = mvu.px.rd<u16>(got + (16 * by + 2 * bx).to_u64()).to_i32()
+                        if sad == 4 * sum { continue }
+                        t.show("block", "$bx $by, way $way: $sad, should be ${4 * sum}")
+                        return false
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+fn distance_of(a: i32, b: i32) -> i32 { std.num.max(a - b, b - a) }
+
+/// A picture of `w` x `h` pixels with borders, moved by `by` pixels: `how` below 3 is that of `Dice.sample`, more is a texture of large
+/// and small spots, with noise of up to `how` - 3, 17 at most.
+fn Dice.painted(mut d: Dice, w: i32, h: i32, by: (i32, i32), how: u64) -> Spot needs { std.Unsafe, Pages } {
+    let pitch = lined((w + 2 * BESIDE).to_u64())
+    let rows = (h + 2 * ABOVE).to_u64()
+    let at = d.bordered(1, pitch, rows, (BESIDE, ABOVE), 255, std.num.min(how, 2))
+    if how >= 3 {
+        for y in -ABOVE..h + ABOVE {
+            for x in -BESIDE..w + BESIDE {
+                mvu.px.wr<u8>(mvu.px.off(at, y.to_i64() * pitch.to_i64() + x.to_i64()), (spots(x - by.0, y - by.1) + d.below(how - 2)).to_u8())
+            }
+        }
+    }
+    Spot { z: 1, at, step: 1, pitch }
+}
+/// The levels of a picture, as `Super` makes them.
+fn Dice.levels(mut d: Dice, s: Spot, w: i32, h: i32) -> Vec<mvu.flip.Level> needs { std.Unsafe, mvu.vs.Libc, Pages } {
+    let out: Vec<mvu.flip.Level> = []
+    let (from, fp) = (s.at, s.pitch)
+    let k = 0i32
+    while k == 0 || std.num.min(w, h) >> k >= 40 {
+        let (kw, kh) = (w >> k & ~1i32, h >> k & ~1i32)
+        let size = mvu.flip.Level.size(kw, kh)
+        let pitch = lined(size.0.to_u64())
+        let l = mvu.flip.Level.lie(from, fp, kw, kh, d.room(pitch * size.1.to_u64()), pitch)
+        l.fill(0, (kh / 2).to_u64())
+        l.close()
+        out.push(l)
+        from = l.at
+        fp = l.pitch
+        k += 1
+    }
+    out
+}
+fn picture_of(l: mvu.flip.Level) -> Spot { Spot { z: 1, at: l.from, step: 1, pitch: l.fp } }
+
+/// Four times the sum of absolute differences between the means of 2 x 2 pixels in the block at `x`, `y` and in the one `vx`, `vy` whole
+/// pixels away in `b`. The means of `b` begin at even pixels, and around its picture the nearest repeat. Where a way is odd, those of
+/// the block begin one pixel further on.
+fn mean_sad(a: mvu.flip.Level, b: mvu.flip.Level, x: i32, y: i32, vx: i32, vy: i32) -> i32 needs { std.Unsafe } {
+    let (p, q) = (picture_of(a), picture_of(b))
+    let sum = 0i32
+    for j in 0i32..8i32 {
+        for i in 0i32..8i32 {
+            let (px, py) = (x + (vx & 1) + 2 * i, y + (vy & 1) + 2 * j)
+            let (rx, ry) = (std.num.clamp((px + vx) >> 1, 0, b.w / 2 - 1), std.num.clamp((py + vy) >> 1, 0, b.h / 2 - 1))
+            sum += distance_of(p.square(px, py), q.square(2 * rx, 2 * ry))
+        }
+    }
+    4 * sum
+}
+/// Whether a vector, in half pixels, leads the block at pixel `x`, `y` no further than `pad` pixels out of a picture of `w` x `h`.
+fn stays(x: i32, y: i32, vx: i32, vy: i32, w: i32, h: i32, pad: i32) -> bool {
+    2 * x + vx >= -2 * pad && 2 * y + vy >= -2 * pad && 2 * x + vx < 2 * (w - 16 + pad) && 2 * y + vy < 2 * (h - 16 + pad)
+}
+/// Half a pixel to the side where the cost `a` or `b` is lower, or none: the best cost in between and the lower one have to be nearer to
+/// each other than `bias` 256ths of the way to the higher one, or than `tie` 256ths of the best.
+fn plain_lean(a: i32, best: i32, b: i32, r: mvu.flip.Rules) -> i32 {
+    let low = std.num.max(std.num.max(std.num.min(a, b) - best, 0) - best * r.tie / 256, 0)
+    let high = std.num.max(std.num.max(a, b) - best, 0) * r.bias / 256
+    if high <= low { 0 } else { if a >= b { 1 } else { -1 } }
+}
+fn vector_of(f: mvu.flip.Plane, bx: i32, by: i32) -> (i32, i32, i32) needs { std.Unsafe } {
+    let at = by.to_u64() * f.pitch + 2 * bx.to_u64()
+    (mvu.px.rd<i16>(f.x + at).to_i32(), mvu.px.rd<i16>(f.y + at).to_i32(), mvu.px.rd<u16>(f.sad + at).to_i32())
+}
+/// The search in a room between fences.
+fn Dice.searched(mut d: Dice, a: [mvu.flip.Level], b: [mvu.flip.Level], r: mvu.flip.Rules) -> mvu.flip.Plane needs { std.Unsafe, mvu.vs.Libc, Pages, mvu.flip.X86, mvu.melt.X86 } {
+    mvu.flip.run(a, b, r, d.room(mvu.flip.room_for(((a[0].w - 8) / 8).to_u64(), ((a[0].h - 8) / 8).to_u64())))
+}
+
+/// Searches pictures of `nx` x `ny` blocks for vectors of up to `far` pixels, and looks for the best of all of them one by one.
+fn best_of_all(mut t: std.Tape, mut d: Dice, nx: i32, ny: i32, far: i32) -> bool needs { std.Unsafe, mvu.vs.Libc, Pages, mvu.flip.X86, mvu.melt.X86 } {
+    let (w, h) = (8 * nx + 8, 8 * ny + 8)
+    let how = t.pick(8)
+    let a = d.levels(d.painted(w, h, (0, 0), how), w, h)
+    let b = d.levels(d.painted(w, h, (t.int_span(-8, 8).to_i32(), t.int_span(-8, 8).to_i32()), if t.pick(4) == 0 { t.pick(3) } else { how }), w, h)
+    let r = mvu.flip.Rules { far, pad: 1 + t.pick(16).to_i32(), ..mvu.flip.Rules {} }
+    if t.pick(2) == 0 { r = mvu.flip.Rules { bias: t.pick(256).to_i32(), tie: t.pick(256).to_i32(), ..r } }
+    let f = d.searched(a[0..1], b[0..1], r)
+    assert f.nx == nx.to_u64() && f.ny == ny.to_u64()
+    for by in 0..ny {
+        for bx in 0..nx {
+            let (x, y) = (8 * bx, 8 * by)
+            let best = (0i32, 0i32, 65536i32)
+            for j in -far..=far {
+                for i in -far..=far {
+                    if !stays(x, y, 2 * i, 2 * j, w, h, r.pad) { continue }
+                    let here = mean_sad(a[0], b[0], x, y, i, j)
+                    if here < best.2 { best = (i, j, here) }
+                }
+            }
+            let (vx, vy, sad) = best
+            let want = (2 * vx, 2 * vy, sad)
+            // Only between vectors that were tried, and where not one block of the whole tile of 7 x 4 would leave the picture.
+            let (tx, ty) = (x / 56 * 56, y / 32 * 32)
+            if vx > -far && vx < far && tx + vx > -r.pad && 2 * (tx + 48 + vx) + 1 < 2 * (w - 16 + r.pad) {
+                want.0 += plain_lean(mean_sad(a[0], b[0], x, y, vx - 1, vy), sad, mean_sad(a[0], b[0], x, y, vx + 1, vy), r)
+            }
+            if vy > -far && vy < far && ty + vy > -r.pad && 2 * (ty + 24 + vy) + 1 < 2 * (h - 16 + r.pad) {
+                want.1 += plain_lean(mean_sad(a[0], b[0], x, y, vx, vy - 1), sad, mean_sad(a[0], b[0], x, y, vx, vy + 1), r)
+            }
+            let got = vector_of(f, bx, by)
+            if got == want { continue }
+            t.show("block", "$bx $by of $nx x $ny: ${got.0} ${got.1} sad ${got.2}, should be ${want.0} ${want.1} sad ${want.2}")
+            return false
+        }
+    }
+    true
+}
+/// The most blocks that the fast way takes in a row or a column.
+const LONG: u64 = 2047
+
+test "on one level the fast search finds the best of all vectors, and leans to where the costs beside it fall" {
+    provide { std.Unsafe, mvu.vs.Libc, Pages, mvu.flip.X86, mvu.melt.X86 } {
+        verify.property(.{ name: "level", trials: 250 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            defer d.release()
+            best_of_all(mut t, mut d, 1 + t.pick(9).to_i32(), 1 + t.pick(9).to_i32(), 1 + t.pick(7).to_i32())
+        }
+        verify.property(.{ name: "long", trials: 8 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            defer d.release()
+            let (long, short) = (LONG.to_i32(), 1 + t.pick(2).to_i32())
+            if t.pick(2) == 0 { best_of_all(mut t, mut d, long, short, 3) } else { best_of_all(mut t, mut d, short, long, 3) }
+        }
+    }
+}
+
+/// Where block `bx`, `by` is expected out of the coarser level, in half pixels, and what it costs to be elsewhere: twice the mean of the
+/// four nearest vectors, which count 9 to 3 to 3 to 1, and a lambda that shrinks as the SAD of the nearest grows.
+fn expected(u: mvu.flip.Plane, bx: i32, by: i32, r: mvu.flip.Rules) -> (i32, i32, i32) needs { std.Unsafe } {
+    let (x, y) = (bx / 2, by / 2)
+    let (i, j) = (if bx % 2 == 1 { x + 1 } else { x - 1 }, if by % 2 == 1 { y + 1 } else { y - 1 })
+    let (a, b, c, e) = (nearest(u, x, y), nearest(u, i, y), nearest(u, x, j), nearest(u, i, j))
+    let all = (r.lsad * 4).to_f32()
+    let part = all / (all + a.2.to_f32() * 0.5)
+    let lambda = std.f32.min(r.lambda.to_f32() * 32.0 * (r.fine.to_f32() / 100.0) * part * part, 65535.0)
+    ((9 * a.0 + 3 * b.0 + 3 * c.0 + e.0) >> 3, (9 * a.1 + 3 * b.1 + 3 * c.1 + e.1) >> 3, lambda.to_i32())
+}
+/// The vector of a block, or of the nearest one where there is none.
+fn nearest(f: mvu.flip.Plane, bx: i32, by: i32) -> (i32, i32, i32) needs { std.Unsafe } { vector_of(f, std.num.clamp(bx, 0, f.nx.to_i32() - 1), std.num.clamp(by, 0, f.ny.to_i32() - 1)) }
+/// What a vector costs whose SAD is known: up to 63 half pixels either way count.
+fn plain_cost(sad: i32, x: i32, y: i32, to: (i32, i32, i32)) -> i32 {
+    let (dx, dy) = (std.num.min(distance_of(x, to.0), 63), std.num.min(distance_of(y, to.1), 63))
+    std.num.min(sad + ((8 * (dx * dx + dy * dy)).to_i64() * to.2.to_i64() >> 16).to_i32(), 65535)
+}
+/// The even numbers next to `v`, or `v` itself twice.
+fn whole_ones(v: i32) -> [i32; 2] { [v - (v & 1), v + (v & 1)] }
+
+test "a fast search over several levels gives true SADs, never costs more than no motion, and stays near the picture" {
+    provide { std.Unsafe, mvu.vs.Libc, Pages, mvu.flip.X86, mvu.melt.X86 } {
+        verify.property(.{ name: "levels", trials: 150 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            defer d.release()
+            let (nx, ny) = (9 + t.pick(28).to_i32(), 9 + t.pick(20).to_i32())
+            let (w, h) = (8 * nx + 8, 8 * ny + 8)
+            let how = t.pick(8)
+            let a = d.levels(d.painted(w, h, (0, 0), how), w, h)
+            let b = d.levels(d.painted(w, h, (t.int_span(-30, 30).to_i32(), t.int_span(-30, 30).to_i32()), if t.pick(4) == 0 { t.pick(3) } else { how }), w, h)
+            let r = mvu.flip.Rules { lambda: [150i32, 0, 3000, t.pick(3000).to_i32()][t.pick(4)], lsad: 1 + t.pick(8000).to_i32(), pad: 1 + t.pick(16).to_i32(), ..mvu.flip.Rules {} }
+            // The second level is what a search finds that begins there, if the lambda is right and so is the way out of the picture.
+            let u = d.searched(a[1..], b[1..], mvu.flip.Rules { lambda: 2 * r.lambda, fine: 100, pad: r.pad / 2, ..r })
+            let f = d.searched(a[..], b[..], r)
+            for by in 0..ny {
+                for bx in 0..nx {
+                    let (x, y) = (8 * bx, 8 * by)
+                    let (vx, vy, sad) = vector_of(f, bx, by)
+                    let to = expected(u, bx, by, r)
+                    let still = plain_cost(mean_sad(a[0], b[0], x, y, 0, 0), 0, 0, to)
+                    // The SAD is that of a whole vector, from which the last half pixel leads away.
+                    let good = false
+                    for i in whole_ones(vx) {
+                        for j in whole_ones(vy) { good = good || (stays(x, y, i, j, w, h, r.pad) && mean_sad(a[0], b[0], x, y, i / 2, j / 2) == sad && plain_cost(sad, i, j, to) <= still) }
+                    }
+                    if good && stays(x, y, vx, vy, w, h, r.pad) { continue }
+                    t.show("block", "$bx $by of $nx x $ny: $vx $vy sad $sad, no motion costs $still")
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+test "the fast search finds how far a picture has moved" {
+    provide { std.Unsafe, mvu.vs.Libc, Pages, mvu.flip.X86, mvu.melt.X86 } {
+        verify.property(.{ name: "moved", trials: 100 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            defer d.release()
+            let (w, h) = (8 * (20 + t.pick(20).to_i32()), 8 * (15 + t.pick(20).to_i32()))
+            let at = (d.below(1000).to_i32(), d.below(1000).to_i32())
+            let noise = 3 + t.pick(8)
+            let a = d.levels(d.painted(w, h, at, noise), w, h)
+            // As far as the coarsest level looks.
+            let far = 7i64 << (a.len().to_i64() - 1)
+            let (x, y) = (t.int_span(-far, far).to_i32(), t.int_span(-far, far).to_i32())
+            let b = d.levels(d.painted(w, h, (at.0 + x, at.1 + y), noise), w, h)
+            let f = d.searched(a[..], b[..], mvu.flip.Rules {})
+            let (all, right) = (0u64, 0u64)
+            for by in 0..f.ny.to_i32() {
+                for bx in 0..f.nx.to_i32() {
+                    // Where a block has left the picture there is nothing to find.
+                    if !stays(8 * bx, 8 * by, 2 * x, 2 * y, w, h, 0) { continue }
+                    all += 1
+                    let v = vector_of(f, bx, by)
+                    if v.0 == 2 * x && v.1 == 2 * y { right += 1 }
+                }
+            }
+            t.show("moved", "$x $y, found by $right of $all blocks")
+            10 * right >= 9 * all
+        }
+    }
+}
+
+/// The sample half a pixel or none to the right of `x`, `y`, and as much below, first between rows and then between columns. Of
+/// samples with more than 11 bits, `cut` are left out.
+fn halfway(s: Spot, x: i32, y: i32, right: i32, below: i32, cut: i32, top: i32) -> i32 needs { std.Unsafe } {
+    if right + below == 0 { return s.see(x, y) >> cut }
+    let v = [0.0f64; 6]
+    for k in 0i32..6i32 { v[k.to_u64()] = (if right == 1 { halfway(s, x + k - 2, y, 0, below, cut, top) } else { s.see(x, y + k - 2) >> cut }).to_f64() }
+    weighed(SHARP[2], v, top.to_f64()).to_i32()
+}
+/// Twice the sum of absolute differences in every other row between the `size` x `size` samples at `x`, `y` and those that a vector in
+/// half samples leads to, as if they had 8 bits.
+fn half_sad(s: Spot, r: Spot, x: i32, y: i32, vx: i32, vy: i32, size: i32, bits: i32) -> f64 needs { std.Unsafe } {
+    let kept = std.num.min(bits, 11)
+    let sum = 0i32
+    for j in 0..size / 2 {
+        for i in 0..size { sum += distance_of(s.see(x + i, y + 2 * j) >> (bits - kept), halfway(r, x + i + (vx >> 1), y + 2 * j + (vy >> 1), vx & 1, vy & 1, bits - kept, (1i32 << kept) - 1)) }
+    }
+    (2 * sum).to_f64() / (1i32 << (kept - 8)).to_f64()
+}
+/// The SAD on the pixels themselves, of the first `planes` planes.
+fn true_sad(a: Shown, b: Shown, planes: u64, x: i32, y: i32, vx: i32, vy: i32) -> f64 needs { std.Unsafe } {
+    let sum = half_sad(a.planes[0], b.planes[0], x, y, vx, vy, 16, a.bits)
+    for p in 1..planes { sum += half_sad(a.planes[p], b.planes[p], x / 2, y / 2, vx >> 1, vy >> 1, 8, a.bits) }
+    sum
+}
+/// The straight line through true SADs, by the SADs that the search has, which comes nearest to all: how it rises, never down, and where
+/// it begins. They are those of every tenth block both ways, or of more where that would be fewer than twelve.
+fn line_of(a: Shown, b: Shown, planes: u64, f: mvu.flip.Plane) -> (f64, f64) needs { std.Unsafe } {
+    let known: Vec<(f64, f64)> = []
+    let (across, down) = (std.num.clamp(f.nx.to_i32() / 12, 1, 10), std.num.clamp(f.ny.to_i32() / 12, 1, 10))
+    for by in 0..f.ny.to_i32() {
+        for bx in 0..f.nx.to_i32() {
+            if by % down != down / 2 || bx % across != across / 2 { continue }
+            let (vx, vy, sad) = vector_of(f, bx, by)
+            known.push((sad.to_f64(), true_sad(a, b, planes, 8 * bx, 8 * by, vx, vy)))
+        }
+    }
+    let n = known.len().to_f64()
+    let (mx, my) = (0.0f64, 0.0f64)
+    for k in known {
+        mx += k.0 / n
+        my += k.1 / n
+    }
+    let (up, all) = (0.0f64, 0.0f64)
+    for k in known {
+        up += (k.0 - mx) * (k.1 - my)
+        all += (k.0 - mx) * (k.0 - mx)
+    }
+    let slope = if all > 0.01 { std.f64.max(up / all, 0.0) } else { 0.0 }
+    (slope, my - slope * mx)
+}
+
+test "Analyse stores the vectors of the fast search, with SADs on a line through true ones" {
+    provide { std.Unsafe } { provide { Parts, mvu.flip.X86, mvu.melt.X86 } {
+        verify.property(.{ name: "analyse", trials: 200 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            defer d.release()
+            let (w, h) = (2 * t.int_span(5, 120).to_i32(), 2 * t.int_span(5, 90).to_i32())
+            let s = any_clip(mut t, mut d, w, h, 2)
+            defer s.close()
+            let pad = 2 + 2 * t.pick(12).to_i64()
+            let (lambda, lsad) = ([1000i64, 0, 5000][t.pick(3)], [400i64, 100, 3000][t.pick(3)])
+            // There and back.
+            let (from, delta) = ([0i32, 1][t.pick(2)], 1i64)
+            if from == 1 { delta = -1 }
+            let chroma = t.pick(3) > 0
+            s.develop("super", fast_super(pad))
+            s.develop("vectors", Job { id: mvu.ANALYSE, args: [clips("super", ["super"]), ints("delta", [delta]), ints("mvlambda", [lambda]), ints("lsad", [lsad]), ints("chroma", [if chroma { 1 } else { 0 }])] })
+            let (a, b) = (shown(frame_of(s.clip("super"), from)), shown(frame_of(s.clip("super"), 1 - from)))
+            let r = mvu.flip.Rules { lambda: (150 * lambda / 1000).to_i32(), lsad: (lsad / 2).to_i32(), pad: std.num.min(pad, 16).to_i32(), ..mvu.flip.Rules {} }
+            let f = d.searched(d.levels(a.eight, grown(w), grown(h))[..], d.levels(b.eight, grown(w), grown(h))[..], r)
+            let line = line_of(a, b, if chroma { a.planes.len() } else { 1 }, f)
+            let got = children(frame_of(s.clip("vectors"), from), "MVUtensilsAnalysisField")
+            assert got.len() == 1 && got[0].w.to_u64() == f.nx && got[0].h.to_u64() == 3 * f.ny
+            let (at, ny) = (got[0].spot(0, 0, 0, 1), f.ny.to_i32())
+            for by in 0..ny {
+                for bx in 0..f.nx.to_i32() {
+                    let (vx, vy, sad) = vector_of(f, bx, by)
+                    let want = std.f64.min(std.f64.max(line.1 + line.0 * sad.to_f64(), 0.0), 65535.0)
+                    if at.see(bx, by) == (vx & 0xFFFF) && at.see(bx, ny + by) == (vy & 0xFFFF) && near(at.see(bx, 2 * ny + by).to_f64(), want, 1.0 + want * 1e-5) { continue }
+                    t.show("block", "$bx $by: ${at.see(bx, by)} ${at.see(bx, ny + by)} ${at.see(bx, 2 * ny + by)}, should be $vx $vy $want")
+                    return false
+                }
+            }
+            // The other frame has nowhere to lead to.
+            children(frame_of(s.clip("vectors"), 1 - from), "MVUtensilsAnalysisField").is_empty()
+        }
+    } }
+}
+
+/// What a reference adds to the pixels of a cell: a vector in half pixels, and its weight in 128ths.
+@derive(Copy)
+struct Part { r: u64, x: i32, y: i32, w: i32 }
+/// The parts of a cell, and the weight that they leave for the frame itself.
+struct Cell { parts: Vec<Part>, own: i32 }
+
+/// The mean of two, rounded up.
+fn upper(a: i32, b: i32) -> i32 { (a + b + 1) / 2 }
+
+/// What the references count in block `i`, `j`, in 256ths of all. A perfect match has the whole share of its reference, one with the
+/// SAD `most` or a higher one nothing. All are rounded down, and what they leave belongs to the frame itself.
+fn plain_shares(s: mvu.melt.Job, i: u64, j: u64) -> [i32; 8] needs { std.Unsafe } {
+    let x = [0.0f32; 8]
+    // Slightly more than all, so that rounding takes nothing from the frame itself.
+    let sum = s.own.share * 1.00001
+    for r in 0..s.n {
+        let f = s.refs[r]
+        let sad = mvu.px.rd<u16>(f.field + (2 * s.ny + j) * f.pitch + 2 * i).to_f32()
+        if sad < f.most { x[r] = (f.most * f.most - sad * sad) / (f.most * f.most + sad * sad) * f.share }
+        sum += x[r]
+    }
+    let o = [0i32; 8]
+    for r in 0..s.n { if x[r] > 0.0 { o[r] = (x[r] * (256.0 / sum)).to_i32() } }
+    o
+}
+/// The vector of block `i`, `j`, cut to what leads it `pad` pixels out of the picture at most.
+fn plain_vector(s: mvu.melt.Job, r: u64, i: u64, j: u64) -> (i32, i32) needs { std.Unsafe } {
+    let at = s.refs[r].field + 2 * i
+    let pitch = s.refs[r].pitch
+    (held_back(mvu.px.rd<i16>(at + j * pitch), i, s.nx, s.pad), held_back(mvu.px.rd<i16>(at + (s.ny + j) * pitch), j, s.ny, s.pad))
+}
+/// One way of a vector for block `k` of `n`.
+fn held_back(v: i16, k: u64, n: u64, pad: i32) -> i32 { std.num.clamp(v.to_i32(), -2 * (8 * k.to_i32() + pad), 2 * (8 * (n.to_i32() - 1 - k.to_i32()) + pad) - 1) }
+/// What is mixed in cell `cx`, `cy` of 8 x 8 pixels, but for the frame itself. Every reference has four blocks there; in the cells
+/// at the edges there are fewer, which count twice or four times. Those with the same vector are one part.
+fn plain_cell(s: mvu.melt.Job, cx: u64, cy: u64) -> Cell needs { std.Unsafe } {
+    let parts: Vec<Part> = []
+    for k in 0u64..4u64 {
+        let i = std.num.min(std.num.max(cx + k % 2, 1) - 1, s.nx - 1)
+        let j = std.num.min(std.num.max(cy + k / 2, 1) - 1, s.ny - 1)
+        let w = plain_shares(s, i, j)
+        for r in 0..s.n {
+            let (x, y) = plain_vector(s, r, i, j)
+            let known = false
+            for p in 0..parts.len() {
+                if parts[p].r != r || parts[p].x != x || parts[p].y != y { continue }
+                parts[p].w += w[r]
+                known = true
+            }
+            if !known { parts.push(Part { r, x, y, w: w[r] }) }
+        }
+    }
+    // Four times 256 become 128. A half goes down, and all do if there would be more than 128 otherwise.
+    let up = 3i32
+    if left(parts, up) < 0 { up = 0 }
+    let own = left(parts, up)
+    for p in 0..parts.len() { parts[p].w = (parts[p].w + up) / 8 }
+    Cell { parts, own }
+}
+/// What is left of 128 without the 8ths of all weights, each more by `up`.
+fn left(parts: Vec<Part>, up: i32) -> i32 {
+    let all = 128i32
+    for p in parts { all -= (p.w + up) / 8 }
+    all
+}
+/// The sum of all parts in 128ths as a sample. `raised` is the weight of all that were means of pixels: those round up, by a quarter
+/// if there are many.
+fn settled(sum: i32, raised: i32, top: i32) -> i32 { std.num.clamp((sum + 64 - raised / 4) >> 7, 0, top) }
+
+/// A pixel of luma.
+fn plain_light(s: mvu.melt.Job, c: Cell, x: i32, y: i32) -> i32 needs { std.Unsafe } {
+    let sum = c.own * Spot { z: s.z, at: s.own.y, step: 1, pitch: s.own.yp }.see(x, y)
+    let raised = 0i32
+    for p in c.parts {
+        let from = Spot { z: s.z, at: s.refs[p.r].y, step: 1, pitch: s.refs[p.r].yp }
+        let (i, j) = (x + (p.x >> 1), y + (p.y >> 1))
+        let (right, below) = (p.x & 1, p.y & 1)
+        if right + below == 0 {
+            sum += p.w * from.see(i, j)
+            continue
+        }
+        raised += p.w
+        if right + below == 2 {
+            // The mean of four, as half of the weight for each of two rows.
+            sum += p.w / 2 * upper(from.see(i, j), from.see(i + 1, j)) + (p.w - p.w / 2) * upper(from.see(i, j + 1), from.see(i + 1, j + 1))
+        } else {
+            // 5/4 of the inner two less 1/4 of the outer two.
+            let more = (p.w + 2) / 4
+            sum += (p.w + more) * upper(from.see(i, j), from.see(i + right, j + below))
+            sum -= more * upper(from.see(i - right, j - below), from.see(i + 2 * right, j + 2 * below))
+        }
+    }
+    settled(sum, raised, s.top)
+}
+/// A pixel of U, which is `side` 0, or V. Vectors are cut to half pixels.
+fn plain_tint(s: mvu.melt.Job, c: Cell, side: u64, x: i32, y: i32) -> i32 needs { std.Unsafe } {
+    let sum = c.own * Spot { z: s.z, at: s.own.c + side * s.z, step: 2, pitch: s.own.cp }.see(x, y)
+    let raised = 0i32
+    for p in c.parts {
+        let from = Spot { z: s.z, at: s.refs[p.r].c + side * s.z, step: 2, pitch: s.refs[p.r].cp }
+        let (i, j) = (x + (p.x >> 2), y + (p.y >> 2))
+        let (right, below) = (p.x >> 1 & 1, p.y >> 1 & 1)
+        if right + below > 0 { raised += p.w }
+        // Of the four around a place between both ways only two: every other reference takes the other two.
+        let crossed = right + below == 2 && p.r % 2 == 1
+        sum += p.w * (if crossed { upper(from.see(i + 1, j), from.see(i, j + 1)) } else { upper(from.see(i, j), from.see(i + right, j + below)) })
+    }
+    settled(sum, raised, s.top)
+}
+
+/// The first of the numbers for pictures of stripes, two pixels of the darkest value and two of the brightest, in four places and both
+/// ways. Lower ones are those of `Dice.sample`.
+const STRIPES: u64 = 3
+/// A plane with its borders between fences. Tells where its first pixel lies.
+fn Dice.bordered(mut d: Dice, z: u64, pitch: u64, rows: u64, border: (i32, i32), top: u64, how: u64) -> u64 needs { std.Unsafe, Pages } {
+    let at = d.room(pitch * rows)
+    for y in 0..rows {
+        for x in 0..pitch / z { put(z, at + y * pitch, x, if how >= STRIPES { ((if how >= STRIPES + 4 { x } else { y }) + how) / 2 % 2 * top } else { d.sample(how, top) }) }
+    }
+    at + border.1.to_u64() * pitch + border.0.to_u64() * z
+}
+
+/// The pitch of rows of `n` bytes, as VapourSynth has it.
+fn lined(n: u64) -> u64 { (n + 63) / 64 * 64 }
+/// The planes of a frame of `nx` x `ny` blocks.
+fn Dice.source(mut d: Dice, z: u64, nx: u64, ny: u64, gray: bool, top: u64, how: u64) -> mvu.melt.Source needs { std.Unsafe, Pages } {
+    let pitch = lined((8 * nx + 8 + 2 * BESIDE.to_u64()) * z)
+    let y = d.bordered(z, pitch, 8 * ny + 8 + 2 * ABOVE.to_u64(), (BESIDE, ABOVE), top, how)
+    if gray { return mvu.melt.Source { y, yp: pitch } }
+    mvu.melt.Source { y, yp: pitch, c: d.bordered(z, pitch, 4 * ny + 4 + ABOVE.to_u64(), (BESIDE, ABOVE / 2), top, how), cp: pitch }
+}
+
+/// Something to mix of `nx` x `ny` blocks, with all that it reads and writes between fences. With `harsh` it is as many means of black
+/// and white pixels as there can be.
+fn any_mix(mut t: std.Tape, mut d: Dice, nx: u64, ny: u64, harsh: bool) -> mvu.melt.Job needs { std.Unsafe, Pages } {
+    let bits = any_depth(mut t)
+    let z = if bits == 8 { 1u64 } else { 2 }
+    let top = (1u64 << bits.to_u64()) - 1
+    let gray = t.pick(4) == 0
+    let how = if harsh || t.pick(3) == 0 { STRIPES + t.pick(8) } else { t.pick(3) }
+    // The picture ends anywhere in the last cell.
+    let even = if gray { 1u64 } else { 2 }
+    let w = 8 * nx + 8 - t.pick(8) / even * even
+    let h = 8 * ny + 8 - t.pick(8) / even * even
+    let own = d.source(z, nx, ny, gray, top, how)
+    own.share = [0.0f32, 1.0, 1.0, 2.0, 5.0][t.pick(5)]
+    let s = mvu.melt.Job { nx, ny, w, h, own, refs: [own; 8], n: if harsh { 5 + t.pick(4) } else { t.pick(9) }, to: [0; 3], pitch: [0; 3], pad: if t.pick(2) == 0 { 16 } else { 1 + t.pick(16).to_i32() }, z, top: top.to_i32() }
+    // A few vectors that many blocks have, others that lead anywhere near, and some that lead out of every picture.
+    let few = 1 + t.pick(4)
+    let known = Vec.from_fn(few) { _ => (any_shift(mut t, 2 * s.pad).to_i32(), any_shift(mut t, 2 * s.pad).to_i32()) }
+    // Whether the vectors lead between dark pixels or bright ones, the same for all of them.
+    let dark = if harsh { t.pick(2).to_i32() } else { 0 }
+    let strange = if harsh { 0u64 } else { t.pick(3) }
+    let loud = if harsh { 1u64 } else { [1u64, 1000, 65536][t.pick(3)] }
+    let pitch = lined(2 * nx)
+    for r in 0..s.n {
+        let f = d.source(z, nx, ny, gray, top, how)
+        f.pitch = pitch
+        f.field = d.plane(2, pitch / 2 * 3 * ny, 0)
+        f.share = [1.0f32, 1.0, 1.0, 2.0, 7.0, 0.0][t.pick(6)]
+        f.most = [600.0f32, 600.0, 2500.0, 1e6, 0.0][t.pick(5)]
+        if harsh { f.most = 600.0 }
+        for i in 0..nx * ny {
+            let v = known[d.below(few)]
+            // Between two dark pixels with bright ones beside them, or the other way round, and all of them different.
+            if how >= STRIPES && strange == 0 {
+                let across = if harsh { 8 * d.below(4).to_i32() + 4 * dark - 15 } else { 4 * d.below(9).to_i32() - 15 }
+                let along = 2 * d.below(17).to_i32() - 16
+                v = if how >= STRIPES + 4 { (across, along) } else { (along, across) }
+            }
+            match d.below(8) {
+                0 => if strange > 0 { v = (d.below(81).to_i32() - 40, d.below(81).to_i32() - 40) }
+                1 => if strange > 1 { v = (d.below(65536).to_i32() - 32768, d.below(65536).to_i32() - 32768) }
+                _ => {}
+            }
+            let at = f.field + 2 * (i % nx)
+            mvu.px.wr<i16>(at + i / nx * pitch, v.0.to_i16())
+            mvu.px.wr<i16>(at + (ny + i / nx) * pitch, v.1.to_i16())
+            mvu.px.wr<u16>(at + (2 * ny + i / nx) * pitch, d.below(loud).to_u16())
+        }
+        s.refs[r] = f
+    }
+    for p in 0u64..3u64 {
+        if p > 0 && gray { continue }
+        let half = std.num.min(p, 1)
+        s.pitch[p] = lined((w >> half) * z)
+        s.to[p] = if t.pick(5) == 0 { 0 } else { d.plane(1, s.pitch[p] * (h >> half), 0) }
+    }
+    s
+}
+
+/// Mixes, and looks at every pixel.
+fn mixed_right(mut t: std.Tape, mut d: Dice, s: mvu.melt.Job) -> bool needs { std.Unsafe, mvu.vs.Libc, Pages, mvu.melt.X86 } {
+    mvu.melt.run(s, d.room(mvu.melt.room_for(s.nx)))
+    for cy in 0..(s.h + 7) / 8 {
+        for cx in 0..(s.w + 7) / 8 {
+            let c = plain_cell(s, cx, cy)
+            for p in 0u64..3u64 {
+                if s.to[p] == 0 { continue }
+                let half = std.num.min(p, 1)
+                let size = 8u64 >> half
+                for y in (size * cy).to_i32()..std.num.min(size * (cy + 1), s.h >> half).to_i32() {
+                    for x in (size * cx).to_i32()..std.num.min(size * (cx + 1), s.w >> half).to_i32() {
+                        let got = Spot { z: s.z, at: s.to[p], step: 1, pitch: s.pitch[p] }.see(x, y)
+                        let want = if p == 0 { plain_light(s, c, x, y) } else { plain_tint(s, c, p - 1, x, y) }
+                        if got == want { continue }
+                        t.show("pixel", "$x $y of plane $p of ${s.w} x ${s.h}, ${s.n} references: $got, should be $want, with ${c.own} for the frame itself")
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+test "the fast way mixes every pixel as a plain formula does, in all depths" {
+    provide { std.Unsafe, mvu.vs.Libc, Pages, mvu.melt.X86 } {
+        verify.property(.{ name: "melt", trials: 1500 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            defer d.release()
+            // Eight pairs of cells are made at a time, and eight rows of them.
+            let s = any_mix(mut t, mut d, 1 + (if t.pick(8) == 0 { t.pick(40) } else { t.pick(12) }), 1 + t.pick(12), false)
+            mixed_right(mut t, mut d, s)
+        }
+        verify.property(.{ name: "harsh", trials: 200 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            defer d.release()
+            let s = any_mix(mut t, mut d, 1 + t.pick(12), 1 + t.pick(12), true)
+            mixed_right(mut t, mut d, s)
+        }
+        verify.property(.{ name: "long", trials: 8 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            defer d.release()
+            let short = 1 + t.pick(2)
+            let s = if t.pick(2) == 0 { any_mix(mut t, mut d, LONG, short, false) } else { any_mix(mut t, mut d, short, LONG, false) }
+            mixed_right(mut t, mut d, s)
+        }
+    }
+}
+
+test "the fast Degrain counts the blocks of a scene change" {
+    provide { std.Unsafe, Pages } {
+        verify.property(.{ name: "cut", trials: 2000 }) { mut t =>
+            let d = Dice { state: t.uint_span(1, 1u64 << 60) }
+            defer d.release()
+            let (nx, ny) = (1 + t.pick(40), 1 + t.pick(8))
+            let pitch = lined(2 * nx)
+            let at = d.plane(2, pitch / 2 * 3 * ny, 0)
+            // The threshold is for the depth of the clip, the SADs are those of 8 bits.
+            let scale = [1i64, 257][t.pick(2)]
+            let c = mvu.field.Cut { sad: t.pick(12).to_i64() * scale + t.pick(scale.to_u64()).to_i64(), blocks: t.pick(nx * ny + 1).to_f32() }
+            let many = 0u64
+            for i in 0..nx * ny {
+                let sad = d.below(12)
+                mvu.px.wr<u16>(at + (2 * ny + i / nx) * pitch + 2 * (i % nx), sad.to_u16())
+                if sad.to_i64() * scale > c.sad { many += 1 }
+            }
+            c.holds((at, pitch), mvu.field.Layout { geo: mvu.pyramid.Geometry {}, grid: mvu.pyramid.Grid {}, nx: nx.to_i32(), ny: ny.to_i32(), delta: 1 }, scale.to_f64()) == (many.to_f32() <= c.blocks)
+        }
+    }
+}

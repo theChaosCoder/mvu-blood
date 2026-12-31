@@ -137,6 +137,12 @@ fn Studio.open(f: mvu.vs.Format) -> Studio needs { Stage, std.r#test.Asserts } {
     s.add("mixed super", info, Vec.from_fn(6) { n => s.frame(if n == 0 { "super" } else { "flat" }, n.to_i32()) })
     s.add("mixed vectors", info, Vec.from_fn(6) { n => s.frame(if n == 0 { "back" } else { "coarse" }, n.to_i32()) })
     s.add("wild vectors", info, Vec.from_fn(6) { n => if n == 0 { s.frame("back", 0) } else { s.changed("back", n.to_i32(), "MVUtensilsAnalysisVectors", WHOLE) } })
+    if mvu.quick.suits(info, mvu.pyramid.Grid { bx: 16, by: 16, ox: 8, oy: 8 }, 2) {
+        s.develop("fast super", fast_super(16))
+        for (name, delta) in [("fast back", 1i64), ("fast fore", -1)] { s.develop(name, Job { id: mvu.ANALYSE, args: [clips("super", ["fast super"]), ints("delta", [delta])] }) }
+        s.add("cut fast super", info, Vec.from_fn(6) { n => if n == 0 { s.frame("fast super", 0) } else { s.changed("fast super", n.to_i32(), "MVUtensilsSuperMeans", FRAME) } })
+        s.add("wild fast vectors", info, Vec.from_fn(6) { n => if n == 0 { s.frame("fast back", 0) } else { s.changed("fast back", n.to_i32(), "MVUtensilsAnalysisField", FRAME) } })
+    }
     s.add("cut super", info, Vec.from_fn(6) { n => if n == 0 { s.frame("super", 0) } else { s.changed("super", n.to_i32(), "MVUtensilsSuperLevel0", FRAME) } })
     s
 }
@@ -194,6 +200,20 @@ fn jobs() -> Vec<Job> {
     ]
 }
 
+/// The same, and the filters that go the fast way, if this clip can.
+fn Studio.jobs(s: Studio) -> Vec<Job> {
+    let all = jobs()
+    if s.clip("fast super") == 0 { return all }
+    let vectors = clips("vectors", ["fast back", "fast fore"])
+    all.push(fast_super(16))
+    all.push(Job { id: mvu.ANALYSE, args: [clips("super", ["fast super"])] })
+    all.push(Job { id: mvu.ANALYSE_MANY, args: [clips("super", ["fast super"]), ints("radius", [2])] })
+    all.push(Job { id: mvu.DEGRAIN, args: [clips("clip", ["clip"]), clips("super", ["fast super"]), vectors.clone()] })
+    // Chroma with a threshold of its own takes a second round.
+    all.push(Job { id: mvu.DEGRAIN + 1, args: [clips("clip", ["clip"]), clips("super", ["fast super"]), vectors, clips("centersuper", ["fast super"]), ints("thsad", [400, 200])] })
+    all
+}
+
 /// Takes the first `most` frames that filter `clip` gives, which holds `held` references.
 fn Studio.watch(s: Studio, what: str, clip: u64, most: i32, held: i64) needs { Stage, std.r#test.Asserts } {
     for n in 0..std.num.min(most, mvu.px.rd<Clip>(clip).info.frames) {
@@ -212,7 +232,7 @@ fn Studio.failed(s: Studio) -> bool needs { Stage } { mvu.px.rd<Ledger>(s.v.core
 test "whichever call fails while a filter is made, it holds nothing afterwards" {
     provide { std.Unsafe } { provide { Parts } {
         let s = Studio.open(format_of(mvu.vs.YUV, 0, 8, 1, 1))
-        for j in jobs() {
+        for j in s.jobs() {
             for k in 1i64..10000 {
                 s.fail_at(k)
                 let out = s.make(j)
@@ -227,14 +247,14 @@ test "whichever call fails while a filter is made, it holds nothing afterwards" 
     } }
 }
 
-/// One for each kind of sample that has kernels of its own.
-fn formats() -> [mvu.vs.Format; 4] { [format_of(mvu.vs.YUV, 0, 8, 1, 1), format_of(mvu.vs.YUV, 0, 10, 1, 0), format_of(mvu.vs.YUV, 0, 16, 0, 1), format_of(mvu.vs.YUV, 1, 32, 1, 1)] }
+/// One for each kind of sample that has kernels of its own, and one of more than 8 bits that can go the fast way.
+fn formats() -> [mvu.vs.Format; 5] { [format_of(mvu.vs.YUV, 0, 8, 1, 1), format_of(mvu.vs.YUV, 0, 10, 1, 0), format_of(mvu.vs.YUV, 0, 16, 0, 1), format_of(mvu.vs.YUV, 0, 12, 1, 1), format_of(mvu.vs.YUV, 1, 32, 1, 1)] }
 
 test "whichever call fails while a filter works, it holds nothing afterwards but its clips" {
     provide { std.Unsafe } { provide { Parts } {
         for f in formats() {
             let s = Studio.open(f)
-            for j in jobs() {
+            for j in s.jobs() {
                 let what = "${mvu.entry(j.id).name}, ${f.bits} bits"
                 let out = s.make(j)
                 assert mvu.px.rd<Dict>(out).error == 0
@@ -282,7 +302,7 @@ fn values(kind: str, of: Studio) -> Vec<Given> {
 test "whatever an argument is, a filter holds nothing when it is refused or freed" {
     provide { std.Unsafe } { provide { Parts } {
         let s = Studio.open(format_of(mvu.vs.YUV, 0, 8, 1, 1))
-        for j in jobs() {
+        for j in s.jobs() {
             for a in mvu.entry(j.id).args.split(";") {
                 if a.is_empty() { continue }
                 let parts = a.split(":")
@@ -352,7 +372,7 @@ test "threads that make, use and free filters at the same time get the same fram
     provide { std.Unsafe } { provide { Parts } {
         let s = Studio.open(format_of(mvu.vs.YUV, 0, 8, 1, 1))
         let r = Round { core: s.v.core, count: 0, wrong: 0, tasks: [Task { id: 0, args: 0, shared: 0, want: 0 }; 32] }
-        for j in jobs() {
+        for j in s.jobs() {
             let shared = s.make(j)
             r.tasks[r.count] = Task { id: j.id, args: s.args(j), shared, want: frames_of(s.v, shared) }
             r.count += 1
@@ -391,7 +411,7 @@ test "filters that are made, refused, used and freed leave no memory behind" {
         let used = [0u32; 6]
         for i in 0..used.len() {
             let s = Studio.open(format_of(mvu.vs.YUV, 0, 8, 1, 1))
-            for j in jobs() {
+            for j in s.jobs() {
                 let out = s.make(j)
                 let _ = frames_of(s.v, out)
                 for clip in results(out) {

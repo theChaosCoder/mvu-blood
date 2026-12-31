@@ -37,7 +37,7 @@ def drawn(fmt, w, h, n, draw):
     return keep(core.std.Splice(clips))
 
 
-def source(fmt, w, h, n, seed=3):
+def source(fmt, w, h, n, seed=3, noise=2):
     """A textured background and a foreground object, moving differently, with some noise."""
     f = core.get_video_format(getattr(vs, fmt))
     rng = np.random.default_rng(seed)
@@ -53,7 +53,7 @@ def source(fmt, w, h, n, seed=3):
         img = tex[p][(4 * i) >> sy:, (7 * i) >> sx:][:ph, :pw].copy()
         y, x = (20 + 3 * i) >> sy, (30 + 11 * i) >> sx
         img[y:y + ph // 3, x:x + pw // 4] = tex[p][-(ph // 3):, -(pw // 4):][:max(0, ph - y), :max(0, pw - x)][:ph // 3, :pw // 4]
-        return img + rng.standard_normal(img.shape, np.float32) * 2 + 128
+        return img + rng.standard_normal(img.shape, np.float32) * noise + 128
     return drawn(fmt, w, h, n, draw)
 
 
@@ -130,7 +130,7 @@ def emptied(vectors):
     """The same clip without its vectors. Not by std.RemoveFrameProps: that of VapourSynth R83 reads memory it has just freed."""
     def drop(n, f):
         g = f.copy()
-        for k in ("MVUtensilsAnalysisVectors", "MVUtensilsAnalysisSAD"):
+        for k in ("MVUtensilsAnalysisVectors", "MVUtensilsAnalysisSAD", "MVUtensilsAnalysisField"):
             if k in g.props: del g.props[k]
         return g
     return vectors.std.ModifyFrame(vectors, drop)
@@ -236,7 +236,7 @@ def fused(fmt):
 def checksum(x):
     """Of a frame with its properties, or of a value of these."""
     if isinstance(x, vs.VideoFrame):
-        x = [x.format.name, *(np.asarray(p) for p in x), *(y for k in sorted(x.props.keys()) for y in (k, spared(k, x.props[k])))]
+        x = [x.format.name, *(np.asarray(p) for p in x), *(y for k in sorted(x.props.keys()) for y in (k, spared(x.props, k)))]
     if isinstance(x, (list, tuple)):
         data = "".join(checksum(y) for y in x).encode()
     elif isinstance(x, np.ndarray):
@@ -247,10 +247,15 @@ def checksum(x):
     return hashlib.sha256(data).hexdigest()[:16]
 
 
-def spared(name, value):
-    """The value of a property, without the line below level 0 that is never written."""
-    if not name.endswith("SuperLevel0"): return value
-    return [np.asarray(x[0])[:-1] if isinstance(x, vs.VideoFrame) else x for x in (value if isinstance(value, (list, tuple)) else [value])]
+def spared(props, name):
+    """The value of a property. Frames become arrays without what is never written: the line below level 0, and the ends of the rows of
+    a fast super clip."""
+    value, (start, _, kind) = props[name], name.rpartition("Super")
+    frames = value if isinstance(value, list) else [value]
+    if not isinstance(frames[0], vs.VideoFrame): return value
+    width = props.get(start + "SuperWidth") if kind in ("Whole", "Eight", "Means") else None
+    ends = [None if not isinstance(width, int) else (width >> i & ~1) // 2 + 80 if kind == "Means" else width + 128 for i in range(len(frames))]
+    return [np.asarray(x[0])[:-1 if kind == "Level0" else None, :end] for x, end in zip(frames, ends)]
 
 
 class Report:
@@ -259,6 +264,8 @@ class Report:
         self.loose, self.apart, self.steps, self.digest = False, 0.0, 0, digest
         # How many values differed and were let through.
         self.passed = 0
+        # How much further than the old way the fast one was from a picture without noise.
+        self.farthest = 0.0
         # How far floats may lie apart in all cases.
         self.least = 0.0
 
@@ -299,23 +306,30 @@ class Report:
         if ka != kb:
             return f"{what}: properties {sorted(ka ^ kb)}"
         for k in sorted(ka):
-            va, vb = a.props[k], b.props[k]
-            if isinstance(va, vs.VideoFrame): va, vb = [va], [vb]
-            if isinstance(va, (list, tuple)) and va and isinstance(va[0], vs.VideoFrame):
+            va, vb = spared(a.props, k), spared(b.props, k)
+            if isinstance(va, list) and va and isinstance(va[0], np.ndarray):
                 if len(va) != len(vb): return f"{what} {k}: {len(va)} against {len(vb)} frames"
                 for i, (x, y) in enumerate(zip(va, vb)):
-                    # The spare line below level 0 is never written.
-                    h = x.height - (1 if k.endswith("SuperLevel0") else 0)
-                    if x.height != y.height: return f"{what} {k}[{i}]: heights differ"
-                    r = self.values(f"{what} {k}[{i}]", np.asarray(x[0])[:h], np.asarray(y[0])[:h])
+                    r = self.values(f"{what} {k}[{i}]", x, y)
                     if r: return r
             else:
                 r = self.values(f"{what} {k}", va, vb)
                 if r: return r
         return None
 
-    def case(self, name, make_a, make_b, frames=None, loose=False, apart=0.0, steps=0):
-        """Both plugins must give the same frames, or the same error. A few integers may lie `steps` apart."""
+    def closer(self, a, b, truth):
+        """Whether frames `b` lie as close to the clip `truth` as frames `a`, or about a tenth further away, as text if not. The search
+        for them looks at luma alone and one block may be a large part of a small picture, so chroma may be further off there."""
+        off = lambda frames, p: np.mean([((np.asarray(x[p]).astype(np.float64) - truth.get_frame(i)[p]) ** 2).mean() for i, x in enumerate(frames)]) ** 0.5 / (1 << truth.format.bits_per_sample - 8)
+        for p in range(truth.format.num_planes):
+            old, new = off(a, p), off(b, p)
+            self.farthest = max(self.farthest, new - old)
+            if new > 1.1 * old + 0.3 + (p > 0) * 64 / (truth.width * truth.height) ** 0.5: return f"plane {p}: {new:.2f} away from the picture without noise, not {old:.2f}"
+        return None
+
+    def case(self, name, make_a, make_b, frames=None, loose=False, apart=0.0, steps=0, truth=None):
+        """Both plugins must give the same frames, or the same error. A few integers may lie `steps` apart. With a clip `truth` the
+        second frames may be others, but as close to it."""
         self.cases += 1
         self.loose, self.apart, self.steps = loose, max(apart, self.least), steps
         def run(make):
@@ -335,7 +349,8 @@ class Report:
         else:
             r = f"{len(a)} against {len(b)} frames" if len(a) != len(b) else None
             infos = sum(isinstance(x, str) for x in a)
-            for i, (x, y) in enumerate(zip(a, b), -infos):
+            if truth: r = r or self.closer(a[infos:], b[infos:], truth)
+            for i, (x, y) in enumerate(zip(a, b), -infos) if not truth else ():
                 r = r or (self.frames(f"frame {i}", x, y) if i >= 0 else None if x == y else f"{x} against {y}")
         if r:
             self.bad += 1
@@ -1003,9 +1018,116 @@ def test_harsh(t, A, B, fmt):
                 t.case(f"{name} {f}", *(lambda X=X: getattr(X, f)(*args, **kw) for X in (A, B)), loose=f == "Recalculate" and rounded(fmt, False))
 
 
+def goes_fast(fmt):
+    """Whether `Super` takes a clip for the fast way."""
+    return fmt.startswith(("GRAY", "YUV420")) and not fmt.endswith("S")
+
+
+def askew(clip):
+    """The same frames, but made by four threads, from the last to the first."""
+    threads, core.num_threads = core.num_threads, 4
+    frames = [f.result() for f in [clip.get_frame_async(i) for i in reversed(range(clip.num_frames))]][::-1]
+    core.num_threads = threads
+    return clip.std.BlankClip(keep=True).std.ModifyFrame(clip, lambda n, f: frames[n])
+
+
+def spelled_out(vectors):
+    """The same clip with the vectors of the fast way stored as all others are."""
+    def spell(n, f):
+        g, key = f.copy(), "MVUtensilsAnalysis"
+        if key + "Field" in g.props:
+            x, y, sad = np.split(np.asarray(g.props[key + "Field"][0]).astype(np.int64), 3)
+            g.props[key + "Vectors"] = [int(v) for v in (np.uint16(x).astype(np.int16).astype(np.int64) & 0xFFFFFFFF | np.uint16(y).astype(np.int16).astype(np.int64) << 32).flat]
+            g.props[key + "SAD"] = [int(v) for v in (sad * ((1 << f.format.bits_per_sample) - 1) // 255).flat]
+            del g.props[key + "Field"]
+        return g
+    return keep(vectors.std.ModifyFrame(vectors, spell))
+
+
+def test_fast(t, _, B, fmt):
+    """The port's fast way against its old one: other pictures, but as good ones, and the same whoever asks for them, in any order."""
+    # The other tests need no clips with chroma in all 16 bits.
+    for f in (fmt, "YUV420P16") if fmt == "YUV420P10" else (fmt,): fast_as_good(t, B, f)
+
+
+def fast_as_good(t, B, fmt):
+    """The same for one format."""
+    grid = dict(blksize=16, overlap=8)
+    if not goes_fast(fmt):
+        t.refused(f"{fmt} fast", lambda: B.Super(source(fmt, 64, 64, 1), **grid, fast=1), "fast needs a clip of 8 to 16 bits")
+        return
+    planes = 1 if "GRAY" in fmt else 3
+    def both(name, size=(322, 242), radius=2, sup={}, first={}, **kw):
+        n = 2 * radius + 2
+        clip, truth = (source(fmt, *size, n, noise=x) for x in (3, 0))
+        def found(fast): return B.Analyse(B.Super(clip, **grid, fast=fast, **sup), **{"delta": radius, **first})
+        def made(fast):
+            s = B.Super(clip, **grid, fast=fast, **sup)
+            return B.Degrain(clip, s, B.AnalyseMany(s, radius=radius, **first), **kw)
+        what = f"{fmt} fast {name} {size[0]}x{size[1]} {radius} {sup} {first} {kw}"
+        t.case(what, lambda: made(0), lambda: made(1), truth=truth)
+        t.case(what + " askew", lambda: made(1), lambda: askew(made(1)))
+        # All that is stored, the vectors too.
+        t.case(what + " vectors", lambda: found(1), lambda: askew(found(1)))
+    for size in ((16, 16), (64, 64), (80, 48), (66, 130), (98, 50), (130, 66), (178, 98), (202, 154), (256, 256), (514, 130), (1022, 578), (2050, 98), (98, 2050)): both("size", size)
+    for radius in (1, 2, 3, 4): both("radius", radius=radius)
+    for kw in (dict(thsad=100), dict(thsad=2000), dict(thsad=[600, 200]), dict(thsad=[600, 0]), dict(thsad=[0, 600]), dict(thsad=0), dict(thsad=600, thsad2=100), dict(thsad=600, thsad2=0),
+               dict(planes=0), dict(thscd1=1, thscd2=1.0), dict(weights=[1, 2, 3, 2, 1]), dict(weights=[1, 2, 0, 2, 1]), dict(weights=[0, 0, 1, 0, 0]), dict(weights=[0, 9, 1, 9, 0])) \
+            + (() if planes == 1 else (dict(planes=1), dict(planes=2), dict(planes=[1, 2]), dict(planes=[0, 2], thsad=[600, 200]))):
+        both("option", **kw)
+    both("weights", radius=4, weights=[7, 7, 7, 7, 1, 7, 7, 7, 7])
+    for first in (dict(mvlambda=0), dict(mvlambda=5000), dict(lsad=0), dict(chroma=0), dict(delta=2)): both("search", first=first)
+    for pad in (2, [8, 32], 64): both("pad", sup=dict(pad=pad))
+
+    src = source(fmt, 178, 98, 5)
+    fast, slow = (keep(B.Super(src, **grid, fast=x)) for x in (1, 0))
+    v = [keep(x) for x in B.AnalyseMany(fast, radius=2)]
+    told = [spelled_out(x) for x in v]
+    same = lambda name, make: t.case(f"{fmt} fast {name}", lambda: make(v), lambda: make(told))
+    # These take vectors of any kind.
+    for f in ("SADMask", "VectorLengthMask", "OcclusionMask"): same(f, lambda x: getattr(B, f)(x[0]))
+    same("SCDetection", lambda x: B.SCDetection(src, x[0]))
+    same("Recalculate", lambda x: B.Recalculate(slow, x[:2]))
+    same("Degrain with an old super clip", lambda x: B.Degrain(src, slow, x))
+    # `Degrain` counts the blocks of a scene change by itself, `SCDetection` as for all vectors: without those that it finds the result is the same.
+    def uncut(vectors, **kw):
+        found, none = B.SCDetection(src, vectors, **kw), emptied(vectors)
+        return keep(vectors.std.FrameEval(lambda n, f: none if f.props.get("_SceneChangePrev", 0) or f.props.get("_SceneChangeNext", 0) else vectors, prop_src=found))
+    for sad in (130, 200, 250, 300, 400, 800, 1600):
+        for share in (0.0, 10.0, 25.0, 40.0, 50.0, 60.0, 90.0):
+            kw = dict(thscd1=sad, thscd2=share)
+            t.case(f"{fmt} fast scene change {kw}", lambda: B.Degrain(src, fast, [uncut(x, **kw) for x in v], thscd2=100.0), lambda: B.Degrain(src, fast, v, **kw))
+    t.case(f"{fmt} fast with one centersuper", lambda: B.Degrain(src, fast, v), lambda: B.Degrain(src, fast, v, centersuper=fast))
+    # A super clip of either kind made of one of the other: nothing of the old planes may stay behind.
+    for x in (0, 1): t.case(f"{fmt} fast Super of a super clip {x}", lambda: B.Degrain(src, *(lambda s: (s, B.AnalyseMany(s)))(B.Super(src, **grid, fast=x))), lambda: B.Degrain(src, *(lambda s: (s, B.AnalyseMany(s)))(B.Super(slow if x else fast, **grid, fast=x))))
+
+    refused = lambda name, make, why: t.refused(f"{fmt} fast {name}", make, why)
+    first = lambda made: made[0] if isinstance(made, list) else made
+    for kw in (dict(pel=1), dict(pel=4), dict(overlap=4), dict(blksize=8, overlap=4), dict(blksize=32, overlap=16)): refused(f"Super {kw}", lambda: B.Super(src, **{**grid, **kw}, fast=1), "fast needs")
+    refused("Super with a pelclip", lambda: B.Super(src, **grid, fast=1, pelclip=src.resize.Point(2 * 178, 2 * 98)), "no use for pelclip")
+    for w, h in ((16386, 32), (32, 16386)): refused(f"Super {w}x{h}", lambda: B.Super(core.std.BlankClip(src, width=w, height=h), **grid, fast=1), "up to 16384 pixels")
+    refused("Analyse with satd", lambda: B.Analyse(fast, satd=1), "no satd")
+    refused("Analyse of other blocks", lambda: B.Analyse(fast, blksize=16, overlap=4), "fast needs")
+    refused("Degrain with a limit", lambda: B.Degrain(src, fast, v, limit=3), "no limit")
+    refused("Degrain of radius 5", lambda: B.Degrain(src, fast, B.AnalyseMany(fast, radius=5)), "a radius of 4 at most")
+    refused("Degrain with an old centersuper", lambda: B.Degrain(src, fast, v, centersuper=slow), "same Super arguments")
+    refused("Degrain with vectors of an old search", lambda: B.Degrain(src, fast, B.AnalyseMany(slow)), "needs vectors that Analyse found in such a one")
+    # Seen in frames that have vectors both ways: the others need no super clip.
+    for f, args in dict(Recalculate=(v[:2],), Compensate=(v[0],), Flow=(v[0],), FlowInter=(v[:2],), FlowFPS=(v[:2],), FlowBlur=(v[:2],)).items():
+        refused(f, lambda: first(getattr(B, f)(*(() if f == "Recalculate" else (src,)), fast, *args))[2:], "works with Analyse, AnalyseMany and Degrain only")
+    # What a script has changed may be refused or change the result, but in the same way every time.
+    for prefix, clip in (("MVUtensilsSuper", fast), ("MVUtensilsAnalysis", v[0])):
+        for k, x in clip.get_frame(0).props.items():
+            if not k.startswith(prefix) or not isinstance(x, int): continue
+            for y in (x + 1, x - 1, 0, -1, None):
+                other = altered(clip, prefix, **{k[len(prefix):]: y})
+                make = (lambda: B.Degrain(src, other, B.AnalyseMany(other))) if clip is fast else (lambda: B.Degrain(src, fast, [other, v[1]]))
+                t.case(f"{fmt} fast crafted {k}={y}", make, lambda: make() if t.digest else askew(make()))
+
+
 def test_filters(t, A, B, fmt):
-    """The same filters with the same arguments, but for those of Depan."""
-    a, b = ({f.name: (f.signature, f.return_signature) for f in X.functions() if "Depan" not in f.name} for X in (A, B))
+    """The same filters with the same arguments, but for those of Depan and the one that chooses the port's fast way."""
+    a, b = ({f.name: (f.signature.removesuffix("fast:int:opt;"), f.return_signature) for f in X.functions() if "Depan" not in f.name} for X in (A, B))
     t.cases += 1
     if a != b:
         t.bad += 1
@@ -1045,6 +1167,7 @@ def main():
                 t.bad += 1
                 print(f"DIFF {fmt} {name}: {core.used_cache_size} bytes of frames were never freed", flush=True)
             note = f", largest relative error {t.worst:.2e}" if fmt.endswith("S") else ""
+            if t.farthest: note += f", {t.farthest:.2f} further from the truth at most"
             if t.passed: note += f", {t.passed} values within the tolerance"
             if not a.digest: print(f"{name:<12}{fmt:<11}{t.cases - t.bad:>5} of {t.cases} cases equal{note} ({time.time() - start:.1f} s)", flush=True)
             failed |= t.bad > 0

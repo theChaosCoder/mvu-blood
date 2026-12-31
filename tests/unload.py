@@ -22,9 +22,10 @@ def work(policy, plugin):
     core = vs.core.core
     core.std.LoadPlugin(plugin)
     src = core.std.BlankClip(width=320, height=240, format=vs.YUV420P8, length=4)
-    sup = core.mvub.Super(src, blksize=16, overlap=8)
-    clip = core.mvub.Degrain(src, sup, core.mvub.AnalyseMany(sup, radius=1))
-    for i in range(4): clip.get_frame(i).close()
+    for fast in (0, 1):
+        sup = core.mvub.Super(src, blksize=16, overlap=8, fast=fast)
+        clip = core.mvub.Degrain(src, sup, core.mvub.AnalyseMany(sup, radius=1))
+        for i in range(4): clip.get_frame(i).close()
     del clip, sup, src, core
     policy.local.env = None
     policy.api.destroy_environment(env)

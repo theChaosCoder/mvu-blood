@@ -99,7 +99,9 @@ PYTHON=path/to/venv/bin/python tests/run.sh build/mvub.so
 Against the original, and in the real VapourSynth:
 
 - `tests/compare.py` runs both plugins side by side, about 3700 cases in each of eleven formats, and compares every pixel,
-  property and error message. Some of the clips are changed by hand, as no filter would make them. It needs Python with VapourSynth, numpy
+  property and error message. Some of the clips are changed by hand, as no filter would make them. The fast way, which the original
+  does not have, is held against the usual one: its pictures must be about as close to one without noise, and the same in whatever
+  order and by however many threads they are made. It needs Python with VapourSynth, numpy
   and version 12 of the original. PyPI does not have that yet: `pip install git+https://github.com/myrsloik/mvutensils@09c4fb0`
   builds it, with Clang or GCC and FFTW. With `--digest DIR` it writes checksums of the port's results instead, which must be the
   same on every system. Each release has passed both on all of its systems.
@@ -129,6 +131,8 @@ By `blood test`, which does not know the original:
 - `tests/search_tests.blood` holds the motion search against `tests/plain_search.blood`, which leaves nothing out and is easy to
   check by eye: random small pictures, grids and arguments, whose vectors and SADs must be the same. `tests/super_tests.blood`
   does so with every pixel of a super clip and the formulas. Without `--release` this takes too long.
+- `tests/quick_tests.blood` checks the fast way: the planes of its super clip, its SADs and every pixel that its `Degrain` mixes against
+  plain formulas, in all depths, and its search on small pictures against one that tries every vector.
 - The vector kernels are checked against plain formulas on random blocks. The weights of overlapping blocks must add up at every
   pixel, those of `Degrain` to 256, and no vector that passes the validation may lead out of the padded planes. Whatever is read
   or written there lies between two pages of memory that nobody may touch.

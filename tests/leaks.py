@@ -54,19 +54,24 @@ def told(get):
     try:
         with get() as f:
             # Vectors and SADs as one array, since one by one they take most of the time.
-            props = {k: np.asarray(x) if isinstance(x, list) and isinstance(x[0], (int, float)) else compare.spared(k, x) for k, x in f.props.items()}
+            props = {k: np.asarray(x) if isinstance(x, list) and isinstance(x[0], (int, float)) else compare.spared(f.props, k) for k, x in f.props.items()}
             return compare.checksum([f.format.name, *(np.asarray(p) for p in f), *(y for k in sorted(props) for y in (k, props[k]))])
     except vs.Error as e: return str(e)
 
 
 def properties(t, X, _, fmt):
     """Filters whose clips lack a property, or have another kind of value there, from the first frame on or from the second."""
+    for grid in (dict(blksize=8, overlap=4), *((dict(blksize=16, overlap=8, fast=1),) if compare.goes_fast(fmt) else ())): damaged(t, X, fmt, grid)
+
+
+def damaged(t, X, fmt, grid):
+    """The same for super clips and vectors made with the arguments `grid`."""
     src = compare.source(fmt, 64, 48, 3)
-    sup = compare.keep(X.Super(src, blksize=8, overlap=4))
+    sup = compare.keep(X.Super(src, **grid))
     back, fore = (compare.keep(X.Analyse(sup, delta=d)) for d in (1, -1))
     names = ["Compensate", "SADMask", "OcclusionMask", "VectorLengthMask", "SCDetection", "Flow", "Degrain", "FlowBlur", "FlowInter", "FlowFPS", "Recalculate", "Analyse", "Super"]
     def make(name, clip, s, b):
-        given = dict(clip=clip, super=s, vectors=b if names.index(name) < 6 else [b, fore], blksize=8, overlap=4)
+        given = dict(clip=clip, super=s, vectors=b if names.index(name) < 6 else [b, fore], **grid)
         takes = [a.split(":")[0] for a in getattr(X, name).signature.split(";")]
         if name in ("Recalculate", "Analyse"): del given["blksize"], given["overlap"]
         return getattr(X, name)(**{k: x for k, x in given.items() if k in takes})
@@ -86,10 +91,10 @@ def properties(t, X, _, fmt):
                 bad = compare.keep(changed(clip, key, value, first))
                 for name in names:
                     if takes in getattr(X, name).signature:
-                        case = f"{fmt} {name} with {key} {type(value[0] if isinstance(value, list) else value).__name__} from frame {first} on"
+                        case = f"{fmt} {name} {grid} with {key} {type(value[0] if isinstance(value, list) else value).__name__} from frame {first} on"
                         t.case(case, None, lambda: make(name, src, *((bad, back) if clip is sup else (sup, bad))))
                 if clip is sup:
-                    t.case(f"{fmt} Super of a clip with {key} from frame {first} on", None, lambda: make("Super", changed(src, key, value, first), None, None))
+                    t.case(f"{fmt} Super {grid} of a clip with {key} from frame {first} on", None, lambda: make("Super", changed(src, key, value, first), None, None))
 
 
 TESTS = {**compare.TESTS, "properties": properties}
