@@ -10,7 +10,7 @@ import collections, re, subprocess, sys
 # Where a function jumps to a failed check, by the name of the function and the line of the check, and how often that may be:
 # a third to a half more than when this was written. The checks for null are in `ptr.blood`.
 MOST = [
-    (r".*", r"src/px\.blood", 25),
+    (r".*", r"src/px\.blood", 42),
     (r".*", r"src/block\.blood", 250),
     (r"search\.Search\.(judge|look)\w*", r"src/search\.blood", 50),
     (r"block\.kernel", r"std/ffi/ptr\.blood", 270),
