@@ -30,7 +30,7 @@ fn make(mut m: mvu.filter.Making, i: i32) -> (Spec, mvu.vs.Info) needs { mvu.vs.
     let a = m.args
     let clip = m.node("super")?
     let vi = m.vs.info(clip)
-    let sup = mvu.pyramid.describe(m.vs, clip, m.prefix)?
+    let sup = mvu.pyramid.describe_levels(m.vs, clip, m.prefix)?
     let satd = a.flag("satd", false)
     let grid = m.grid(sup.grid, vi.format, satd)?
     let area = (grid.bx * grid.by).to_i64()

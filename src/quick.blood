@@ -196,9 +196,7 @@ fn build_as<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, g: mvu.pyramid.Geometry, src:
         ends(c - SIDE * z, cp, row * z, rows / 2, ENDS / 2)
         keys.give_frame("Whole", move both, mvu.vs.APPEND)
     }
-    let _ = keys.delete("Means")
     for f in move made { keys.give_frame("Means", move f, mvu.vs.APPEND) }
-    let _ = keys.delete("Eight")
     if z == 1 { v.free_frame(move eight) } else { keys.give_frame("Eight", move eight, mvu.vs.REPLACE) }
 }
 /// Repeats the first and the last of `rows` rows of `n` bytes above and below them.

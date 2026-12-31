@@ -1099,10 +1099,15 @@ def fast_as_good(t, B, fmt):
             t.case(f"{fmt} fast scene change {kw}", lambda: B.Degrain(src, fast, [uncut(x, **kw) for x in v], thscd2=100.0), lambda: B.Degrain(src, fast, v, **kw))
     t.case(f"{fmt} fast with one centersuper", lambda: B.Degrain(src, fast, v), lambda: B.Degrain(src, fast, v, centersuper=fast))
     # A super clip of either kind made of one of the other: nothing of the old planes may stay behind.
+    for x, one, other in ((0, slow, fast), (1, fast, slow)):
+        t.cases += 1
+        extra = set(B.Super(other, **grid, fast=x).get_frame(0).props) ^ set(one.get_frame(0).props)
+        if extra:
+            t.bad += 1
+            print(f"DIFF {fmt} fast props of a Super of a super clip {x}: {sorted(extra)}", flush=True)
     for x in (0, 1): t.case(f"{fmt} fast Super of a super clip {x}", lambda: B.Degrain(src, *(lambda s: (s, B.AnalyseMany(s)))(B.Super(src, **grid, fast=x))), lambda: B.Degrain(src, *(lambda s: (s, B.AnalyseMany(s)))(B.Super(slow if x else fast, **grid, fast=x))))
 
     refused = lambda name, make, why: t.refused(f"{fmt} fast {name}", make, why)
-    first = lambda made: made[0] if isinstance(made, list) else made
     for kw in (dict(pel=1), dict(pel=4), dict(overlap=4), dict(blksize=8, overlap=4), dict(blksize=32, overlap=16)): refused(f"Super {kw}", lambda: B.Super(src, **{**grid, **kw}, fast=1), "fast needs")
     refused("Super with a pelclip", lambda: B.Super(src, **grid, fast=1, pelclip=src.resize.Point(2 * 178, 2 * 98)), "no use for pelclip")
     for w, h in ((16386, 32), (32, 16386)): refused(f"Super {w}x{h}", lambda: B.Super(core.std.BlankClip(src, width=w, height=h), **grid, fast=1), "up to 16384 pixels")
@@ -1112,9 +1117,9 @@ def fast_as_good(t, B, fmt):
     refused("Degrain of radius 5", lambda: B.Degrain(src, fast, B.AnalyseMany(fast, radius=5)), "a radius of 4 at most")
     refused("Degrain with an old centersuper", lambda: B.Degrain(src, fast, v, centersuper=slow), "same Super arguments")
     refused("Degrain with vectors of an old search", lambda: B.Degrain(src, fast, B.AnalyseMany(slow)), "needs vectors that Analyse found in such a one")
-    # Seen in frames that have vectors both ways: the others need no super clip.
+    # Said when the filter is made, not only with its first frame.
     for f, args in dict(Recalculate=(v[:2],), Compensate=(v[0],), Flow=(v[0],), FlowInter=(v[:2],), FlowFPS=(v[:2],), FlowBlur=(v[:2],)).items():
-        refused(f, lambda: first(getattr(B, f)(*(() if f == "Recalculate" else (src,)), fast, *args))[2:], "works with Analyse, AnalyseMany and Degrain only")
+        refused(f, lambda: (getattr(B, f)(*(() if f == "Recalculate" else (src,)), fast, *args), src)[1], "works with Analyse, AnalyseMany and Degrain only")
     # What a script has changed may be refused or change the result, but in the same way every time.
     for prefix, clip in (("MVUtensilsSuper", fast), ("MVUtensilsAnalysis", v[0])):
         for k, x in clip.get_frame(0).props.items():

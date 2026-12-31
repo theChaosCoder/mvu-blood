@@ -18,7 +18,7 @@ pub struct Source {
 /// super clip of another picture.
 pub fn mvu.filter.Making.flow(mut m: mvu.filter.Making, both: bool, misfit: str) -> Source needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let super = m.node("super")?
-    let geo = mvu.pyramid.describe(m.vs, super, m.prefix)?.geo
+    let geo = mvu.pyramid.describe_levels(m.vs, super, m.prefix)?.geo
     let clip = m.node("clip")?
     let vi = m.vs.info(clip)
     mvu.filter.check(geo.fits(vi), misfit)?

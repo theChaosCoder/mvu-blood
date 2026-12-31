@@ -210,6 +210,8 @@ pub fn Pyramid.plane(p: Pyramid, level: i32, plane: i32) -> Plane
     requires level >= 0 && plane >= 0 && plane < 3
 { p.planes[(level * 3 + plane).to_u64()] }
 
+const NO_LEVELS: str = "a super clip made with fast works with Analyse, AnalyseMany and Degrain only"
+
 /// Reads a super clip frame, `levels` levels at most.
 pub fn load(v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str, levels: i32) -> Pyramid needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
     let keys = v.props(frame).under("${prefix}Super")
@@ -223,7 +225,7 @@ pub fn load(v: mvu.vs.Vs, frame: mvu.vs.Frame, prefix: str, levels: i32) -> Pyra
     // The frame itself may have a depth that there are no planes for.
     mvu.filter.check(g.usable(), "Invalid super frame metadata")?
     let n = if levels < g.levels { levels } else { g.levels }
-    mvu.filter.check(n == 0 || !p.quick, "a super clip made with fast works with Analyse, AnalyseMany and Degrain only")?
+    mvu.filter.check(n == 0 || !p.quick, NO_LEVELS)?
     for level in 0..n {
         for plane in 0i32..3i32 {
             let want = if level == 0 { g.base(plane) } else { p.plane(level - 1, plane).above(g) }
@@ -262,4 +264,10 @@ pub fn describe(v: mvu.vs.Vs, node: mvu.vs.Clip, prefix: str) -> Pyramid needs {
     defer v.free_frame(move f)
     let p = load(v, f, prefix, 0)?
     Pyramid { geo: p.geo, grid: p.grid, quick: p.quick, planes: [] }
+}
+/// The same for a filter that knows no fast way.
+pub fn describe_levels(v: mvu.vs.Vs, node: mvu.vs.Clip, prefix: str) -> Pyramid needs { mvu.vs.Sys } fails { mvu.vs.Bad } {
+    let p = describe(v, node, prefix)?
+    mvu.filter.check(!p.quick, NO_LEVELS)?
+    p
 }

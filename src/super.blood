@@ -122,20 +122,19 @@ fn build<T: mvu.px.Px + std.Copy>(v: mvu.vs.Vs, s: Spec, src: mvu.vs.Frame, pel:
     g.each { key, mut x => keys.set_int(key, x.to_i64()) }
     let grid = s.grid
     grid.each { key, mut x => keys.set_int(key, x.to_i64()) }
+    // Planes of a clip that already is a super clip would otherwise stay, in front of the new ones or for nothing.
+    for key in ["Fast", "Whole", "Means", "Eight"] { let _ = keys.delete(key) }
+    let old = 0i32
+    while keys.delete("Level$old") { old += 1 }
     if s.quick {
         keys.set_int("Fast", 1)
         mvu.quick.build(v, g, src, keys)
         return
     }
-    let _ = keys.delete("Fast")
     let gray = v.gray(f.sample, f.bits)
     // Twice the width of level 1, which may be larger than half of level 0 by its padding.
     let tmp = mvu.vs.room(((g.w + g.hpad) * f.bytes).to_u64())
     defer tmp.free()
-    // Planes of a clip that already is a super clip would otherwise stay in front of the new ones.
-    let old = 0i32
-    while keys.delete("Level$old") { old += 1 }
-
     for plane in 0..g.planes() {
         let small = f.bytes == 1 || small_samples(v, src, plane, f.bits)
         // Each level is made from the one below. So all stay here until the last is done: a map frees what it does not take, as
