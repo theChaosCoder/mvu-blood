@@ -157,8 +157,9 @@ fn plus(sum: simd<u16, 16>, a: simd<u8, 32>, b: simd<u8, 32>, from: u64, w: Byte
     }
     sum + std.simd.u16x16.load(products(mingled(a, b, from), w), 0)
 }
-/// What the sums are too high by, so that they stay above 0.
-const LIFT: i32 = 8192
+/// What the sums are too high by, so that they stay above 0. Entries between pixels take off a quarter of their weight, rounded: with 32
+/// of them up to 48 white pixels.
+const LIFT: i32 = 16384
 /// The bytes of a unit's two rows out of the sums for their left and right halves.
 @inline(always) @overflow(wrap)
 fn done(l: simd<u16, 16>, r: simd<u16, 16>) -> [u8; 32] needs { X86 } {
