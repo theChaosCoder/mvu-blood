@@ -45,8 +45,8 @@ macOS refuses to load what a browser has downloaded, until `xattr -d com.apple.q
 
 ## Building
 
-Needs Blood 0.0.28 and its tools: Clang and LLD 16 or newer on Linux, Xcode's command line tools on a Mac, and on Windows Clang
-and LLD 22 or newer, Visual Studio's C++ build tools and a Windows SDK.
+Needs Blood 0.0.30 and its tools: Clang and LLD 16 or newer on Linux (18 or newer on ARM), Xcode's command line tools on a Mac,
+and on Windows Clang and LLD 22 or newer, Visual Studio's C++ build tools and a Windows SDK.
 
 ```sh
 blood pkg fetch    # once, for the tests' library

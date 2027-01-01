@@ -123,8 +123,9 @@ fn lengths(f: mvu.field.Field, s: Shade) -> Vec<f32> {
     out
 }
 
-/// The SAD of each block, or for a `time` below 100 of the block that lies there by then.
-@overflow(wrap)
+/// The SAD of each block, or for a `time` below 100 of the block that lies there by then. Kept out of `frame` like
+/// `mvu.field.join` of `load`.
+@inline(never) @overflow(wrap)
 fn sads(f: mvu.field.Field, s: Shade, part: i32) -> Vec<f32> {
     let l = f.layout
     let norm = 4.0 * s.norm / (l.grid.bx * l.grid.by).to_f32()

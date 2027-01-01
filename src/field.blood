@@ -264,8 +264,9 @@ pub fn Cut.holds(c: Cut, planes: (u64, u64), l: Layout, scale: f64) -> bool need
     n.to_f32() <= c.blocks
 }
 
-/// The vectors out of the planes that the fast way stores: x, y and the SADs of 8-bit samples, one below the other.
-@overflow(wrap)
+/// The vectors out of the planes that the fast way stores: x, y and the SADs of 8-bit samples, one below the other. Out
+/// of line like `join`.
+@inline(never) @overflow(wrap)
 fn spread(at: u64, pitch: u64, l: Layout) -> Vec<Mv> needs { std.Unsafe } {
     let nx = l.nx.to_u64()
     let ny = l.ny.to_u64()
@@ -276,8 +277,9 @@ fn spread(at: u64, pitch: u64, l: Layout) -> Vec<Mv> needs { std.Unsafe } {
     }
 }
 
-/// `n` vectors out of the two arrays they travel in: `packed`, and the SADs.
-@overflow(wrap)
+/// `n` vectors out of the two arrays they travel in: `packed`, and the SADs. Inside of `load` the loop counts as rarely run, and
+/// then every read in it is a call.
+@inline(never) @overflow(wrap)
 fn join(xy: u64, sads: u64, n: u64) -> Vec<Mv> needs { std.Unsafe } {
     Vec.from_fn(n) { i =>
         let v = mvu.px.rd<i64>(xy + i * 8)

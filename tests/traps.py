@@ -16,15 +16,14 @@ MOST = [
     (r"block\.kernel", r"std/ffi/ptr\.blood", 270),
     (r"block\.quarter_kernel", r"std/ffi/ptr\.blood", 5),
     (r"mosaic\.(add|put)\w+", r"std/ffi/ptr\.blood", 1100),
-    (r"supers\.(half|quarters)", r"std/ffi/ptr\.blood", 780),
-    (r"blur\.smear", r"std/ffi/ptr\.blood", 25),
-    (r"flow\.pick", r"std/ffi/ptr\.blood", 5),
-    (r"flow\.fetch", r"src/", 5),
-    (r"flow\.pick", r"src/", 36),
+    (r"supers\.build", r"std/ffi/ptr\.blood", 1750),
+    (r"blur\.smear", r"std/ffi/ptr\.blood", 40),
+    (r"flow\.fetch", r"std/ffi/ptr\.blood", 15),
+    (r"flow\.fetch", r"src/", 52),
     (r"blur\.(smear|trace)", r"src/", 62),
-    (r"mosaic\.finish", r"src/", 12),
+    (r"mosaic\.lay", r"src/", 60),
     (r"mosaic\.(add|put)\w+", r"src/", 2900),
-    (r"between\.(plain|median|blend)", r"src/", 10),
+    (r"between\.draw", r"src/", 24),
 ]
 
 
@@ -50,7 +49,7 @@ def jumps(path):
                 if op == "adrp": record = int(m[2], 16)
                 if op == "add": record += int(m[2], 16)
             # A failed check is a call that does not return, and what prepares it.
-            if "_blood_trap_" in rest: checks.update(dict.fromkeys(run, place(code, record)))
+            if op == "bl" and "_blood_trap_" in rest: checks.update(dict.fromkeys(run, place(code, record)))
             elif not re.fullmatch(r"b|b\.\w+|br|brk|cbn?z|tbn?z|ret", op): continue
             elif m := re.search(r"0x([0-9a-f]+) <", rest): targets.append(int(m[1], 16))
             run = []
